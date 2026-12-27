@@ -32,6 +32,7 @@ from penna.context.compact import (
     extract_structured_state,
     extract_tail_file_paths,
     fit_tool_results,
+    incremental_summary_instruction,
     kept_context,
     kept_tail_note,
     merge_kept,
@@ -44,6 +45,7 @@ from penna.context.compact import (
     select_recent_tail,
     shorten_message,
     shrink_for_summary,
+    split_anchored_summary,
     strip_tail_noise,
     summarize,
     summarize_on_main_prefix,
@@ -69,6 +71,7 @@ from penna.model.client import (
     is_endpoint_failure,
 )
 from penna.model.pool import NoModelConfiguredError
+from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
 from penna.runtime.core.executor import workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
@@ -97,6 +100,7 @@ class _NamedTracedModel:
         self.window = getattr(base, "window", None)
         self.base_url = str(getattr(base, "base_url", "") or "")
         self.timeout_s = getattr(base, "timeout_s", None)
+        self.sampling = getattr(base, "sampling", None)
 
     def stream(
         self,
@@ -104,8 +108,15 @@ class _NamedTracedModel:
         tools: list[dict[str, Any]],
         *,
         output_schema: OutputSchema | None = None,
+        sampling: Sampling | None = None,
     ) -> AsyncIterator[ev.Event]:
-        return call_stream(self._inner, messages, tools, output_schema=output_schema)
+        return call_stream(self._inner, messages, tools, output_schema=output_schema, sampling=sampling)
+
+
+def _summary_sampling(model: object) -> Sampling | None:
+    """Return effort='none' for summary calls unless the model already has an explicit effort."""
+    current = getattr(getattr(model, "sampling", None), "effort", None)
+    return Sampling(effort="none") if current is None else None
 
 
 def adapt_traced_model(wrapped: _StreamableModelLike, base: ModelClient) -> ModelClient:
@@ -628,7 +639,10 @@ async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str,
         return None
     try:
         with bind_auxiliary_retry():
-            return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
+            return await summarize_on_main_prefix(
+                model, messages, schemas, instruction, on_usage=agent.record_model_call,
+                sampling=_summary_sampling(model),
+            )
     except asyncio.CancelledError:
         raise
     except MODEL_CALL_ERRORS as exc:
@@ -707,7 +721,7 @@ async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, befor
                                     window=worker_window, cold_budget=cfg.summarize_at - estimate_text(system),
                                     explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
                                     local=_is_local_model(agent), carries_previous=previous is not None,
-                                    window_matches_lead=shares)
+                                    window_matches_lead=shares, sampling=_summary_sampling(compact_model))
             text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
             if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
                 sidecar.user_messages_rebuilt = True
@@ -1056,7 +1070,22 @@ def _prepare_summary_inputs(
         if overflow
         else max(min(2_000, max(256, cfg.summarize_at // 4)), summary_budget)
     )
-    to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
+    if cfg.incremental_merge:
+        # Derive incremental input from uncleared originals so older tool outputs keep real head+tail content
+        # instead of being erased into [cleared] placeholders before the delta summarizer sees them.
+        inc_source = [dict(m) for m in originals[:cut_idx]]
+        inc_prior, inc_delta = split_anchored_summary(inc_source)
+        if inc_prior and inc_delta:
+            delta_limit = max(
+                min(256, summary_limit),
+                summary_limit - estimate_text(inc_prior),
+            )
+            shrunk_delta = shrink_for_summary(inc_delta, delta_limit, session_path=session_path)
+            to_summarize = [inc_source[0], *shrunk_delta]
+        else:
+            to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
+    else:
+        to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
     # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
     floor = _header_then_tail(_recovery_header(agent, "", originals, tail, cut_idx, prompt, cfg,
                                                overflow=overflow, nine=nine, rehydrated=""), tail)
@@ -1089,9 +1118,11 @@ async def _invoke_summary(
     *,
     overflow: bool,
     nine: bool,
+    instruction: str | None = None,
+    incremental: bool = False,
 ) -> str:
     text = None
-    if not overflow and dispatched.shares_for_prefix:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
+    if not overflow and not incremental and dispatched.shares_for_prefix:   # 溢位或增量摘要時不走主前綴（主前綴仍含舊摘要整包訊息）
         upper = tokens.upper_bound(system, agent.scope.session.model_messages())   # 送的是清除之後的主對話：在這裡算才對得上
         text = await _summary_on_main_prefix(
             agent, dispatched.model, system, upper, extra, inputs.first_kept, inputs.kept,
@@ -1101,7 +1132,9 @@ async def _invoke_summary(
         with bind_auxiliary_retry():
             text = await summarize(
                 dispatched.model, system, to_summarize, extra,
-                on_usage=agent.record_model_call, instruction=inputs.cold_instruction,
+                on_usage=agent.record_model_call,
+                instruction=inputs.cold_instruction if instruction is None else instruction,
+                sampling=_summary_sampling(dispatched.model),
             )
     return text
 
@@ -1123,6 +1156,15 @@ async def _execute_summary_call(
     session, name = agent.scope.session, agent.scope.name
     reservation = dispatched.reservation
     to_summarize = inputs.to_summarize
+    instruction = inputs.cold_instruction
+    incremental = False
+    if cfg.incremental_merge:
+        prior_summary, delta_messages = split_anchored_summary(inputs.to_summarize)
+        if prior_summary and delta_messages:
+            to_summarize = delta_messages
+            kept_note = kept_tail_note(inputs.first_kept, inputs.kept, tools_listed=False)
+            instruction = incremental_summary_instruction(prior_summary, extra, kept_note)
+            incremental = True
     detail = ""
     try:
         if (dispatched.overflowed or not dispatched.shares_for_prefix) and dispatched.worker_window > 0:
@@ -1130,7 +1172,7 @@ async def _execute_summary_call(
             available = (
                 dispatched.worker_window
                 - estimate_tokens([{"role": "system", "content": system}])
-                - estimate_text(inputs.cold_instruction)
+                - estimate_text(instruction)
                 - output_reserve
             )
             adapted = adapt_summary_messages(to_summarize, available)
@@ -1153,7 +1195,7 @@ async def _execute_summary_call(
                     text = await asyncio.wait_for(
                         _invoke_summary(
                             agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                            overflow=overflow, nine=nine,
+                            overflow=overflow, nine=nine, instruction=instruction, incremental=incremental,
                         ),
                         timeout=timeout_s,
                     )
@@ -1161,7 +1203,7 @@ async def _execute_summary_call(
                 text = await asyncio.wait_for(
                     _invoke_summary(
                         agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                        overflow=overflow, nine=nine,
+                        overflow=overflow, nine=nine, instruction=instruction, incremental=incremental,
                     ),
                     timeout=timeout_s,
                 )

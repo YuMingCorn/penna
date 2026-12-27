@@ -98,7 +98,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from penna import __version__ as PENNA_VERSION
 from penna.config.primitives import mask_url_password
@@ -117,6 +117,9 @@ from penna.utils.json_text import dumps_utf8_safe
 from penna.utils.private_files import PRIVATE_DIR_MODE
 from penna.utils.redact import scrub_error_text
 from penna.utils.stream_flags import JUDGE_WRAPPER, StreamableModel
+
+if TYPE_CHECKING:
+    from penna.model.sampling import Sampling
 
 
 class _EphemeralSession(Protocol):
@@ -1132,8 +1135,9 @@ class TracedAuxModel:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
-        raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema)
+               output_schema: OutputSchema | None = None,
+               sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
+        raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema, sampling=sampling)
         return trace_stream(self._trace, raw_stream, agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)
 

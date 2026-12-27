@@ -126,7 +126,7 @@
 |---|---|---|
 | `Read` | 否 | 讀取文字檔、指定行範圍、Office 與 PDF 文件、Jupyter Notebook，以及圖片（依 magic bytes 驗證並編碼為 base64）。 |
 | `Write` | 否 | 建立、覆寫或刪除工作區檔案，以及已設定記憶目錄中的主題筆記。 |
-| `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊與選用縮排容錯。 |
+| `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊、選用縮排容錯，以及暖機 LSP 編輯後錯誤診斷。 |
 | `Glob` | 否 | 以 glob 樣式搜尋檔案並按最新修改時間排序，略過忽略目錄與 `.env` 檔。 |
 | `Grep` | 否 | 執行正規表達式搜尋，支援 `content`、`files_with_matches` 與 `count` 模式。 |
 | `NotebookEdit` | 是 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
@@ -140,6 +140,7 @@
 | `ReadSessionArchive` | 是 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
 | `SymbolOutline` | 是 | 於本機工作區擷取 AST 符號大綱（SSH 遠端模式省略）。 |
 | `RepoMap` | 是 | 於本機工作區產生精簡儲存庫符號地圖（SSH 遠端模式省略）。 |
+| `LspQuery` | 是 | 於本機工作區按需查詢語言伺服器（`definition`、`references`、`hover`、`diagnostics` 或 `document_symbols`，SSH 遠端模式省略）。 |
 | `WebSearch` | 是 | 選配網頁搜尋工具，僅在設定搜尋供應商時啟用。 |
 
 ### `WebSearch` 供應商設定

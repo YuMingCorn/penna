@@ -1,7 +1,7 @@
 /** AGY-proportioned Chat View with vertically centered calm welcome stage, structured tool-call spine, docked Approval Bar, and floating two-tier composer. */
 
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { ArrowDown, FolderOpen, Loader2, Upload } from "lucide-react";
+import { ArrowDown, FolderOpen, Loader2, Trash2, Upload, X } from "lucide-react";
 import type { PendingAttachment, SessionLedgerEntry } from "../state/ledger";
 import type {
   PendingApproval,
@@ -76,6 +76,8 @@ export interface ChatViewProps {
   onDismissSlashResult: () => void;
   onRunSlashCommand: (command: string, args: string) => void;
   onSend: (text: string) => void;
+  onRemoveQueuedTurn?: (turnId: string) => void;
+  onClearQueue?: () => void;
   onStop: () => void;
   onAddFiles: (files: File[]) => void;
   onAddWorkspaceFile: (workspacePath: string) => void;
@@ -122,6 +124,8 @@ export const ChatView = React.memo(
         onDismissSlashResult,
         onRunSlashCommand,
         onSend,
+        onRemoveQueuedTurn,
+        onClearQueue,
         onStop,
         onAddFiles,
         onAddWorkspaceFile,
@@ -501,6 +505,80 @@ export const ChatView = React.memo(
                 onDecideApproval={onDecideApproval}
                 onAnswerQuestion={onAnswerQuestion}
               />
+
+              {entry.queuedTurns.length > 0 && (
+                <div
+                  className="queue-strip"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    marginBottom: 8,
+                    padding: "6px 10px",
+                    borderRadius: 10,
+                    border: "1px solid var(--border)",
+                    background: "var(--bg-elevated, var(--surface))",
+                    fontSize: 12,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    <span>已排隊 {entry.queuedTurns.length} 則訊息（回合結束後依序送出）</span>
+                    {onClearQueue && entry.queuedTurns.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "1px 6px", fontSize: 11 }}
+                        onClick={onClearQueue}
+                      >
+                        <Trash2 size={11} /> 清空
+                      </button>
+                    )}
+                  </div>
+                  {entry.queuedTurns.map((q) => (
+                    <div
+                      key={q.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "3px 6px",
+                        borderRadius: 6,
+                        background: "var(--bg-subtle, rgba(128,128,128,0.08))",
+                      }}
+                    >
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {q.prompt || `(${q.attachments.length} 個附件)`}
+                      </span>
+                      {onRemoveQueuedTurn && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "1px 4px", minWidth: 0 }}
+                          title="取消排隊"
+                          aria-label="取消排隊"
+                          onClick={() => onRemoveQueuedTurn(q.id)}
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <ChatComposer
                 ref={composerRef}

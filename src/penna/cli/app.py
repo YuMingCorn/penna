@@ -259,7 +259,7 @@ async def _start_sandbox_proxy(agent: Agent) -> SandboxAllowlistProxy | None:
 
     proxy = SandboxAllowlistProxy(allowed_domains=policy.allowed_domains)
     proxy_url = await proxy.start()
-    updated_policy = replace(policy, proxy_url=proxy_url)
+    updated_policy = replace(policy, proxy_url=proxy_url, proxy_uds_path=proxy.uds_path)
     agent.services.sandbox_proxy = proxy
     agent.services.sandbox_policy = updated_policy
     if agent.services.hooks is not None:
@@ -596,7 +596,12 @@ def build(
         perms.classifier = None
         perms.classifier_disabled_reason = _attr("CLASSIFIER_UNAVAILABLE_ROUTE_REASON")
     else:
-        perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
+        perms.classifier = PermissionClassifier(
+            classifier_model,
+            timeout=cfg.classifier_timeout,
+            pool=pool,
+            two_stage=bool(cfg.classifier_two_stage),
+        )
         perms.classifier_disabled_reason = ""
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after

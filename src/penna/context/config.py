@@ -514,6 +514,7 @@ _ENV_NAMES = {
     "memory_recall": "AGENT_MEMORY_RECALL", "memory_extraction": "AGENT_MEMORY_EXTRACTION",
     "memory_extraction_skip_external": "AGENT_MEMORY_EXTRACTION_SKIP_EXTERNAL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
+    "classifier_two_stage": "AGENT_CLASSIFIER_TWO_STAGE",
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
     "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
@@ -585,6 +586,7 @@ class Config:
     classifier_model: str = ""
     llm_judges_enabled: bool = False
     classifier_timeout: float = 60.0
+    classifier_two_stage: bool = False
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
     compact_keep_recent: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))

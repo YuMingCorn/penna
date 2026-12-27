@@ -99,7 +99,7 @@ uv build --out-dir dist
 
 1. 更新 `src/penna/__init__.py` 中的 `__version__`。
 2. 在 `CHANGELOG.md` 補上本次發布紀錄。
-3. 建立附註 Git 標籤並推送，例如先執行 `git tag -a v0.11.0 -m "v0.11.0"`，再執行 `git push origin v0.11.0`。
+3. 建立附註 Git 標籤並推送，例如先執行 `git tag -a v0.12.0 -m "v0.12.0"`，再執行 `git push origin v0.12.0`。
 
 推送版本標籤會觸發 `.github/workflows/release.yml`。該流程依 `packaging/penna.spec` 建置 wheel、原始碼套件與 Windows、Linux、macOS 獨立 `onedir` 壓縮檔及 `SHA256SUMS.txt`，並發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
 
@@ -111,5 +111,5 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 
 ## 程式碼導讀路線
 
-- **由上而下。** 從 `src/penna/cli/__init__.py::main` 開始，依序閱讀 `src/penna/cli/launch.py`、`src/penna/cli/app.py` 與 `src/penna/cli/session_runner.py`（`build` 與 `run_session`）。Web Studio 路徑可閱讀 `src/penna/web/server.py` 與 `src/penna/web/manager.py`。接著進入 `src/penna/runtime/core/loop.py::TurnRunner`、`src/penna/model/pool.py`、`src/penna/runtime/core/executor.py`、`src/penna/permission/engine.py` 與 `src/penna/context/`（`session.py`、`compact.py`、`compact_clearing.py` 與 `rehydration.py`）。
+- **由上而下。** 從 `src/penna/cli/__init__.py::main` 開始，依序閱讀 `src/penna/cli/launch.py`、`src/penna/cli/app.py` 與 `src/penna/cli/session_runner.py`（`build` 與 `run_session`）。Web Studio 路徑可閱讀 `src/penna/web/server.py` 與 `src/penna/web/manager.py`。接著進入 `src/penna/runtime/core/loop.py::TurnRunner`、`src/penna/model/pool.py`、`src/penna/runtime/core/executor.py`、`src/penna/permission/engine.py` 與 `src/penna/context/`（`session.py`、`compact.py`、`compact_clearing.py`、`compact_incremental.py` 與 `rehydration.py`）。
 - **由下而上。** 從 `src/penna/config/` 與 `src/penna/utils/`（`events.py` 與 `attachments.py`）開始。接著閱讀 `src/penna/context/config.py`、`src/penna/tools/base.py`、`src/penna/tools/archive.py`、`src/penna/model/client.py`、`src/penna/permission/engine.py`、`src/penna/runtime/core/executor.py`、`src/penna/runtime/agent/agent.py`、`src/penna/runtime/core/loop.py`、`src/penna/web/` 與 `src/penna/cli/`。

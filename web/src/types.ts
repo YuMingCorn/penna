@@ -254,6 +254,37 @@ export interface UsageInfo {
   cachedTokens: number;
 }
 
+export interface QueuedTurn {
+  id: string;
+  prompt: string;
+  attachments: string[];
+  workspacePaths?: string[];
+  createdAt: string;
+  optimisticId?: string | null;
+}
+
+export interface BackgroundJobInfo {
+  id: string;
+  command: string;
+  status: "running" | "done";
+  pid: number | null;
+  startedAt: number;
+  finishedAt: number | null;
+  exitCode: number | null;
+  isMonitor: boolean;
+  tail: string;
+  tailLines: string[];
+}
+
+export interface SessionTaskInfo {
+  id: string;
+  subject: string;
+  status: string;
+  owner: string;
+  blockedBy: string[];
+  updatedAt: string;
+}
+
 export interface SessionDetailPayload {
   projectId: string;
   sessionId: string;
@@ -266,6 +297,7 @@ export interface SessionDetailPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagents: SubagentRow[];
+  queuedTurns?: QueuedTurn[];
   usage: UsageInfo;
 }
 
@@ -472,6 +504,7 @@ export interface RunningSnapshotPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagentsBySession: Record<string, SubagentRow[]>;
+  queuedTurnsBySession?: Record<string, QueuedTurn[]>;
 }
 
 export interface WsFrame {

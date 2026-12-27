@@ -191,6 +191,11 @@ def _classifier_timeout(app: App) -> float:
         val = getattr(getattr(app.agent, "config", None), "classifier_timeout", None)
     return float(val) if val is not None else float(Config.classifier_timeout)
 
+
+def _classifier_two_stage(app: App) -> bool:
+    val = getattr(app.cfg, "classifier_two_stage", None)
+    return bool(val) if val is not None else bool(Config.classifier_two_stage)
+
 def resolve_classifier_model(pool: ModelPool | None, cfg: Config | None, *, rep_cfg: RepetitionConfig | None = None) -> ModelClient | None:
     """Resolve the runtime classifier model.
 
@@ -270,15 +275,22 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
             else:
                 clf_model = resolve_classifier_model(pool, app.cfg)
                 timeout = _classifier_timeout(app)
+                two_stage = _classifier_two_stage(app)
                 if clf_model is None:
                     perms.classifier = None
                     perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
                 elif perms.classifier is not None:
                     perms.classifier.model = clf_model
                     perms.classifier.timeout = timeout
+                    perms.classifier.two_stage = two_stage
                     perms.classifier_disabled_reason = ""
                 else:
-                    perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
+                    perms.classifier = PermissionClassifier(
+                        clf_model,
+                        timeout=timeout,
+                        pool=pool,
+                        two_stage=two_stage,
+                    )
                     perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
                     perms.classifier.activity_registry = app.agent.services.agent_registry
                     perms.classifier_disabled_reason = ""

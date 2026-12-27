@@ -487,14 +487,16 @@ def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> l
 
 
 async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]], wanted: tuple[int, ...],
-                 on_usage: UsageFn | None, started: asyncio.Event | None) -> dict[int, str]:
+                 on_usage: UsageFn | None, started: asyncio.Event | None,
+                 *, sampling: object | None = None) -> dict[int, str]:
     """One shard, with one retry: a tool call, an empty or unparsable reply, or a request error counts as a failure."""
     why = ""
     try:
         for _ in range(2):
             try:
                 text, why = await read_summary_reply(model, request, tools, on_usage,
-                                                     started.set if started is not None else None)
+                                                     started.set if started is not None else None,
+                                                     sampling=sampling)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:   # any request error: retry once
@@ -515,11 +517,11 @@ async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list
 
 
 async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]],
-                  on_usage: UsageFn | None) -> str:
+                  on_usage: UsageFn | None, *, sampling: object | None = None) -> str:
     why = ""
     for _ in range(2):
         try:
-            text, why = await read_summary_reply(model, request, tools, on_usage)
+            text, why = await read_summary_reply(model, request, tools, on_usage, sampling=sampling)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -536,7 +538,7 @@ async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], t
                      snapshot: int, cfg: CompactionConfig, on_usage: UsageFn | None = None, *,
                      shares_server: bool, window: int, cold_budget: int, explicit_cache: bool = False,
                      local: bool = False, carries_previous: bool = False, extra: str = "",
-                     window_matches_lead: bool = True) -> str:
+                     window_matches_lead: bool = True, sampling: object | None = None) -> str:
     """Write the nine-section Summary of main_messages[1:snapshot + 1] (main_messages[0] is the system message).
 
     - Staggered shards (the compact model is on the main model's server, windows match, and the prefix is at least
@@ -553,13 +555,13 @@ async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], t
         biggest = max(estimate_text(shard_instruction(k, local=local, carries_previous=carries_previous)) for k in "ABC")
         if prefix_tokens + biggest + longest <= window:
             return await _staggered(model, main_messages, tools, snapshot, on_usage, explicit_cache, local,
-                                    carries_previous)
+                                    carries_previous, sampling=sampling)
     instruction = precompute_instruction(extra=extra, local=local, carries_previous=carries_previous,
                                          wrap_user_messages=True)
     output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
     if fits and prefix_tokens + estimate_text(instruction) + output_reserve <= window:
         request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
-        return await _single(model, request, tools, on_usage)
+        return await _single(model, request, tools, on_usage, sampling=sampling)
     if window > 0 and not fits:
         overhead = estimate_tokens([main_messages[0]]) + estimate_text(instruction) + output_reserve
         available = window - overhead
@@ -567,18 +569,21 @@ async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], t
         adapted = adapt_summary_messages(main_messages[1:snapshot + 1], target_budget)
         if adapted is None:
             raise WindowTooSmallError(f"summary input exceeds target model window ({window} tokens)")
-        return await _single(model, [main_messages[0], *join_instruction(adapted, instruction)], [], on_usage)
+        return await _single(model, [main_messages[0], *join_instruction(adapted, instruction)], [], on_usage,
+                             sampling=sampling)
     cold = shrink_for_summary(main_messages[1:snapshot + 1], max(2_000, cold_budget))
-    return await _single(model, [main_messages[0], *join_instruction(cold, instruction)], [], on_usage)
+    return await _single(model, [main_messages[0], *join_instruction(cold, instruction)], [], on_usage,
+                         sampling=sampling)
 
 
 async def _staggered(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                      snapshot: int, on_usage: UsageFn | None, explicit_cache: bool, local: bool,
-                     carries_previous: bool) -> str:
+                     carries_previous: bool, *, sampling: object | None = None) -> str:
     def make(key: str, started: asyncio.Event | None) -> "asyncio.Task[dict[int, str]]":
         instruction = shard_instruction(key, local=local, carries_previous=carries_previous)
         request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
-        return asyncio.ensure_future(_shard(model, request, tools, SHARD_SECTIONS[key], on_usage, started))
+        return asyncio.ensure_future(_shard(model, request, tools, SHARD_SECTIONS[key], on_usage, started,
+                                            sampling=sampling))
 
     a_started = asyncio.Event()
     a = make("A", a_started)

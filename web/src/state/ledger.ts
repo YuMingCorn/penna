@@ -4,6 +4,8 @@ import type {
   PendingApproval,
   PendingQuestion,
   PermissionMode,
+  QueuedTurn,
+  SessionTaskInfo,
   SubagentRow,
   UsageInfo,
   WebAttachment,
@@ -52,6 +54,8 @@ export interface SessionLedgerEntry {
   availableModels: string[];
   usage: UsageInfo;
   subagents: SubagentRow[];
+  queuedTurns: QueuedTurn[];
+  tasks: SessionTaskInfo[];
   /** Live streaming assistant text/thinking buffer before turn completes. */
   streamText: string;
   streamThinking: string;
@@ -84,6 +88,8 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     availableModels: [],
     usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
     subagents: [],
+    queuedTurns: [],
+    tasks: [],
     streamText: "",
     streamThinking: "",
     streamToolCalls: [],
@@ -111,6 +117,7 @@ export function reconcileSessionSnapshot(
     availableModels: string[];
     usage: UsageInfo;
     subagents: SubagentRow[];
+    queuedTurns?: QueuedTurn[];
   },
   fetchRequestedAt: number,
   tombstones: Set<string>
@@ -155,6 +162,7 @@ export function reconcileSessionSnapshot(
     availableModels: incoming.availableModels,
     usage: incoming.usage,
     subagents: incoming.subagents,
+    queuedTurns: incoming.queuedTurns ?? base.queuedTurns,
     streamText: incoming.running ? base.streamText : "",
     streamThinking: incoming.running ? base.streamThinking : "",
     streamToolCalls: incoming.running ? base.streamToolCalls : [],

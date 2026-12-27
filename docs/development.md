@@ -99,7 +99,7 @@ Follow these steps to publish a release:
 
 1. Update `__version__` in `src/penna/__init__.py`.
 2. Add the release entry to `CHANGELOG.md`.
-3. Create an annotated Git tag and push it, for example `git tag -a v0.11.0 -m "v0.11.0"` followed by `git push origin v0.11.0`.
+3. Create an annotated Git tag and push it, for example `git tag -a v0.12.0 -m "v0.12.0"` followed by `git push origin v0.12.0`.
 
 Pushing a version tag triggers `.github/workflows/release.yml`. That workflow builds the wheel, source distribution, and Windows, Linux, and macOS standalone `onedir` archives plus `SHA256SUMS.txt` from `packaging/penna.spec`, then publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
 
@@ -111,5 +111,5 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 
 ## Code reading paths
 
-- **Top-down.** Start at `src/penna/cli/__init__.py::main`, then follow `src/penna/cli/launch.py`, `src/penna/cli/app.py`, and `src/penna/cli/session_runner.py` (`build` and `run_session`). For the Web Studio path, read `src/penna/web/server.py` and `src/penna/web/manager.py`. Continue to `src/penna/runtime/core/loop.py::TurnRunner`, `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, and `src/penna/context/` (`session.py`, `compact.py`, `compact_clearing.py`, and `rehydration.py`).
+- **Top-down.** Start at `src/penna/cli/__init__.py::main`, then follow `src/penna/cli/launch.py`, `src/penna/cli/app.py`, and `src/penna/cli/session_runner.py` (`build` and `run_session`). For the Web Studio path, read `src/penna/web/server.py` and `src/penna/web/manager.py`. Continue to `src/penna/runtime/core/loop.py::TurnRunner`, `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, and `src/penna/context/` (`session.py`, `compact.py`, `compact_clearing.py`, `compact_incremental.py`, and `rehydration.py`).
 - **Bottom-up.** Start at `src/penna/config/` and `src/penna/utils/` (`events.py` and `attachments.py`). Next, read `src/penna/context/config.py`, `src/penna/tools/base.py`, `src/penna/tools/archive.py`, `src/penna/model/client.py`, `src/penna/permission/engine.py`, `src/penna/runtime/core/executor.py`, `src/penna/runtime/agent/agent.py`, `src/penna/runtime/core/loop.py`, `src/penna/web/`, and `src/penna/cli/`.

@@ -122,6 +122,8 @@ export const App: React.FC = () => {
     handleDismissSlashResult,
     handleRunSlashCommand,
     handleSend,
+    handleRemoveQueuedTurn,
+    handleClearQueue,
     handleStop,
     handleDecideApproval,
     handleAnswerQuestion,
@@ -204,6 +206,11 @@ export const App: React.FC = () => {
     [handleRunSlashCommand]
   );
   const handleSendVoid = useCallback((text: string) => void handleSend(text), [handleSend]);
+  const handleRemoveQueuedTurnVoid = useCallback(
+    (turnId: string) => void handleRemoveQueuedTurn(turnId),
+    [handleRemoveQueuedTurn]
+  );
+  const handleClearQueueVoid = useCallback(() => void handleClearQueue(), [handleClearQueue]);
   const handleStopVoid = useCallback(() => void handleStop(), [handleStop]);
   const handleChangeModeVoid = useCallback(
     (mode: PermissionMode) => void handleChangeMode(mode),
@@ -422,6 +429,8 @@ export const App: React.FC = () => {
               onDismissSlashResult={handleDismissSlashResult}
               onRunSlashCommand={handleRunSlashCommandVoid}
               onSend={handleSendVoid}
+              onRemoveQueuedTurn={handleRemoveQueuedTurnVoid}
+              onClearQueue={handleClearQueueVoid}
               onStop={handleStopVoid}
               onAddFiles={handleAddFiles}
               onAddWorkspaceFile={handleAddWorkspaceFileInline}
@@ -470,6 +479,7 @@ export const App: React.FC = () => {
                 projectId={activeProjectId}
                 sessionId={activeSessionId}
                 liveRows={activeEntry?.subagents ?? []}
+                liveTasks={activeEntry?.tasks ?? []}
                 onNotify={notify}
               />
             )}

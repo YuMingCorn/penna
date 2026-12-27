@@ -88,6 +88,10 @@ _Avoid_: Polling job output
 A registered tool whose schema stays out of the model's initial action space until loaded on demand through discovery search.
 _Avoid_: Lazy plugin, hidden built-in
 
+**Live LSP**:
+An on-demand, pure-stdlib JSON-RPC 2.0 language-server manager that powers the deferred `LspQuery` tool and supplies warm post-edit error diagnostics after file edits, shutting down cleanly on exit.
+_Avoid_: Persistent IDE daemon, static-only AST outline
+
 **Plan Mode**:
 A strict read-only permission mode that blocks state-mutating actions and restricts spawned **Subagents** to the same read-only boundary.
 _Avoid_: Dry-run mode, advisory planning
@@ -247,6 +251,10 @@ _Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice
 **Post-Compaction File Rehydration**:
 The deterministic re-injection of current disk state for recently modified files immediately after **Conversation History** is compacted, falling back to a **Context Pointer** when a file exceeds budget.
 _Avoid_: Chronological edit log, summary-only file state
+
+**Anchored Incremental Compaction**:
+A compaction pass that preserves the prior structured summary verbatim and merges only newly dropped conversation messages into it, preserving uncleared deltas and shrinking oversized payloads before dropping turns.
+_Avoid_: Full lossy re-summarization, unbounded summary concatenation
 
 **Input History**:
 The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.

@@ -1,15 +1,22 @@
 /** Subagent & Background Activity History Inspector displaying structured SubagentTimeline and stop control. */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Bot, Loader2, RefreshCw, Square, Terminal } from "lucide-react";
+import { Bot, ChevronDown, ChevronRight, ListChecks, Loader2, RefreshCw, Square, Terminal } from "lucide-react";
 import { api } from "../api/client";
-import type { SubagentDetail, SubagentRow, TimelineItem } from "../types";
+import type {
+  BackgroundJobInfo,
+  SessionTaskInfo,
+  SubagentDetail,
+  SubagentRow,
+  TimelineItem,
+} from "../types";
 import { VirtualizedBlock } from "./VirtualizedBlock";
 
 interface SubagentsPanelProps {
   projectId: string;
   sessionId: string;
   liveRows: SubagentRow[];
+  liveTasks?: SessionTaskInfo[];
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -52,9 +59,14 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
   projectId,
   sessionId,
   liveRows,
+  liveTasks,
   onNotify,
 }) => {
   const [rows, setRows] = useState<SubagentRow[]>(liveRows);
+  const [jobs, setJobs] = useState<BackgroundJobInfo[]>([]);
+  const [tasks, setTasks] = useState<SessionTaskInfo[]>(liveTasks ?? []);
+  const [showJobs, setShowJobs] = useState(true);
+  const [showTasks, setShowTasks] = useState(true);
   const [selectedId, setSelectedId] = useState("");
   const [detail, setDetail] = useState<SubagentDetail | null>(null);
   const [showRawLog, setShowRawLog] = useState(false);
@@ -66,18 +78,40 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
     }
   }, [liveRows]);
 
+  useEffect(() => {
+    if (liveTasks && liveTasks.length > 0) {
+      setTasks(liveTasks);
+    }
+  }, [liveTasks]);
+
   const refreshList = useCallback(async () => {
     if (!projectId || !sessionId) return;
     setLoading(true);
     try {
-      const res = await api.listSubagents(projectId, sessionId);
-      setRows(res.subagents);
+      const [subRes, jobRes, taskRes] = await Promise.all([
+        api.listSubagents(projectId, sessionId),
+        api.listJobs(projectId, sessionId),
+        api.listTasks(projectId, sessionId),
+      ]);
+      setRows(subRes.subagents);
+      setJobs(jobRes.jobs);
+      setTasks(taskRes.tasks);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "無法載入 Subagents", true);
     } finally {
       setLoading(false);
     }
   }, [projectId, sessionId, onNotify]);
+
+  const handleStopJob = async (jobId: string) => {
+    try {
+      const res = await api.stopJob(projectId, sessionId, jobId);
+      onNotify(res.stopped ? `已停止背景工作 ${jobId}` : res.message);
+      await refreshList();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "停止背景工作失敗", true);
+    }
+  };
 
   const loadDetail = useCallback(
     async (agentId: string) => {
@@ -214,6 +248,144 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
               );
             })
           )}
+
+          <div style={{ marginTop: 14, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{
+                width: "100%",
+                justifyContent: "space-between",
+                padding: "4px 6px",
+                marginBottom: 6,
+                fontSize: 12,
+              }}
+              onClick={() => setShowJobs((v) => !v)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Terminal size={13} />
+                Background Jobs ({jobs.length})
+              </span>
+              {showJobs ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            {showJobs &&
+              (jobs.length === 0 ? (
+                <div style={{ padding: "4px 8px", color: "var(--text-muted)", fontSize: 12 }}>
+                  目前沒有背景 Shell 工作。
+                </div>
+              ) : (
+                jobs.map((job) => (
+                  <div
+                    key={job.id}
+                    className="card"
+                    style={{ marginBottom: 8, padding: "8px 10px", fontSize: 12 }}
+                  >
+                    <div className="card-head" style={{ marginBottom: 4 }}>
+                      <code style={{ fontSize: 11.5 }}>{job.id}</code>
+                      <span
+                        className={`badge ${job.status === "running" ? "badge-info" : "badge-muted"}`}
+                      >
+                        {job.status}
+                        {job.exitCode !== null ? ` (${job.exitCode})` : ""}
+                      </span>
+                    </div>
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        marginBottom: 6,
+                      }}
+                      title={job.command}
+                    >
+                      {job.command}
+                    </div>
+                    {job.tail && (
+                      <div style={{ marginBottom: 6 }}>
+                        <VirtualizedBlock text={job.tail} language="log" maxHeight={100} />
+                      </div>
+                    )}
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {job.pid !== null ? `PID ${job.pid}` : ""}
+                      </span>
+                      {job.status === "running" && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          style={{ padding: "2px 8px", fontSize: 11 }}
+                          onClick={() => void handleStopJob(job.id)}
+                        >
+                          <Square size={10} /> 停止
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ))}
+          </div>
+
+          <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{
+                width: "100%",
+                justifyContent: "space-between",
+                padding: "4px 6px",
+                marginBottom: 6,
+                fontSize: 12,
+              }}
+              onClick={() => setShowTasks((v) => !v)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <ListChecks size={13} />
+                Session Tasks ({tasks.length})
+              </span>
+              {showTasks ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            {showTasks &&
+              (tasks.length === 0 ? (
+                <div style={{ padding: "4px 8px", color: "var(--text-muted)", fontSize: 12 }}>
+                  目前沒有規劃中的 Tasks。
+                </div>
+              ) : (
+                tasks.map((task) => (
+                  <div
+                    key={task.id}
+                    className="card"
+                    style={{ marginBottom: 6, padding: "8px 10px", fontSize: 12 }}
+                  >
+                    <div className="card-head" style={{ marginBottom: 2 }}>
+                      <strong style={{ fontSize: 12 }}>
+                        #{task.id} {task.subject}
+                      </strong>
+                      <span
+                        className={`badge ${
+                          task.status === "completed"
+                            ? "badge-ok"
+                            : task.status === "in_progress"
+                            ? "badge-info"
+                            : "badge-muted"
+                        }`}
+                      >
+                        {task.status}
+                      </span>
+                    </div>
+                    {(task.owner || task.blockedBy.length > 0) && (
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {task.owner ? `owner: ${task.owner}` : ""}
+                        {task.owner && task.blockedBy.length > 0 ? " · " : ""}
+                        {task.blockedBy.length > 0 ? `blocked by: ${task.blockedBy.join(", ")}` : ""}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ))}
+          </div>
         </div>
 
         <div className="split-right">

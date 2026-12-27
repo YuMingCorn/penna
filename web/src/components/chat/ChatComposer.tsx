@@ -302,8 +302,8 @@ export const ChatComposer = React.memo(
       useEffect(() => clearStopArmTimer, [clearStopArmTimer]);
 
       const anyUploading = pendingAttachments.some((a) => a.uploading);
-      const canSend =
-        !running && !anyUploading && (localDraft.trim().length > 0 || pendingAttachments.length > 0);
+      const hasDraftContent = localDraft.trim().length > 0 || pendingAttachments.length > 0;
+      const canSend = !anyUploading && hasDraftContent;
       const totalTokens = usage.promptTokens + usage.completionTokens;
 
       const clearDraftState = () => {
@@ -725,20 +725,34 @@ export const ChatComposer = React.memo(
                   )}
 
                   {running ? (
-                    <button
-                      type="button"
-                      className="composer-send-btn stop"
-                      onClick={onStop}
-                      disabled={stopping}
-                      title={stopping ? "正在停止…" : "停止執行（或連按兩次 Esc）"}
-                      aria-label={stopping ? "正在停止" : "停止執行"}
-                    >
-                      {stopping ? (
-                        <Loader2 size={13} className="spin" />
-                      ) : (
-                        <Square size={12} fill="currentColor" />
+                    <>
+                      {hasDraftContent && (
+                        <button
+                          type="button"
+                          className="composer-send-btn"
+                          onClick={submitDraft}
+                          disabled={!canSend}
+                          title={anyUploading ? "附件上傳中…" : "加入佇列（目前回合完成後自動送出）"}
+                          aria-label="加入排隊佇列"
+                        >
+                          <ArrowUp size={16} strokeWidth={2.25} />
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        className="composer-send-btn stop"
+                        onClick={onStop}
+                        disabled={stopping}
+                        title={stopping ? "正在停止…" : "停止執行（或連按兩次 Esc）"}
+                        aria-label={stopping ? "正在停止" : "停止執行"}
+                      >
+                        {stopping ? (
+                          <Loader2 size={13} className="spin" />
+                        ) : (
+                          <Square size={12} fill="currentColor" />
+                        )}
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"

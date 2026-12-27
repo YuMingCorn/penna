@@ -14,6 +14,7 @@ from penna.cli.render.cards import (
     tool_item_to_card,
 )
 from penna.cli.render.json_out import JsonOutput
+from penna.cli.render.markdown_stream import StreamingMarkdownBuffer
 from penna.cli.render.primitives import (
     AGENT_DOT_STYLE,
     CARD_STATE_STYLE,
@@ -81,6 +82,7 @@ __all__ = [
     "UNPARSEABLE_ARGS_LABEL",
     "JsonOutput",
     "Renderer",
+    "StreamingMarkdownBuffer",
     "ToolRenderSpec",
     "agent_status_text",
     "agent_text",

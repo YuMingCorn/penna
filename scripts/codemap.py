@@ -143,6 +143,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Typed Event -> Rich inline cards, diff previews, themes, spinner, task list, responsive status line, stream-json/json output",
         (
             "cli/render/renderer.py",
+            "cli/render/markdown_stream.py",
             "cli/render/cards.py",
             "cli/render/tools.py",
             "cli/render/status.py",
@@ -263,6 +264,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "runtime/core/compaction.py",
             "context/compact.py",
             "context/compact_clearing.py",
+            "context/compact_incremental.py",
             "context/rehydration.py",
             "context/precompute.py",
             "context/recap.py",
@@ -370,6 +372,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "tools/notebook.py",
             "tools/plan_mode.py",
             "tools/symbols.py",
+            "tools/lsp.py",
             "tools/archive.py",
             "tools/browser.py",
             "tools/ask_user.py",

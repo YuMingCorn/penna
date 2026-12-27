@@ -55,7 +55,7 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 A fresh install starts with an empty model pool. Inside the interactive terminal, run `/model` to save an endpoint permanently, or run `penna setup` before starting.
 
-Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/attach`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Both the TUI and Web UI share a single Sunset dark palette and support file drag-and-drop, clipboard image paste, and multimodal attachments. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
+Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/attach`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Both the TUI and Web UI share the Sunset dark palette and support file drag-and-drop, clipboard image paste, and multimodal attachments. The TUI renders assistant output through a newline-gated streaming Markdown buffer with syntax highlighting, and writes raw output in `-p` and non-TTY modes. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
 
 ### Local Web Studio (`penna web`)
 
@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime.
+`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime. It includes a FIFO Turn Queue, Background Jobs and Session Tasks panels and APIs, streaming GFM rendering, slash commands, live skills hot-reload, and optional two-stage `PermissionClassifier` routing.
 
 ### Headless pipes
 
@@ -92,15 +92,15 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 ### Editor integration and Python SDK
 
-- Start the JSON-RPC 2.0 `stdio` editor server with `penna acp`.
+- Start the JSON-RPC 2.0 `stdio` editor server with `penna acp`, supporting `session/set_mode` and validated base64 `image` prompts.
 - Embed the agent in Python with `from penna import Agent, PermissionResult, query`. See [docs/python-sdk.md](docs/python-sdk.md).
 
 ## Feature overview
 
 | Area | Summary | Guide |
 |---|---|---|
-| Slash commands and tools | 44 slash commands, TUI shortcuts, `!cmd` escape, `/attach` multimodal input, built-in and deferred tools, `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
-| Lifecycle hooks & sandbox | 13 deterministic hook events, 4 handler types, OS sandboxing, domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
+| Slash commands and tools | 45 slash commands, TUI streaming Markdown, shortcuts, `!cmd` escape, `/attach`, deferred `LspQuery` with warm post-edit diagnostics, and `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
+| Lifecycle hooks & sandbox | 13 hook events, 4 handler types, `bwrap` `AF_UNIX` network bridge, Windows `mxc` backend, and domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
 | Skills & plugin packs | Ranked skill discovery, `SKILL.md` frontmatter, marketplaces, trust-gated hooks and MCP. | [Skills and plugins](docs/guides/skills-and-plugins.md) |
 | Memory, subagents & worktrees | Repo-scoped memory with SHA-256 manifest, named agents, task DAG, Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
 | Editor ACP server | JSON-RPC 2.0 `stdio` server, permission option mapping, client config. | [Editor ACP](docs/guides/editor-acp.md) |
@@ -226,13 +226,13 @@ src/penna/
 ├── __init__.py          Public Python SDK exports (Agent, Event, PermissionResult, query)
 ├── cli/                 CLI flags, slash commands, fullscreen TUI, Rich renderer, ACP server
 ├── config/              Layered settings schema, permission rules, and tunable defaults
-├── context/             Session WAL, prompt assembly, compaction, memory, skills, plugins
-├── model/               OpenAI, Anthropic, Gemini, and Codex clients, pricing, ModelPool, structured outputs
+├── context/             Session WAL, prompt assembly, anchored incremental compaction, memory, skills, plugins
+├── model/               OpenAI, Anthropic, Gemini, and Codex clients, ModelPool, two-stage classifier, structured outputs
 ├── permission/          Six-mode rule engine, Bash lexical policy, trust gate, git checkpoints
 ├── runtime/             Agent container, turn loop, streaming executor, LoopGuard, subagents
-├── sandbox/             OS sandboxing (Job Object, bubblewrap, seatbelt, Docker, WSL) and proxy
+├── sandbox/             OS sandboxing (mxc, Job Object, bwrap with AF_UNIX proxy, seatbelt, Docker, WSL) and proxy
 ├── task/                Task DAG store, background runner, git worktree isolation
-├── tools/               Files, notebooks, documents, Bash, Monitor, WebFetch, WebSearch, Browser, AST, MCP, SSH remote
+├── tools/               Files, notebooks, documents, Bash, Monitor, WebFetch, WebSearch, Browser, AST, live LSP, MCP, SSH remote
 ├── trace/               Lossless execution trace recorder, diagnostics, redaction, SFT and ATIF export
 ├── utils/               File locks, attachments, secret redaction, path safety, shell helpers, typed events
 └── web/                 Loopback Starlette and Uvicorn ASGI server, WebSocket hub, ApprovalBroker, bundled static SPA
@@ -252,7 +252,7 @@ install.sh               Linux and macOS shell binary installer
 | Guide | Contents |
 |---|---|
 | [Quick start](docs/quick-start.md) | Installation, model setup, permission modes, and tracing. |
-| [Commands and tools](docs/guides/commands-and-tools.md) | All 44 slash commands, TUI shortcuts, and built-in, deferred, and optional tools. |
+| [Commands and tools](docs/guides/commands-and-tools.md) | All 45 slash commands, TUI shortcuts, and built-in, deferred, and optional tools. |
 | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) | 13 lifecycle hook events, handler types, OS sandboxing backends, and allowlist proxy. |
 | [Skills and plugins](docs/guides/skills-and-plugins.md) | Ranked skill sources, `SKILL.md` frontmatter, plugin packs, marketplaces, and trust gates. |
 | [Memory and subagents](docs/guides/memory-and-subagents.md) | Scoped memory store, extraction, named agents, task DAG, worktrees, and `/jobs`. |
@@ -260,7 +260,7 @@ install.sh               Linux and macOS shell binary installer
 | [Python SDK](docs/python-sdk.md) | Embedding `Agent`, `query()`, event streams, and permission callbacks. |
 | [Architecture](docs/ARCHITECTURE.md) | Twelve subpackage boundaries, turn data flow, and runtime invariants. |
 | [Development](docs/development.md) | Running tests, `mypy`, verification gates, and packaging. |
-| [Benchmarks](benchmarks/README.md) | Six evaluation tracks (AA Public, Agentic Workspace, Harness Ablation, Open-Source Model, Security, Harbor Docker), multi-trial `pass@k`/`pass^k`, `MeteringProxy`, and 3-tier ephemeral dependencies. |
+| [Benchmarks](benchmarks/README.md) | Six evaluation tracks, peer CLI runners (`opencode`, `codex`, `claude-code`, `mini-swe-agent`, `aider`), Harbor resource headroom, multi-trial `pass@k`/`pass^k`, and `MeteringProxy`. |
 | [Glossary](GLOSSARY.md) | Canonical domain terms used across code and documentation. |
 | [Changelog](CHANGELOG.md) | Release history and version notes. |
 | [Contributing](CONTRIBUTING.md) | Contribution workflow, verification gates, and pull request checklist. |

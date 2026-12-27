@@ -89,7 +89,12 @@ from penna.web.projection import (
     serialize_stored_attachment,
 )
 from penna.web.projects import ProjectEntry, ProjectRegistry, scan_session_summaries
-from penna.web.turns import ManagedSession, SessionTurnMixin
+from penna.web.turns import (
+    ManagedSession,
+    SessionTurnMixin,
+    serialize_queued_turn,
+    sync_session_classifier,
+)
 
 __all__ = [
     "MAX_LIVE_PAYLOAD_CHARS",
@@ -411,6 +416,10 @@ class SessionManager(SessionTurnMixin):
                             managed.model_node = pool.role_node_name("lead")
                     except (NoModelConfiguredError, KeyError):
                         pass
+                    managed.cfg.llm_judges_enabled = cfg.llm_judges_enabled
+                    managed.cfg.classifier_timeout = cfg.classifier_timeout
+                    managed.cfg.classifier_two_stage = cfg.classifier_two_stage
+                    sync_session_classifier(managed.agent, pool, cfg)
             self.hub.broadcast("models_updated", {"nodes": pool.node_names()}, droppable=False)
             return pool
 
@@ -558,6 +567,7 @@ class SessionManager(SessionTurnMixin):
         attach_tasks(agent, TaskStore.for_workdir(workdir, session.id))
         attach_worktrees(agent, WorktreeManager(workdir))
         attach_plan_mode(agent)
+        sync_session_classifier(agent, pool, cfg)
 
         sid = session.id
         managed = ManagedSession(
@@ -870,6 +880,7 @@ class SessionManager(SessionTurnMixin):
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
             "subagents": rows,
+            "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],
             "usage": {
                 "promptTokens": usage.prompt_tokens,
                 "completionTokens": usage.completion_tokens,
@@ -912,10 +923,13 @@ class SessionManager(SessionTurnMixin):
         """Single source of truth replayed on every WebSocket connect or reconnect."""
         running_sessions: list[dict[str, object]] = []
         subagents_by_session: dict[str, list[dict[str, object]]] = {}
+        queued_by_session: dict[str, list[dict[str, object]]] = {}
         for managed in self._sessions.values():
             rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
             if rows:
                 subagents_by_session[managed.session_id] = rows
+            if managed.queued_turns:
+                queued_by_session[managed.session_id] = [serialize_queued_turn(q) for q in managed.queued_turns]
             if managed.running:
                 running_sessions.append(
                     {
@@ -931,4 +945,5 @@ class SessionManager(SessionTurnMixin):
             "pendingApprovals": self.approvals.list_approvals(),
             "pendingQuestions": self.approvals.list_questions(),
             "subagentsBySession": subagents_by_session,
+            "queuedTurnsBySession": queued_by_session,
         }

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from penna.sandbox.sandbox import SandboxPolicy
     from penna.tools.bash import JobManager
     from penna.tools.files.images import ImageAttachment
+    from penna.tools.lsp import LspProvider
     from penna.tools.remote.backend import RemoteWorkspace
     from penna.utils.events import Event, PermissionRequest
 
@@ -91,6 +92,7 @@ class ToolContext:
     remote: RemoteWorkspace | None = None
     remote_mtimes: dict[str, float] = field(default_factory=dict)
     web_search_counter: CallCounter | None = None
+    lsp: LspProvider | None = None
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
         """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""

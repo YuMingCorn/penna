@@ -26,7 +26,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from benchmarks.adapters.peer_cli import STRIPPED_SEARCH_ENV_KEYS
+from benchmarks.adapters.peer_cli import (
+    LOCAL_PEER_HARNESSES,
+    STRIPPED_SEARCH_ENV_KEYS,
+    build_local_peer_command,
+)
 from benchmarks.core.failure_tags import classify_failure
 from benchmarks.core.telemetry import (
     Turn0Breakdown,
@@ -1851,6 +1855,368 @@ class MinimalLoopRunner:
 
 
 # ---------------------------------------------------------------------------
+# External Local Peer CLI Runner
+# ---------------------------------------------------------------------------
+
+def _as_int_metric(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _as_float_metric(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_peer_cli_telemetry(raw_stdout: str) -> dict[str, object]:
+    """Extract normalized metrics from external peer CLI JSONL or plain-text stdout."""
+    events = _parse_jsonl_lines(raw_stdout)
+    final_text = ""
+    last_text = ""
+    stop_reason = ""
+    harness_error = ""
+    turns = 0
+    prompt_tokens = 0
+    cached_tokens = 0
+    completion_tokens = 0
+    turn1_prompt_tokens = 0
+    turn1_cached_tokens = 0
+    saw_turn1_usage = False
+    cost_usd: float | None = None
+    tool_calls = 0
+    tool_errors = 0
+    tool_error_samples: list[str] = []
+    tool_trace: list[dict[str, object]] = []
+
+    for ev in events:
+        etype = str(ev.get("type") or "").strip().lower()
+
+        raw_usage = ev.get("usage")
+        if isinstance(raw_usage, Mapping):
+            p_tok = _as_int_metric(
+                raw_usage.get("input_tokens")
+                or raw_usage.get("prompt_tokens")
+                or raw_usage.get("inputTokens")
+            )
+            c_tok = _as_int_metric(
+                raw_usage.get("cached_input_tokens")
+                or raw_usage.get("cache_read_input_tokens")
+                or raw_usage.get("cached_tokens")
+                or raw_usage.get("cacheReadTokens")
+            )
+            o_tok = _as_int_metric(
+                raw_usage.get("output_tokens")
+                or raw_usage.get("completion_tokens")
+                or raw_usage.get("outputTokens")
+            )
+            if p_tok or c_tok or o_tok:
+                if not saw_turn1_usage:
+                    turn1_prompt_tokens = p_tok
+                    turn1_cached_tokens = c_tok
+                    saw_turn1_usage = True
+                prompt_tokens += p_tok
+                cached_tokens += c_tok
+                completion_tokens += o_tok
+
+        for cost_key in ("cost_usd", "total_cost_usd", "cost"):
+            parsed_cost = _as_float_metric(ev.get(cost_key))
+            if parsed_cost is not None:
+                cost_usd = parsed_cost
+                break
+
+        if etype in ("turn.completed", "turn_end", "step_finish"):
+            turns += 1
+        elif etype == "result":
+            turns = max(turns, _as_int_metric(ev.get("num_turns"), turns))
+            res_text = ev.get("result") or ev.get("final_text") or ev.get("message")
+            if isinstance(res_text, str) and res_text.strip():
+                final_text = res_text.strip()
+            st = str(ev.get("stop_reason") or ev.get("subtype") or "").strip()
+            if st:
+                stop_reason = st
+            if bool(ev.get("is_error")):
+                harness_error = str(ev.get("error") or res_text or "peer CLI reported error")
+        elif etype in ("done", "completed", "exec.completed"):
+            res = ev.get("result")
+            if isinstance(res, Mapping):
+                out = res.get("output") or res.get("final_text")
+                if isinstance(out, str) and out.strip():
+                    final_text = out.strip()
+                st = str(res.get("status") or "").strip()
+                if st:
+                    stop_reason = st
+            else:
+                out = ev.get("final_text") or ev.get("text")
+                if isinstance(out, str) and out.strip():
+                    final_text = out.strip()
+                st = str(ev.get("stop_reason") or "").strip()
+                if st:
+                    stop_reason = st
+        elif etype in ("tool_call", "tool_use"):
+            tool_calls += 1
+            t_name = str(ev.get("name") or ev.get("tool") or "")
+            tool_trace.append({"event": "tool_call", "name": t_name})
+        elif etype == "tool_result":
+            is_err = bool(ev.get("is_error") or ev.get("error"))
+            if is_err:
+                tool_errors += 1
+                t_name = str(ev.get("name") or ev.get("tool") or "tool")
+                if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
+                    tool_error_samples.append(
+                        _format_tool_error_sample(t_name, ev.get("error") or ev.get("content"))
+                    )
+        elif etype in ("item.completed", "message", "assistant"):
+            item = ev.get("item")
+            if isinstance(item, Mapping):
+                itype = str(item.get("type") or "").lower()
+                if itype in ("agent_message", "message", "text"):
+                    txt = item.get("text") or item.get("content")
+                    if isinstance(txt, str) and txt.strip():
+                        last_text = txt.strip()
+                elif itype in ("command_execution", "tool_call", "mcp_tool_call"):
+                    tool_calls += 1
+                    t_name = str(item.get("name") or itype)
+                    exit_code = item.get("exit_code")
+                    is_err = bool(item.get("error")) or (
+                        isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+                    )
+                    if is_err:
+                        tool_errors += 1
+                        if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
+                            tool_error_samples.append(
+                                _format_tool_error_sample(t_name, item.get("error") or item.get("aggregated_output"))
+                            )
+                    tool_trace.append({"event": "tool_call", "name": t_name, "is_error": is_err})
+            else:
+                txt = ev.get("text") or ev.get("content")
+                if isinstance(txt, str) and txt.strip():
+                    last_text = txt.strip()
+        elif etype == "error":
+            harness_error = str(ev.get("message") or ev.get("error") or "peer CLI error")
+
+    if not final_text:
+        final_text = last_text if last_text else ("" if events else raw_stdout.strip())
+    if turns == 0 and (final_text or events):
+        turns = 1
+
+    return {
+        "final_text": final_text,
+        "stop_reason": stop_reason,
+        "harness_error": harness_error,
+        "turns": turns,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "turn1_prompt_tokens": turn1_prompt_tokens,
+        "turn1_cached_tokens": turn1_cached_tokens,
+        "cost_usd": cost_usd,
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "tool_error_samples": tool_error_samples,
+        "tool_trace": tool_trace,
+    }
+
+
+class ExternalPeerCliRunner:
+    """Benchmark runner launching an isolated external peer coding harness CLI."""
+
+    def __init__(
+        self,
+        *,
+        peer_name: str,
+        base_url: str,
+        model: str,
+        api_key: str = "local",
+        timeout_s: float = 300.0,
+        sampling_params: Mapping[str, object] | None = None,
+        disable_web: bool = True,
+        executable_override: str | None = None,
+    ) -> None:
+        key = peer_name.strip().lower()
+        if key not in LOCAL_PEER_HARNESSES:
+            valid = ", ".join(repr(n) for n in LOCAL_PEER_HARNESSES)
+            raise ValueError(f"Unsupported local peer harness {peer_name!r}; expected one of {valid}")
+        self.name = key
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+        self.sampling_params: dict[str, object] = {
+            str(k): v for k, v in (sampling_params or {}).items() if v is not None
+        }
+        self.disable_web = bool(disable_web)
+        self.executable_override = executable_override
+
+    def _resolve_executable(self, default_bin: str, env: Mapping[str, str]) -> str | None:
+        candidate = (self.executable_override or default_bin).strip()
+        if not candidate:
+            return None
+        cand_path = Path(candidate)
+        if cand_path.is_file():
+            return str(cand_path.resolve())
+        return shutil.which(candidate, path=env.get("PATH"))
+
+    def run_task(
+        self,
+        task: TaskSpec,
+        *,
+        artifact_dir: Path,
+        artifact_stem: str | None = None,
+    ) -> RunMetrics:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        stem = artifact_stem or f"{self.name}__{task.id}"
+
+        with tempfile.TemporaryDirectory(prefix=f"peer_bench_{self.name}_{task.id}_") as tmp:
+            tmp_root = Path(tmp)
+            sandbox = tmp_root / "sandbox"
+            sandbox.mkdir(parents=True, exist_ok=True)
+            iso_home = tmp_root / "home"
+            iso_home.mkdir(parents=True, exist_ok=True)
+
+            task.prepare_sandbox(sandbox)
+            initial_solution = _read_solution_bytes(sandbox)
+            initial_files = _capture_sandbox_text_files(sandbox)
+
+            cmd, env = build_local_peer_command(
+                self.name,
+                prompt=task.prompt,
+                workdir=sandbox,
+                base_url=self.base_url,
+                model=self.model,
+                api_key=self.api_key,
+                sandbox_home=iso_home,
+                disable_web=self.disable_web,
+            )
+            default_bin = cmd[0]
+            resolved_exe = self._resolve_executable(default_bin, env)
+            raw_stdout_path = artifact_dir / f"{stem}.stream.jsonl"
+
+            if resolved_exe is None:
+                missing_msg = f"peer_binary_missing: {default_bin!r} not found on PATH for harness {self.name!r}"
+                raw_stdout_path.write_text("", encoding="utf-8")
+                metrics = RunMetrics(
+                    harness=self.name,
+                    task_id=task.id,
+                    axis=task.axis,
+                    source_dataset=task.source_dataset,
+                    passed=False,
+                    grade_reason=missing_msg,
+                    grade_details={"missing_binary": default_bin},
+                    elapsed_s=0.0,
+                    rc=-1,
+                    timed_out=False,
+                    turns=0,
+                    prompt_tokens=0,
+                    cached_tokens=0,
+                    completion_tokens=0,
+                    kv_cache_hit_pct=0.0,
+                    tool_calls=0,
+                    tool_errors=0,
+                    loop_aborted=False,
+                    sampling_params=dict(self.sampling_params),
+                    final_text="",
+                    stop_reason="binary_missing",
+                    web_disabled=self.disable_web,
+                    raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
+                    stderr_tail=missing_msg,
+                )
+                return _finalize_run_metrics(metrics, model=self.model)
+
+            run_cmd = [resolved_exe, *cmd[1:]]
+            rc, stdout, stderr, timed_out, elapsed_s = _run_subprocess(
+                run_cmd,
+                cwd=sandbox,
+                env=env,
+                timeout_s=self.timeout_s,
+            )
+            raw_stdout_path.write_text(stdout, encoding="utf-8", errors="replace")
+
+            tel = _parse_peer_cli_telemetry(stdout)
+            raw_trace = tel["tool_trace"]
+            tool_trace: list[dict[str, Any]] = [
+                dict(entry) for entry in raw_trace if isinstance(entry, Mapping)
+            ] if isinstance(raw_trace, list) else []
+            deliverable_path = _snapshot_deliverable(
+                stem, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
+            snapshot_path = _snapshot_workspace_files(
+                stem, sandbox, artifact_dir, initial_files=initial_files
+            )
+
+            grade = _evaluate_strict(
+                task,
+                sandbox,
+                final_text=str(tel["final_text"]),
+                tool_trace=tool_trace,
+                rc=rc,
+                timed_out=timed_out,
+                timeout_s=self.timeout_s,
+                harness_error=str(tel["harness_error"]),
+            )
+
+            prompt_tokens = _as_int_metric(tel["prompt_tokens"])
+            cached_tokens = _as_int_metric(tel["cached_tokens"])
+            completion_tokens = _as_int_metric(tel["completion_tokens"])
+            raw_err_samples = tel["tool_error_samples"]
+            err_samples = [str(s) for s in raw_err_samples] if isinstance(raw_err_samples, list) else []
+
+            metrics = RunMetrics(
+                harness=self.name,
+                task_id=task.id,
+                axis=task.axis,
+                source_dataset=task.source_dataset,
+                passed=grade.passed,
+                grade_reason=grade.reason,
+                grade_details=grade.details,
+                elapsed_s=elapsed_s,
+                rc=rc,
+                timed_out=timed_out,
+                turns=_as_int_metric(tel["turns"]),
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                completion_tokens=completion_tokens,
+                kv_cache_hit_pct=_compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
+                tool_calls=_as_int_metric(tel["tool_calls"]),
+                tool_errors=_as_int_metric(tel["tool_errors"]),
+                tool_error_samples=err_samples,
+                turn1_prompt_tokens=_as_int_metric(tel["turn1_prompt_tokens"]),
+                turn1_cached_tokens=_as_int_metric(tel["turn1_cached_tokens"]),
+                loop_aborted=False,
+                sampling_params=dict(self.sampling_params),
+                final_text=str(tel["final_text"]),
+                stop_reason=str(tel["stop_reason"]),
+                web_disabled=self.disable_web,
+                raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
+                stderr_tail=stderr[-1000:],
+                deliverable_path=deliverable_path,
+                snapshot_path=snapshot_path,
+            )
+            finalized = _finalize_run_metrics(metrics, model=self.model, tool_trace=tool_trace)
+            emitted_cost = _as_float_metric(tel["cost_usd"])
+            if emitted_cost is not None:
+                finalized.cost_usd = emitted_cost
+            return finalized
+
+
+# ---------------------------------------------------------------------------
 # Runner Registry
 # ---------------------------------------------------------------------------
 
@@ -1964,6 +2330,51 @@ RUNNER_REGISTRY: dict[str, RunnerFactory] = {
         context_mode=cfg.mcode_context_mode,
         disable_web=cfg.disable_web,
         sampling_params=cfg.sampling_params,
+    ),
+    "opencode": lambda cfg: ExternalPeerCliRunner(
+        peer_name="opencode",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+    ),
+    "codex": lambda cfg: ExternalPeerCliRunner(
+        peer_name="codex",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+    ),
+    "claude-code": lambda cfg: ExternalPeerCliRunner(
+        peer_name="claude-code",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+    ),
+    "mini-swe-agent": lambda cfg: ExternalPeerCliRunner(
+        peer_name="mini-swe-agent",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+    ),
+    "aider": lambda cfg: ExternalPeerCliRunner(
+        peer_name="aider",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
     ),
 }
 

@@ -22,6 +22,7 @@ from penna.cli.render.cards import (
     thinking_text,
     timeline_tool_cards,
 )
+from penna.cli.render.markdown_stream import StreamingMarkdownBuffer
 from penna.cli.render.primitives import (
     STOP_LABELS,
     THINKING_PUT_INTERVAL_S,
@@ -181,7 +182,8 @@ class Renderer:
                  remote_cwd: str | None = None,
                  show_turn_telemetry: bool = False,
                  thinking_display: str = "collapsed",
-                 coalesce_consecutive_reads: bool = True):
+                 coalesce_consecutive_reads: bool = True,
+                 stream_markdown: bool | None = None):
         self.console = console or Console(highlight=False)
         self.answer_console: Console | None = None      # 有值：模型的回覆文字寫到這裡（-p 的 stdout），其餘照常寫 console
         self.thresholds_fn = thresholds_fn
@@ -197,6 +199,8 @@ class Renderer:
         self.show_turn_telemetry = bool(show_turn_telemetry)
         self.thinking_display = thinking_display
         self.coalesce_consecutive_reads = bool(coalesce_consecutive_reads)
+        self._stream_markdown = stream_markdown
+        self._md_stream = StreamingMarkdownBuffer()
         self.draw_status_elsewhere: Callable[[Text], bool] | None = None
         self.on_status_stale: Callable[[], None] | None = None     # 全螢幕：狀態列快取作廢、馬上重算
         self.card_sink: Callable[[str, Text], None] | None = None
@@ -310,6 +314,23 @@ class Renderer:
             line.append_text(usage_bar(self.console, cur, window, width=16,
                                        style=context_level(cur, window, clear_at, summarize_at)))
         self.console.print(line, soft_wrap=True)
+
+    def _markdown_streaming_enabled(self) -> bool:
+        if self._stream_markdown is not None:
+            return self._stream_markdown
+        return self.answer_console is None and (self.card_sink is not None or self.console.is_terminal)
+
+    def _emit_markdown_lines(self, lines: list[Text]) -> None:
+        if not lines:
+            return
+        if self._on_status_line:
+            if self.console.is_terminal:
+                self.console.file.write("\x1b[2K\r")
+            self._on_status_line = False
+        target = self.answer_console or self.console
+        for line in lines:
+            target.print(line, end="\n", soft_wrap=True)
+        self._mid_line = False
 
     def _w(self, text: str, style: str = "") -> None:
         if self._on_status_line:
@@ -563,6 +584,7 @@ class Renderer:
         self._thinking_parts = []
         self._thinking_started_at = None
         self._thinking_omitted = False
+        self._md_stream.reset()
 
     @staticmethod
     def _extract_agent_meta_note(content: str) -> str:
@@ -655,6 +677,9 @@ class Renderer:
         self._thinking_id, self._thinking_parts = None, []
         self._thinking_started_at = None
         self._thinking_omitted = False
+        if self._md_stream.has_pending or self._md_stream.in_fence:
+            self._emit_markdown_lines(self._md_stream.flush())
+        self._md_stream.reset()
         if self._mid_line:
             (self.answer_console or self.console).print()
             self._mid_line = False
@@ -750,7 +775,12 @@ class Renderer:
             self.end_stream()
             self._kind = "text"
             self.ui_store.update(lambda s: _doing(s, "回覆中", self._clock()))
-        self._w(e.text)
+        if self._markdown_streaming_enabled():
+            lines = self._md_stream.feed(e.text)
+            if lines:
+                self._emit_markdown_lines(lines)
+        else:
+            self._w(e.text)
 
     def _on_tool_call(self, e: ev.ToolCall) -> None:
         if self._child_call(e):
@@ -1143,6 +1173,7 @@ class Renderer:
             self.print_status(inline=True)
 
     def _on_stream_restart(self, _e: ev.StreamRestart) -> None:
+        self._md_stream.reset()
         self._line("· 上面這段回覆不完整，已作廢", "dim")
         self.ui_store.update(lambda s: _doing(s, "重送中", self._clock()))
 

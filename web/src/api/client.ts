@@ -1,6 +1,7 @@
 /** Typed REST client and resilient multiplexed WebSocket client with SendWait reconnect queue. */
 
 import type {
+  BackgroundJobInfo,
   BrowseDirsPayload,
   FileEntry,
   FileReadPayload,
@@ -10,9 +11,11 @@ import type {
   PermissionMode,
   PluginsPayload,
   ProjectEntry,
+  QueuedTurn,
   RewindTimelinePayload,
   SessionDetailPayload,
   SessionSummary,
+  SessionTaskInfo,
   SettingsViewPayload,
   SlashCatalogPayload,
   SlashExecResponse,
@@ -188,15 +191,37 @@ export const api = {
     }
   ) =>
     requestJson<{
+      status?: "queued" | "started";
       accepted: boolean;
       duplicate: boolean;
       optimisticId: string;
       attachments?: WebAttachment[];
       skills?: LoadedSkillRef[];
       displayContent?: string;
+      queuedTurn?: QueuedTurn;
+      queuedTurns?: QueuedTurn[];
     }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getQueue: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/queue`
+    ),
+
+  removeQueuedTurn: (projectId: string, sessionId: string, turnId: string) =>
+    requestJson<{ ok: boolean; removed: boolean; turnId: string; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+        sessionId
+      )}/queue/${encodeURIComponent(turnId)}`,
+      { method: "DELETE" }
+    ),
+
+  clearQueue: (projectId: string, sessionId: string) =>
+    requestJson<{ ok: boolean; cleared: number; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/queue`,
+      { method: "DELETE" }
     ),
 
   getSlashCatalog: (projectId: string, sessionId?: string) =>
@@ -480,6 +505,24 @@ export const api = {
         sessionId
       )}/subagents/${encodeURIComponent(agentId)}/stop`,
       { method: "POST" }
+    ),
+
+  listJobs: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; jobs: BackgroundJobInfo[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/jobs`
+    ),
+
+  stopJob: (projectId: string, sessionId: string, jobId: string) =>
+    requestJson<{ ok: boolean; jobId: string; stopped: boolean; message: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+        sessionId
+      )}/jobs/${encodeURIComponent(jobId)}/stop`,
+      { method: "POST" }
+    ),
+
+  listTasks: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; tasks: SessionTaskInfo[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/tasks`
     ),
 };
 

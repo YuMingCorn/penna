@@ -126,7 +126,7 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 |---|---|---|
 | `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte verified base64 attachments). |
 | `Write` | No | Creates, overwrites, or deletes workspace files and memory topic files inside configured memory directories. |
-| `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, and optional reindent tolerance. |
+| `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, optional reindent tolerance, and warm post-edit LSP error diagnostics. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
 | `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
@@ -140,6 +140,7 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 | `ReadSessionArchive` | Yes | Retrieves original conversation turns from the session WAL after compaction. |
 | `SymbolOutline` | Yes | Extracts AST symbol outlines in local workspaces (omitted in SSH remote mode). |
 | `RepoMap` | Yes | Builds a compact repository symbol map in local workspaces (omitted in SSH remote mode). |
+| `LspQuery` | Yes | Queries an on-demand language server for `definition`, `references`, `hover`, `diagnostics`, or `document_symbols` in local workspaces (omitted in SSH remote mode). |
 | `WebSearch` | Yes | Optional web search tool enabled only when a search provider is configured. |
 
 ### `WebSearch` provider configuration

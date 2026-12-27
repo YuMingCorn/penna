@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -16,7 +17,8 @@ import httpx
 from penna.context.project import ProjectContext
 from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import session_turn_lock
-from penna.model.client import ModelHTTPError
+from penna.model.classifier import PermissionClassifier
+from penna.model.client import ModelClient, ModelHTTPError
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime.agent.defs import load_agent_defs
 from penna.runtime.agent.wiring import attach_subagents
@@ -68,10 +70,136 @@ if TYPE_CHECKING:
     from penna.web.projects import ProjectEntry, ProjectRegistry
 
 __all__ = [
+    "CLASSIFIER_DISABLED_JUDGES_REASON",
+    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "ManagedSession",
+    "QueuedTurn",
     "SessionTurnMixin",
     "broadcast_runtime_event",
+    "serialize_queued_turn",
+    "sync_session_classifier",
 ]
+
+CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：LLM 判斷已停用（llm_judges_enabled=false），改回詢問"
+CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
+
+
+def _resolve_classifier_model_for_web(pool: ModelPool | None) -> ModelClient | None:
+    if pool is None or not pool.is_configured:
+        return None
+    explicit = (pool.routing.get("classifier") or "").strip()
+    if explicit and explicit in pool.models:
+        try:
+            return pool.for_role("classifier")
+        except (NoModelConfiguredError, KeyError):
+            return None
+    try:
+        return pool.for_role("classifier")
+    except (NoModelConfiguredError, KeyError):
+        return None
+
+
+def sync_session_classifier(managed_agent: Agent, pool: ModelPool | None, cfg: Config) -> None:
+    """Wire or fail-close the PermissionClassifier on a Web session's PermissionEngine."""
+    perms = managed_agent.services.permissions
+    if perms is None:
+        return
+    if not cfg.llm_judges_enabled:
+        perms.classifier = None
+        perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
+        return
+    clf_model = _resolve_classifier_model_for_web(pool)
+    if clf_model is None:
+        perms.classifier = None
+        perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+        return
+    timeout = float(cfg.classifier_timeout)
+    two_stage = bool(cfg.classifier_two_stage)
+    existing = perms.classifier
+    if isinstance(existing, PermissionClassifier):
+        existing.model = clf_model
+        existing.timeout = timeout
+        existing.pool = pool
+        existing.two_stage = two_stage
+        existing.activity_registry = managed_agent.services.agent_registry
+        perms.classifier_disabled_reason = ""
+        return
+    clf = PermissionClassifier(
+        clf_model,
+        timeout=timeout,
+        pool=pool,
+        two_stage=two_stage,
+        activity_registry=managed_agent.services.agent_registry,
+        on_usage=lambda p, c: managed_agent.scope.usage.root().child("classifier").call(p, c),
+    )
+    perms.classifier = clf
+    perms.classifier_disabled_reason = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedTurn:
+    """Follow-up user turn queued FIFO while a Web session is actively running."""
+
+    id: str
+    prompt: str
+    attachments: tuple[str, ...]
+    created_at: str
+    optimistic_id: str | None = None
+    workspace_paths: tuple[str, ...] = ()
+    mode: str | None = None
+    model_node: str | None = None
+
+
+def serialize_queued_turn(item: QueuedTurn) -> dict[str, object]:
+    """Serialize a QueuedTurn into a camelCase JSON payload for REST and WebSocket frames."""
+    return {
+        "id": item.id,
+        "prompt": item.prompt,
+        "attachments": list(item.attachments),
+        "workspacePaths": list(item.workspace_paths),
+        "createdAt": item.created_at,
+        "optimisticId": item.optimistic_id,
+    }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _serialize_session_tasks(managed: ManagedSession) -> list[dict[str, object]]:
+    store = managed.agent.services.tasks
+    if store is None:
+        return []
+    try:
+        tasks = store.list()
+    except (OSError, ValueError):
+        return []
+    return [
+        {
+            "id": t.id,
+            "subject": t.subject,
+            "status": t.status,
+            "owner": t.owner,
+            "blockedBy": list(t.blockedBy),
+            "updatedAt": t.updated_at or str(t.updatedAt),
+        }
+        for t in tasks
+    ]
+
+
+def _broadcast_queue(hub: WsHub, managed: ManagedSession) -> list[dict[str, object]]:
+    items = [serialize_queued_turn(q) for q in managed.queued_turns]
+    hub.broadcast(
+        "queue_updated",
+        {
+            "projectId": managed.project_id,
+            "sessionId": managed.session_id,
+            "queuedTurns": items,
+            "serverTime": time.time(),
+        },
+        droppable=False,
+    )
+    return items
 
 
 @dataclass(slots=True)
@@ -92,6 +220,7 @@ class ManagedSession:
     optimistic_indices: dict[int, str] = field(default_factory=dict)
     seen_optimistic_ids: set[str] = field(default_factory=set)
     tool_started_at: dict[str, float] = field(default_factory=dict)
+    queued_turns: list[QueuedTurn] = field(default_factory=list)
     controller_lease: ControllerLease | None = None
     read_only: bool = False
     controller_holder: ControllerLease | None = None
@@ -285,6 +414,162 @@ def _build_slash_catalog_from_project(
     }
 
 
+def _launch_turn(
+    host: _TurnHost,
+    managed: ManagedSession,
+    *,
+    prompt: str,
+    optimistic_id: str,
+    mode: str | None = None,
+    model_node: str | None = None,
+    attachment_ids: Sequence[str] = (),
+    workspace_paths: Sequence[str] = (),
+    resolved_attachments: Sequence[UserAttachment] | None = None,
+    attachment_metas: list[dict[str, object]] | None = None,
+    record_optimistic: bool = True,
+) -> dict[str, object]:
+    project_id = managed.project_id
+    session_id = managed.session_id
+    if resolved_attachments is None or attachment_metas is None:
+        project_root = Path(host.require_project(project_id).path).resolve()
+        resolved_attachments, attachment_metas = _resolve_turn_attachments(
+            host,
+            project_id,
+            session_id,
+            project_root,
+            attachment_ids,
+            workspace_paths,
+        )
+    if not prompt and not resolved_attachments:
+        raise ValueError("Message text or at least one valid attachment is required.")
+
+    if mode is not None or model_node is not None:
+        host.update_session_settings(project_id, session_id, mode=mode, model_node=model_node)
+
+    if managed.agent.scope.model is None:
+        pool = host.get_shared_pool(managed.workdir)
+        if not pool.is_configured:
+            raise RuntimeError("No Model Node is configured yet. Open Models & Settings to add one.")
+        managed.agent.scope.model = pool.for_role("lead")
+        managed.model_node = pool.role_node_name("lead")
+
+    proj = _refresh_session_project(host, managed)
+    expanded = expand_web_skills(
+        prompt,
+        proj,
+        managed.agent.scope.session,
+        tool_names=managed.agent.scope.tools.names(),
+    )
+    if expanded is not None:
+        model_prompt = expanded.model_prompt
+        display_prompt = expanded.display_prompt
+        loaded_skills: list[dict[str, object]] = [
+            {"name": s.name, "command": s.command, "source": s.source}
+            for s in expanded.skills
+        ]
+        for warning in expanded.warnings:
+            host.hub.broadcast(
+                "session_notice",
+                {
+                    "projectId": project_id,
+                    "sessionId": session_id,
+                    "text": warning,
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+    else:
+        model_prompt = prompt
+        display_prompt = prompt
+        loaded_skills = []
+
+    if optimistic_id:
+        if record_optimistic:
+            managed.seen_optimistic_ids.add(optimistic_id)
+        expected_idx = len(managed.agent.scope.session.messages)
+        managed.optimistic_indices[expected_idx] = optimistic_id
+
+    managed.running = True
+    managed.cancel_event = asyncio.Event()
+    managed.touch()
+
+    start_payload: dict[str, object] = {
+        "projectId": project_id,
+        "sessionId": session_id,
+        "running": True,
+        "reason": "turn_start",
+        "modelNode": managed.model_node,
+        "mode": managed.agent.config.mode,
+        "optimisticId": optimistic_id,
+        "displayContent": display_prompt,
+        "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],
+        "serverTime": time.time(),
+    }
+    if attachment_metas:
+        start_payload["attachments"] = attachment_metas
+    if loaded_skills:
+        start_payload["skills"] = loaded_skills
+    host.hub.broadcast("session_running", start_payload, droppable=False)
+    if optimistic_id or attachment_metas or loaded_skills:
+        user_msg_payload: dict[str, object] = {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "optimisticId": optimistic_id,
+            "content": display_prompt,
+            "attachments": attachment_metas,
+            "serverTime": time.time(),
+        }
+        if loaded_skills:
+            user_msg_payload["skills"] = loaded_skills
+        host.hub.broadcast("user_message", user_msg_payload, droppable=False)
+    managed.active_task = asyncio.create_task(
+        _run_turn(host, managed, model_prompt, optimistic_id, resolved_attachments)
+    )
+    return {
+        "accepted": True,
+        "duplicate": False,
+        "sessionId": session_id,
+        "optimisticId": optimistic_id,
+        "modelNode": managed.model_node,
+        "mode": managed.agent.config.mode,
+        "running": True,
+        "attachments": attachment_metas,
+        "skills": loaded_skills,
+        "displayContent": display_prompt,
+        "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],
+    }
+
+
+def _drain_next_queued_turn(host: _TurnHost, managed: ManagedSession) -> None:
+    while managed.queued_turns and not managed.running and not managed.cancel_event.is_set():
+        next_turn = managed.queued_turns.pop(0)
+        _broadcast_queue(host.hub, managed)
+        try:
+            host.ensure_controller_writable(managed)
+            _launch_turn(
+                host,
+                managed,
+                prompt=next_turn.prompt,
+                optimistic_id=next_turn.optimistic_id or "",
+                mode=next_turn.mode,
+                model_node=next_turn.model_node,
+                attachment_ids=next_turn.attachments,
+                workspace_paths=next_turn.workspace_paths,
+                record_optimistic=False,
+            )
+            return
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttachmentError) as exc:
+            host.hub.broadcast(
+                "turn_error",
+                {
+                    "projectId": managed.project_id,
+                    "sessionId": managed.session_id,
+                    "message": f"Queued turn failed: {type(exc).__name__}: {exc}",
+                },
+                droppable=False,
+            )
+
+
 async def _run_turn(
     host: _TurnHost,
     managed: ManagedSession,
@@ -296,6 +581,7 @@ async def _run_turn(
     sid = managed.session_id
     agent = managed.agent
     stop_reason = "end_turn"
+    was_cancelled = False
 
     async def _can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
         return await host.approvals.request_approval(
@@ -332,6 +618,7 @@ async def _run_turn(
                     session.flush()
     except asyncio.CancelledError:
         stop_reason = "interrupted"
+        was_cancelled = True
     except NoModelConfiguredError as exc:
         stop_reason = "error"
         host.hub.broadcast(
@@ -364,6 +651,7 @@ async def _run_turn(
                 "modelNode": managed.model_node,
                 "mode": agent.config.mode,
                 "optimisticId": optimistic_id,
+                "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],
                 "messages": project_messages_for_web(
                     sid,
                     agent.scope.session.messages,
@@ -376,6 +664,8 @@ async def _run_turn(
             },
             droppable=False,
         )
+        if not was_cancelled and stop_reason != "interrupted" and not managed.cancel_event.is_set() and managed.queued_turns:
+            _drain_next_queued_turn(host, managed)
 
 
 def broadcast_runtime_event(
@@ -461,6 +751,19 @@ def broadcast_runtime_event(
     elif isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
         rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
         hub.broadcast("subagents_updated", {**base, "subagents": rows}, droppable=False)
+    elif isinstance(event, ev.TaskChanged):
+        tasks = _serialize_session_tasks(managed)
+        hub.broadcast(
+            "tasks_updated",
+            {
+                **base,
+                "taskId": event.task_id,
+                "subject": event.subject,
+                "status": event.status,
+                "tasks": tasks,
+            },
+            droppable=False,
+        )
 
 
 class SessionTurnMixin:
@@ -740,112 +1043,90 @@ class SessionTurnMixin:
                 "running": managed.running,
             }
         if managed.running:
-            raise RuntimeError("Session is already generating; wait for completion or stop it first.")
-
-        project_root = Path(self.require_project(project_id).path).resolve()
-        resolved_attachments, attachment_metas = _resolve_turn_attachments(
-            self,
-            project_id,
-            session_id,
-            project_root,
-            attachment_ids,
-            workspace_paths,
-        )
-        if not prompt and not resolved_attachments:
-            raise ValueError("Message text or at least one valid attachment is required.")
-
-        if mode is not None or model_node is not None:
-            self.update_session_settings(project_id, session_id, mode=mode, model_node=model_node)
-
-        if managed.agent.scope.model is None:
-            pool = self.get_shared_pool(managed.workdir)
-            if not pool.is_configured:
-                raise RuntimeError("No Model Node is configured yet. Open Models & Settings to add one.")
-            managed.agent.scope.model = pool.for_role("lead")
-            managed.model_node = pool.role_node_name("lead")
-
-        proj = _refresh_session_project(self, managed)
-        expanded = expand_web_skills(
-            prompt,
-            proj,
-            managed.agent.scope.session,
-            tool_names=managed.agent.scope.tools.names(),
-        )
-        if expanded is not None:
-            model_prompt = expanded.model_prompt
-            display_prompt = expanded.display_prompt
-            loaded_skills: list[dict[str, object]] = [
-                {"name": s.name, "command": s.command, "source": s.source}
-                for s in expanded.skills
-            ]
-            for warning in expanded.warnings:
-                self.hub.broadcast(
-                    "session_notice",
-                    {
-                        "projectId": project_id,
-                        "sessionId": session_id,
-                        "text": warning,
-                        "serverTime": time.time(),
-                    },
-                    droppable=False,
-                )
-        else:
-            model_prompt = prompt
-            display_prompt = prompt
-            loaded_skills = []
-
-        if optimistic_id:
-            managed.seen_optimistic_ids.add(optimistic_id)
-            expected_idx = len(managed.agent.scope.session.messages)
-            managed.optimistic_indices[expected_idx] = optimistic_id
-
-        managed.running = True
-        managed.cancel_event = asyncio.Event()
-        managed.touch()
-
-        start_payload: dict[str, object] = {
-            "projectId": project_id,
-            "sessionId": session_id,
-            "running": True,
-            "reason": "turn_start",
-            "modelNode": managed.model_node,
-            "mode": managed.agent.config.mode,
-            "optimisticId": optimistic_id,
-            "displayContent": display_prompt,
-            "serverTime": time.time(),
-        }
-        if attachment_metas:
-            start_payload["attachments"] = attachment_metas
-        if loaded_skills:
-            start_payload["skills"] = loaded_skills
-        self.hub.broadcast("session_running", start_payload, droppable=False)
-        if optimistic_id or attachment_metas or loaded_skills:
-            user_msg_payload: dict[str, object] = {
-                "projectId": project_id,
+            project_root = Path(self.require_project(project_id).path).resolve()
+            resolved_attachments, attachment_metas = _resolve_turn_attachments(
+                self,
+                project_id,
+                session_id,
+                project_root,
+                attachment_ids,
+                workspace_paths,
+            )
+            if not prompt and not resolved_attachments:
+                raise ValueError("Message text or at least one valid attachment is required.")
+            queued = QueuedTurn(
+                id=f"q-{uuid.uuid4().hex[:10]}",
+                prompt=prompt,
+                attachments=tuple(a.strip() for a in attachment_ids if a.strip()),
+                created_at=_utc_now_iso(),
+                optimistic_id=optimistic_id or None,
+                workspace_paths=tuple(p.strip() for p in workspace_paths if p.strip()),
+                mode=mode,
+                model_node=model_node,
+            )
+            if optimistic_id:
+                managed.seen_optimistic_ids.add(optimistic_id)
+            managed.queued_turns.append(queued)
+            managed.touch()
+            queued_payload = serialize_queued_turn(queued)
+            all_queued = _broadcast_queue(self.hub, managed)
+            return {
+                "status": "queued",
+                "accepted": True,
+                "duplicate": False,
                 "sessionId": session_id,
                 "optimisticId": optimistic_id,
-                "content": display_prompt,
+                "running": True,
                 "attachments": attachment_metas,
-                "serverTime": time.time(),
+                "queuedTurn": queued_payload,
+                "queuedTurns": all_queued,
             }
-            if loaded_skills:
-                user_msg_payload["skills"] = loaded_skills
-            self.hub.broadcast("user_message", user_msg_payload, droppable=False)
-        managed.active_task = asyncio.create_task(
-            _run_turn(self, managed, model_prompt, optimistic_id, resolved_attachments)
+
+        return _launch_turn(
+            self,
+            managed,
+            prompt=prompt,
+            optimistic_id=optimistic_id,
+            mode=mode,
+            model_node=model_node,
+            attachment_ids=attachment_ids,
+            workspace_paths=workspace_paths,
         )
-        return {
-            "accepted": True,
-            "duplicate": False,
-            "sessionId": session_id,
-            "optimisticId": optimistic_id,
-            "modelNode": managed.model_node,
-            "mode": managed.agent.config.mode,
-            "running": True,
-            "attachments": attachment_metas,
-            "skills": loaded_skills,
-            "displayContent": display_prompt,
-        }
+
+    def list_queue(self: _TurnHost, project_id: str, session_id: str) -> list[dict[str, object]]:
+        """Return serialized queued follow-up turns for a session."""
+        managed = self.get_or_load_session(project_id, session_id)
+        return [serialize_queued_turn(q) for q in managed.queued_turns]
+
+    def remove_queued_turn(
+        self: _TurnHost,
+        project_id: str,
+        session_id: str,
+        turn_id: str,
+    ) -> tuple[bool, list[dict[str, object]]]:
+        """Remove a single queued turn by ID and broadcast queue_updated if found."""
+        managed = self.get_or_load_session(project_id, session_id)
+        before = len(managed.queued_turns)
+        managed.queued_turns = [q for q in managed.queued_turns if q.id != turn_id]
+        removed = len(managed.queued_turns) < before
+        if removed:
+            items = _broadcast_queue(self.hub, managed)
+            return True, items
+        return False, [serialize_queued_turn(q) for q in managed.queued_turns]
+
+    def clear_queue(
+        self: _TurnHost,
+        project_id: str,
+        session_id: str,
+    ) -> tuple[int, list[dict[str, object]]]:
+        """Clear all queued turns for a session and broadcast queue_updated if any were removed."""
+        managed = self.get_or_load_session(project_id, session_id)
+        cleared = len(managed.queued_turns)
+        if cleared > 0:
+            managed.queued_turns.clear()
+            items = _broadcast_queue(self.hub, managed)
+            return cleared, items
+        return 0, []
 
     async def stop_session(self: _TurnHost, project_id: str, session_id: str) -> bool:
         """Single non-silent cancellation entry point for an active session turn."""
@@ -864,12 +1145,16 @@ class SessionTurnMixin:
             )
             return False
         was_running = managed.running
+        had_queued = bool(managed.queued_turns)
+        managed.queued_turns.clear()
         managed.cancel_event.set()
         self.approvals.cancel_session(session_id)
         if managed.active_task is not None and not managed.active_task.done():
             managed.active_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await managed.active_task
+        if had_queued:
+            _broadcast_queue(self.hub, managed)
         if not was_running:
             self.hub.broadcast(
                 "session_running",

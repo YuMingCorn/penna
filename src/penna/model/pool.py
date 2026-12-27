@@ -237,14 +237,12 @@ class RoleModel:
         return self.overrides.over(base_sampling)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
-        if isinstance(self.base, OpenAIModel):
-            stream = self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
-        else:
-            stream = call_stream(self.base, messages, tools, sampling=self.overrides, output_schema=output_schema)
-        if self.priority is None:
-            return stream
-        return _stream_with_priority(self.priority, stream)
+               output_schema: OutputSchema | None = None, sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
+        effective = sampling.over(self.overrides) if sampling is not None else self.overrides
+        stream = (self.base.stream(messages, tools, sampling=effective, output_schema=output_schema)
+                  if isinstance(self.base, OpenAIModel)
+                  else call_stream(self.base, messages, tools, sampling=effective, output_schema=output_schema))
+        return stream if self.priority is None else _stream_with_priority(self.priority, stream)
 
 
 @dataclass(frozen=True)
@@ -774,9 +772,9 @@ class FailoverModel:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
+               output_schema: OutputSchema | None = None, sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
         return self._pool.stream_with_fallback(self._model, messages, tools, role=self._role,
-                                               notify=self._pool.post_notice, output_schema=output_schema)
+                                               notify=self._pool.post_notice, output_schema=output_schema, sampling=sampling)
 
 
 class ModelPool:
@@ -1922,21 +1920,18 @@ class ModelPool:
                                          on_retry=on_retry, output_schema=output_schema)
 
     def stream_with_fallback(self, model: ModelClient | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                             *, role: str, served: dict[str, Any] | None = None,
-                             notify: Callable[[ev.Notice], None] | None = None,
-                             on_retry: RetryCallback | None = None,
-                             output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
+                             *, role: str, served: dict[str, Any] | None = None, notify: Callable[[ev.Notice], None] | None = None,
+                             on_retry: RetryCallback | None = None, output_schema: OutputSchema | None = None,
+                             sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
         if model is None:
             raise NoModelConfiguredError(role=role)
-        priority = _priority_for_role(role)
-        node = self.node_of(model)
+        priority, node = _priority_for_role(role), self.node_of(model)
         if node is None:
-            return _stream_with_priority(priority, call_stream(model, messages, tools, output_schema=output_schema))
-        return _stream_with_priority(
-            priority,
-            self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role,
-                               on_retry=on_retry, output_schema=output_schema),
-        )
+            return _stream_with_priority(priority, call_stream(model, messages, tools, output_schema=output_schema, sampling=sampling))
+        overrides = getattr(model, "overrides", None)
+        eff = sampling.over(overrides) if sampling is not None and isinstance(overrides, Sampling) else (sampling or overrides)
+        return _stream_with_priority(priority, self._stream_chain(node, eff, messages, tools, served, notify, role,
+                                                                  on_retry=on_retry, output_schema=output_schema))
 
     def _disable_connect_retries(self, names: list[str]) -> None:
         for each in names:

@@ -651,6 +651,42 @@ async def stop_session(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "stopped": stopped, "sessionId": sid})
 
 
+async def get_queue(request: Request) -> JSONResponse:
+    mgr = require_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    try:
+        items = mgr.list_queue(pid, sid)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    return JSONResponse({"projectId": pid, "sessionId": sid, "queuedTurns": items})
+
+
+async def delete_queued_turn(request: Request) -> JSONResponse:
+    mgr = require_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    turn_id = str(request.path_params["turn_id"])
+    try:
+        removed, items = mgr.remove_queued_turn(pid, sid, turn_id)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    if not removed:
+        return JSONResponse({"error": f"Queued turn not found: {turn_id}"}, status_code=404)
+    return JSONResponse({"ok": True, "removed": True, "turnId": turn_id, "queuedTurns": items})
+
+
+async def clear_session_queue(request: Request) -> JSONResponse:
+    mgr = require_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    try:
+        cleared, items = mgr.clear_queue(pid, sid)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    return JSONResponse({"ok": True, "cleared": cleared, "queuedTurns": items})
+
+
 async def list_approvals(request: Request) -> JSONResponse:
     mgr = require_manager(request)
     sid = request.query_params.get("sessionId")
@@ -760,6 +796,9 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}/sessions/{session_id}/takeover", takeover_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/takeover", takeover_session_by_id, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/stop", stop_session, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/queue", get_queue, methods=["GET"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/queue", clear_session_queue, methods=["DELETE"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/queue/{turn_id}", delete_queued_turn, methods=["DELETE"]),
         Route("/api/approvals", list_approvals, methods=["GET"]),
         Route("/api/approvals/{request_id}/decide", decide_approval, methods=["POST"]),
         Route("/api/questions/{request_id}/answer", answer_question, methods=["POST"]),

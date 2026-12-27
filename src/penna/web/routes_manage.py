@@ -866,6 +866,75 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=404)
         return JSONResponse({"ok": True, "stopped": stopped})
 
+    async def list_jobs_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        jobs_mgr = managed.agent.services.jobs
+        items: list[dict[str, object]] = []
+        if jobs_mgr is not None:
+            for job in jobs_mgr.jobs.values():
+                pid_val = int(job.proc.pid) if job.proc is not None and job.proc.pid is not None else None
+                exit_code = job.proc.returncode if (job.done and job.proc is not None) else None
+                items.append(
+                    {
+                        "id": job.id,
+                        "command": job.command,
+                        "status": "done" if job.done else "running",
+                        "pid": pid_val,
+                        "startedAt": job.started_at,
+                        "finishedAt": job.finished_at,
+                        "exitCode": exit_code,
+                        "isMonitor": job.monitor is not None,
+                        "tail": job.tail(2000),
+                        "tailLines": list(job.tail_lines(20)),
+                    }
+                )
+        items.sort(key=lambda j: float(j["startedAt"]) if isinstance(j["startedAt"], (int, float)) else 0.0, reverse=True)
+        return JSONResponse({"projectId": project_id, "sessionId": session_id, "jobs": items})
+
+    async def stop_job_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        job_id = request.path_params["job_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        jobs_mgr = managed.agent.services.jobs
+        if jobs_mgr is None or job_id not in jobs_mgr.jobs:
+            return JSONResponse({"error": f"Background job not found: {job_id}"}, status_code=404)
+        job = jobs_mgr.jobs[job_id]
+        was_running = not job.done
+        message = jobs_mgr.kill(job_id)
+        return JSONResponse({"ok": True, "jobId": job_id, "stopped": was_running, "message": message})
+
+    async def list_tasks_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = managed.agent.services.tasks
+        items: list[dict[str, object]] = []
+        if store is not None:
+            for t in store.list():
+                items.append(
+                    {
+                        "id": t.id,
+                        "subject": t.subject,
+                        "status": t.status,
+                        "owner": t.owner,
+                        "blockedBy": list(t.blockedBy),
+                        "updatedAt": t.updated_at or str(t.updatedAt),
+                    }
+                )
+        return JSONResponse({"projectId": project_id, "sessionId": session_id, "tasks": items})
+
     return [
         Route("/api/settings", get_settings_view, methods=["GET"]),
         Route("/api/settings/config", put_config_setting, methods=["PUT"]),
@@ -904,4 +973,11 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             stop_subagent_route,
             methods=["POST"],
         ),
+        Route("/api/projects/{project_id}/sessions/{session_id}/jobs", list_jobs_route, methods=["GET"]),
+        Route(
+            "/api/projects/{project_id}/sessions/{session_id}/jobs/{job_id}/stop",
+            stop_job_route,
+            methods=["POST"],
+        ),
+        Route("/api/projects/{project_id}/sessions/{session_id}/tasks", list_tasks_route, methods=["GET"]),
     ]

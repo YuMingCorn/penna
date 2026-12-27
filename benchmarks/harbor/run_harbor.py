@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ WIN_DOCKER_BIN = Path(r"C:\Program Files\Docker\Docker\resources\bin")
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 PEER_ARENA_AGENTS: tuple[str, ...] = ("penna", "mini-swe-agent", "terminus-2")
+PEER_ARENA_EXTENDED_AGENTS: tuple[str, ...] = ("penna", "opencode", "mini-swe-agent", "terminus-2")
 
 HARBOR_PRESETS: dict[str, str] = {
     "terminal-bench-4.1": "terminal-bench@4.1",
@@ -61,6 +63,24 @@ HARBOR_PROFILE_TASKS: dict[str, int | None] = {
     "quick": 15,
     "full": None,
 }
+
+# Baseline container resources scaled by resource_headroom into Harbor's real
+# environment.override_cpus / environment.override_memory_mb fields.
+BASE_CONTAINER_CPUS = 2
+BASE_CONTAINER_MEMORY_MB = 4096
+
+
+def compute_resource_overrides(resource_headroom: float) -> tuple[int, int] | None:
+    """Map resource_headroom (> 1.0) to Harbor (override_cpus, override_memory_mb)."""
+    if not math.isfinite(resource_headroom) or resource_headroom < 1.0:
+        raise ValueError(
+            f"resource_headroom must be finite and >= 1.0 (got {resource_headroom!r})"
+        )
+    if resource_headroom <= 1.0:
+        return None
+    cpus = max(1, round(BASE_CONTAINER_CPUS * resource_headroom))
+    memory_mb = max(1, round(BASE_CONTAINER_MEMORY_MB * resource_headroom))
+    return cpus, memory_mb
 
 
 @dataclass(frozen=True)
@@ -97,6 +117,13 @@ class HarborRunConfig:
     disable_web: bool = True
     metering_log: str = ""
     wheelhouse_dir: str = ""
+    resource_headroom: float = 3.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.resource_headroom) or self.resource_headroom < 1.0:
+            raise ValueError(
+                f"resource_headroom must be finite and >= 1.0 (got {self.resource_headroom!r})"
+            )
 
 
 def normalize_harbor_model(model: str) -> str:
@@ -274,6 +301,15 @@ def render_harbor_yaml(cfg: HarborRunConfig) -> str:
     if cfg.endpoint.linux_bridge_ip:
         lines.append(f"# linux_docker_bridge_ip: {cfg.endpoint.linux_bridge_ip}")
 
+    resource_overrides = compute_resource_overrides(cfg.resource_headroom)
+    if resource_overrides is not None:
+        override_cpus, override_memory_mb = resource_overrides
+        lines.append(
+            f"# resource_headroom: {cfg.resource_headroom} -> "
+            f"override_cpus={override_cpus}, override_memory_mb={override_memory_mb} "
+            f"(baseline {BASE_CONTAINER_CPUS} CPUs / {BASE_CONTAINER_MEMORY_MB} MB)"
+        )
+
     lines.extend(
         [
             f"job_name: {_yaml_scalar(cfg.job_name)}",
@@ -287,6 +323,14 @@ def render_harbor_yaml(cfg: HarborRunConfig) -> str:
             "  type: docker",
             "  force_build: false",
             "  delete: true",
+        ]
+    )
+    if resource_overrides is not None:
+        override_cpus, override_memory_mb = resource_overrides
+        lines.append(f"  override_cpus: {override_cpus}")
+        lines.append(f"  override_memory_mb: {override_memory_mb}")
+    lines.extend(
+        [
             "",
             "datasets:",
             f"  - name: {_yaml_scalar(cfg.dataset_name)}",
@@ -606,6 +650,8 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
         agents = tuple(a.strip() for a in args.agents.split(",") if a.strip())
         if not agents:
             raise ValueError("--agents must name at least one agent")
+    elif bool(getattr(args, "peer_arena_extended", False)):
+        agents = PEER_ARENA_EXTENDED_AGENTS
     elif bool(getattr(args, "peer_arena", False)):
         agents = PEER_ARENA_AGENTS
     else:
@@ -635,6 +681,10 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
     disable_web = not bool(getattr(args, "allow_web", False))
     metering_log = str(getattr(args, "metering_log", "") or "").strip()
     wheelhouse_dir = str(getattr(args, "wheelhouse_dir", "") or "").strip()
+    raw_headroom = getattr(args, "resource_headroom", 3.0)
+    resource_headroom = 3.0 if raw_headroom is None else float(raw_headroom)
+    if not math.isfinite(resource_headroom) or resource_headroom < 1.0:
+        raise ValueError(f"--resource-headroom must be finite and >= 1.0 (got {resource_headroom!r})")
 
     return HarborRunConfig(
         stage=args.stage,
@@ -653,6 +703,7 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
         disable_web=disable_web,
         metering_log=metering_log,
         wheelhouse_dir=wheelhouse_dir,
+        resource_headroom=resource_headroom,
     )
 
 
@@ -676,6 +727,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--peer-arena",
         action="store_true",
         help="Run the standard peer arena (penna, mini-swe-agent, terminus-2) when --agents is not given.",
+    )
+    parser.add_argument(
+        "--peer-arena-extended",
+        action="store_true",
+        help=(
+            "Run the extended peer arena (penna, opencode, mini-swe-agent, terminus-2) "
+            "when --agents is not given."
+        ),
+    )
+    parser.add_argument(
+        "--resource-headroom",
+        type=float,
+        default=3.0,
+        help=(
+            "Container CPU/memory headroom multiplier (>= 1.0, default: 3.0) to suppress "
+            "infrastructure noise per Anthropic's Terminal-Bench study."
+        ),
     )
     parser.add_argument(
         "--preset",

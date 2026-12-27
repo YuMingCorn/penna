@@ -10,7 +10,9 @@ import type {
   PendingQuestion,
   PermissionMode,
   ProjectEntry,
+  QueuedTurn,
   RunningSnapshotPayload,
+  SessionTaskInfo,
   SlashCatalogPayload,
   SubagentRow,
   WebAttachment,
@@ -234,6 +236,11 @@ export function useWebSocketStream({
               next[sid] = { ...next[sid], subagents: rows };
             }
           }
+          for (const [sid, queued] of Object.entries(snap.queuedTurnsBySession ?? {})) {
+            if (next[sid]) {
+              next[sid] = { ...next[sid], queuedTurns: queued };
+            }
+          }
           for (const sid of Object.keys(next)) {
             const isRun = runSet.has(sid);
             if (next[sid].running !== isRun) {
@@ -418,6 +425,9 @@ export function useWebSocketStream({
             running,
             mode: (frame.mode as PermissionMode) || cur.mode,
             modelNode: typeof frame.modelNode === "string" ? frame.modelNode : cur.modelNode,
+            queuedTurns: Array.isArray(frame.queuedTurns)
+              ? (frame.queuedTurns as QueuedTurn[])
+              : cur.queuedTurns,
             entryFence: Math.max(cur.entryFence, now),
             lastError: running ? "" : cur.lastError,
             lastNotice: running ? "" : cur.lastNotice,
@@ -620,6 +630,26 @@ export function useWebSocketStream({
           const cur = prev[sid];
           if (!cur) return prev;
           return { ...prev, [sid]: { ...cur, subagents: rows } };
+        });
+        return;
+      }
+
+      if (type === "queue_updated") {
+        const items = Array.isArray(frame.queuedTurns) ? (frame.queuedTurns as QueuedTurn[]) : [];
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return { ...prev, [sid]: { ...cur, queuedTurns: items } };
+        });
+        return;
+      }
+
+      if (type === "tasks_updated") {
+        const items = Array.isArray(frame.tasks) ? (frame.tasks as SessionTaskInfo[]) : [];
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return { ...prev, [sid]: { ...cur, tasks: items } };
         });
       }
     },

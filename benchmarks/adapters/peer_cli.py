@@ -20,6 +20,7 @@ from benchmarks.core.registry import PEER_SPECS
 
 __all__ = [
     "BUILTIN_HARBOR_AGENTS",
+    "LOCAL_PEER_HARNESSES",
     "STRIPPED_SEARCH_ENV_KEYS",
     "OmpHarborAgent",
     "PeerLaunchSpec",
@@ -27,7 +28,16 @@ __all__ = [
     "build_ephemeral_peer_spec",
     "build_harbor_agent_entry",
     "build_isolated_peer_env",
+    "build_local_peer_command",
 ]
+
+LOCAL_PEER_HARNESSES: tuple[str, ...] = (
+    "opencode",
+    "codex",
+    "claude-code",
+    "mini-swe-agent",
+    "aider",
+)
 
 BUILTIN_HARBOR_AGENTS: frozenset[str] = frozenset({
     "mini-swe-agent",
@@ -316,3 +326,106 @@ def build_ephemeral_peer_spec(
         )
 
     raise ValueError(f"Unsupported peer harness {peer_name!r}")
+
+
+def build_local_peer_command(
+    peer_name: str,
+    *,
+    prompt: str,
+    workdir: Path,
+    base_url: str,
+    model: str,
+    api_key: str,
+    sandbox_home: Path | None = None,
+    disable_web: bool = True,
+) -> tuple[list[str], dict[str, str]]:
+    """Build an isolated local CLI command and environment for a supported peer harness."""
+    key = peer_name.strip().lower()
+    if not key:
+        raise ValueError("peer_name must not be empty")
+    harbor_model = _normalize_provider_model(model)
+    raw_model = model.split("/", 1)[-1] if "/" in model else model
+    effective_home = (sandbox_home if sandbox_home is not None else workdir / ".peer_home").resolve()
+    env = build_isolated_peer_env(
+        effective_home,
+        base_url=base_url,
+        api_key=api_key,
+        model=raw_model,
+        disable_web=disable_web,
+    )
+
+    if key == "opencode":
+        cmd = [
+            "opencode",
+            "run",
+            "--model",
+            harbor_model,
+            prompt,
+        ]
+        env["OPENCODE_CONFIG_DIR"] = str(effective_home / ".config" / "opencode")
+        return cmd, env
+
+    if key == "codex":
+        cmd = [
+            "codex",
+            "exec",
+            "--json",
+            "--model",
+            raw_model,
+            "--skip-git-repo-check",
+            "-C",
+            str(workdir),
+            prompt,
+        ]
+        env["CODEX_HOME"] = str(effective_home / ".codex")
+        return cmd, env
+
+    if key == "claude-code":
+        cmd = [
+            "claude",
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--model",
+            raw_model,
+        ]
+        env["ANTHROPIC_BASE_URL"] = base_url
+        env["ANTHROPIC_API_KEY"] = api_key
+        env["CLAUDE_CONFIG_DIR"] = str(effective_home / ".claude")
+        return cmd, env
+
+    if key == "mini-swe-agent":
+        cmd = [
+            "mini",
+            "--model",
+            harbor_model,
+            "--task",
+            prompt,
+            "--yolo",
+        ]
+        env["MSWEA_SILENT_STARTUP"] = "1"
+        return cmd, env
+
+    if key == "aider":
+        cmd = [
+            "aider",
+            "--model",
+            harbor_model,
+            "--openai-api-base",
+            base_url,
+            "--openai-api-key",
+            api_key,
+            "--yes-always",
+            "--no-auto-commits",
+            "--no-pretty",
+            "--no-stream",
+            "--message",
+            prompt,
+        ]
+        env["AIDER_ANALYTICS"] = "false"
+        return cmd, env
+
+    supported = ", ".join(repr(name) for name in LOCAL_PEER_HARNESSES)
+    raise ValueError(f"Unsupported local peer harness {peer_name!r}; expected one of {supported}")

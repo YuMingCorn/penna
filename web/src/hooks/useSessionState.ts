@@ -448,6 +448,21 @@ export function useSessionState({
           attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
         });
+        if (res.status === "queued") {
+          setLedger((prev) => {
+            const cur = prev[sid];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [sid]: {
+                ...cur,
+                messages: cur.messages.filter((m) => m.optimisticId !== optimisticId),
+                queuedTurns: res.queuedTurns ?? cur.queuedTurns,
+              },
+            };
+          });
+          return;
+        }
         if (
           (res.skills && res.skills.length > 0) ||
           typeof res.displayContent === "string"
@@ -511,6 +526,41 @@ export function useSessionState({
     },
     [handleRunSlashCommand, notify, pendingAttachmentsBySession]
   );
+
+  const handleRemoveQueuedTurn = useCallback(
+    async (turnId: string) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || !turnId) return;
+      try {
+        const res = await api.removeQueuedTurn(pid, sid, turnId);
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return { ...prev, [sid]: { ...cur, queuedTurns: res.queuedTurns } };
+        });
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "取消排隊訊息失敗", true);
+      }
+    },
+    [notify]
+  );
+
+  const handleClearQueue = useCallback(async () => {
+    const pid = activeProjectRef.current;
+    const sid = activeSessionRef.current;
+    if (!pid || !sid) return;
+    try {
+      const res = await api.clearQueue(pid, sid);
+      setLedger((prev) => {
+        const cur = prev[sid];
+        if (!cur) return prev;
+        return { ...prev, [sid]: { ...cur, queuedTurns: res.queuedTurns } };
+      });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "清空排隊佇列失敗", true);
+    }
+  }, [notify]);
 
   const handleStop = useCallback(async () => {
     const pid = activeProjectRef.current;
@@ -673,6 +723,8 @@ export function useSessionState({
     handleDismissSlashResult,
     handleRunSlashCommand,
     handleSend,
+    handleRemoveQueuedTurn,
+    handleClearQueue,
     handleStop,
     handleDecideApproval,
     handleAnswerQuestion,

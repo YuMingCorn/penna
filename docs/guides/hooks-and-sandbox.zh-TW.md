@@ -100,13 +100,14 @@ Penna 透過 `src/penna/sandbox/sandbox.py` 的 `SandboxPolicy` 與 `detect_sand
 
 | 後端設定 | 平台 | 隔離等級 | 網路隔離 | 說明 |
 |---|---|---|---|---|
-| `bwrap` | Linux | `hard` | 是 | 原生 bubblewrap namespace 隔離。 |
+| `bwrap` | Linux | `hard` | 是 | 原生 bubblewrap namespace 隔離，無條件啟用 `--unshare-net` 並透過 `0600` `AF_UNIX` 代理橋接。 |
 | `seatbelt` | macOS | `hard` | 是 | 原生 `sandbox-exec` Seatbelt 設定檔隔離。 |
 | `docker` | Linux、macOS、Windows | `hard` | 是 | 於指定 Docker 映像內執行指令。 |
 | `wsl` | Windows | `hard` | 是 | 在 WSL 內呼叫 bubblewrap。 |
-| `windows_job` | Windows | `soft` | 否 | 原生 Windows Job Object 僅限制行程樹與資源。需要硬隔離時請改用 `docker` 或 `wsl`。 |
+| `mxc` | Windows | `hard` | 是 | 已安裝 `mxc` 時使用的原生 Microsoft Execution Containers 隔離。 |
+| `windows_job` | Windows | `soft` | 否 | 原生 Windows Job Object 僅限制行程樹與資源。需要硬隔離時請改用 `mxc`、`docker` 或 `wsl`。 |
 | `none` | 全部 | `none` | 否 | 停用 OS 沙盒。 |
-| `auto` | 全部 | 自動 | 視後端而定 | Linux 選 `bwrap`、macOS 選 `seatbelt`、Windows 選 `windows_job`。 |
+| `auto` | 全部 | 自動 | 視後端而定 | Linux 選 `bwrap`、macOS 選 `seatbelt`、Windows 優先選 `mxc` 再退回 `windows_job`。 |
 
 遠端 SSH 工作階段（`--ssh`）回報 `none (remote-ssh)`，因為 Penna 不在遠端安裝沙盒。本機權限檢查仍照常執行。
 
@@ -118,7 +119,7 @@ Penna 透過 `src/penna/sandbox/sandbox.py` 的 `SandboxPolicy` 與 `detect_sand
 
 | 設定鍵 | 型別 | 預設與選項 | 行為 |
 |---|---|---|---|
-| `sandbox_backend` | `str` | `auto`、`bwrap`、`seatbelt`、`docker`、`wsl`、`windows_job`、`none` | 選擇沙盒後端。 |
+| `sandbox_backend` | `str` | `auto`、`bwrap`、`seatbelt`、`docker`、`wsl`、`mxc`、`windows_job`、`none` | 選擇沙盒後端。 |
 | `sandbox_allow_network` | `bool` | `false` | 設為 `false` 時，阻斷沙盒指令的直接對外連線。 |
 | `sandbox_allowed_domains` | `str` | 空字串 | 以逗號分隔的網域白名單，由本機代理強制執行（支援精確主機、子網域與 `*.example.com`）。 |
 | `sandbox_docker_image` | `str` | `alpine:latest` | 當 `sandbox_backend` 為 `docker` 時使用的映像名稱。 |
