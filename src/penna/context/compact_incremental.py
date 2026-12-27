@@ -30,7 +30,7 @@ Do NOT execute tools or answer the user — output ONLY the structured summary b
 6. **Immediate Next Step**: Exact action to resume right now, grounded in the latest user intent."""
 
 INCREMENTAL_SUMMARY_PROMPT = (
-    """## Incremental Context Compaction
+    """## Context Compaction (Incremental)
 Merge the newly dropped conversation delta into the anchored prior summary below.
 Do NOT execute tools or answer the user — output ONLY the updated structured summary below.
 {{OPTIONAL_FOCUS_HINT}}

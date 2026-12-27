@@ -660,7 +660,16 @@ def _summary_request_text(agent: Agent, messages: list[dict[str, Any]], extra: s
     """The instruction that ends every summary request, main-prefix or cold: the prompt, the note about the newest
     messages that stay after the Summary, then the user's /compact instructions."""
     note = kept_tail_note(first_kept, kept, tools_listed=tools_listed)
-    return _nine_instruction(agent, messages, extra, note) if nine else summary_instruction(extra, note)
+    if nine:
+        return _nine_instruction(agent, messages, extra, note)
+    if tools_listed and agent.effective_compaction().incremental_merge and split_anchored_summary(messages)[0]:
+        inc_note = (
+            "Preserve all verified facts, exact paths, symbols, error codes, and constraints from the earlier "
+            "<conversation-summary> verbatim unless explicitly superseded, merge only the newer messages after it, "
+            "and never fabricate absent, truncated, or cleared details."
+        )
+        note = "\n".join(x for x in (note, inc_note) if x)
+    return summary_instruction(extra, note)
 
 
 def _nine_instruction(agent: Agent, messages: list[dict[str, Any]], extra: str, kept_note: str = "") -> str:
@@ -1119,10 +1128,9 @@ async def _invoke_summary(
     overflow: bool,
     nine: bool,
     instruction: str | None = None,
-    incremental: bool = False,
 ) -> str:
     text = None
-    if not overflow and not incremental and dispatched.shares_for_prefix:   # 溢位或增量摘要時不走主前綴（主前綴仍含舊摘要整包訊息）
+    if not overflow and dispatched.shares_for_prefix:   # 優先沿用主前綴（含既有 <conversation-summary> + 新訊息）以保留 KV 快取；失敗再退回冷增量請求
         upper = tokens.upper_bound(system, agent.scope.session.model_messages())   # 送的是清除之後的主對話：在這裡算才對得上
         text = await _summary_on_main_prefix(
             agent, dispatched.model, system, upper, extra, inputs.first_kept, inputs.kept,
@@ -1157,14 +1165,12 @@ async def _execute_summary_call(
     reservation = dispatched.reservation
     to_summarize = inputs.to_summarize
     instruction = inputs.cold_instruction
-    incremental = False
     if cfg.incremental_merge:
         prior_summary, delta_messages = split_anchored_summary(inputs.to_summarize)
         if prior_summary and delta_messages:
             to_summarize = delta_messages
             kept_note = kept_tail_note(inputs.first_kept, inputs.kept, tools_listed=False)
             instruction = incremental_summary_instruction(prior_summary, extra, kept_note)
-            incremental = True
     detail = ""
     try:
         if (dispatched.overflowed or not dispatched.shares_for_prefix) and dispatched.worker_window > 0:
@@ -1195,7 +1201,7 @@ async def _execute_summary_call(
                     text = await asyncio.wait_for(
                         _invoke_summary(
                             agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                            overflow=overflow, nine=nine, instruction=instruction, incremental=incremental,
+                            overflow=overflow, nine=nine, instruction=instruction,
                         ),
                         timeout=timeout_s,
                     )
@@ -1203,7 +1209,7 @@ async def _execute_summary_call(
                 text = await asyncio.wait_for(
                     _invoke_summary(
                         agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                        overflow=overflow, nine=nine, instruction=instruction, incremental=incremental,
+                        overflow=overflow, nine=nine, instruction=instruction,
                     ),
                     timeout=timeout_s,
                 )

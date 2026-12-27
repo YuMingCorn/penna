@@ -583,6 +583,14 @@ def _wait_pid_exit(pid: int, timeout_s: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return True
+        except ChildProcessError:
+            return True
+        except OSError:
+            pass
+        try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True

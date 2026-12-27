@@ -42,7 +42,7 @@ from penna.context.compact import (
 )
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
-from penna.model.pool import ModelPool
+from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema
 from penna.runtime.core.compaction import Tokens, adapt_traced_model, compact_context
@@ -479,8 +479,15 @@ def test_split_anchored_summary_and_incremental_instruction() -> None:
 class _RecordingSummaryModel:
     name = "fake-incremental-compact"
 
-    def __init__(self, replies: list[str], *, window_tokens: int = 32_000) -> None:
+    def __init__(
+        self,
+        replies: list[str],
+        *,
+        window_tokens: int = 32_000,
+        finish_reasons: list[str] | None = None,
+    ) -> None:
         self._replies = list(replies)
+        self._finish_reasons = list(finish_reasons or [])
         self.requests: list[tuple[list[dict[str, object]], list[dict[str, object]]]] = []
         self.window = WindowFact(
             tokens=window_tokens,
@@ -492,17 +499,37 @@ class _RecordingSummaryModel:
     async def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]]):
         self.requests.append((messages, tools))
         text = self._replies.pop(0) if self._replies else "Merged summary."
+        reason = self._finish_reasons.pop(0) if self._finish_reasons else "stop"
         yield ev.TextDelta(text=text)
-        yield ev.StreamDone(finish_reason="stop")
+        yield ev.StreamDone(finish_reason=reason)
+
+
+def _separate_compact_pool(
+    lead_model: _RecordingSummaryModel,
+    compact_model: _RecordingSummaryModel,
+) -> ModelPool:
+    return ModelPool(
+        nodes={
+            "lead": ModelNodeConfig(name="lead", base_url="http://127.0.0.1:19101/v1", model="lead-m", max_concurrency=1),
+            "compact": ModelNodeConfig(name="compact", base_url="http://127.0.0.1:19102/v1", model="compact-m", max_concurrency=1),
+        },
+        routing=RoleRouting(lead="lead", compact="compact"),
+        instances={"lead": lead_model, "compact": compact_model},
+    )
 
 
 def test_multi_round_compaction_uses_delta_only_and_respects_ablation(tmp_path: Path) -> None:
-    # 1. Round 1 uses SUMMARY_PROMPT; Round 2 with incremental_merge=True sends only delta + prior summary
-    async def _run_incremental() -> tuple[list[tuple[list[dict[str, object]], list[dict[str, object]]]], list[dict[str, object]]]:
-        model = _RecordingSummaryModel([
+    assert INCREMENTAL_SUMMARY_PROMPT.startswith("## Context Compaction (Incremental)")
+
+    # 1. Separate compact worker (shares_for_prefix=False): Round 1 uses SUMMARY_PROMPT;
+    # Round 2 with incremental_merge=True sends only delta + <prior-summary> with tools=[].
+    async def _run_cold_incremental() -> tuple[list[tuple[list[dict[str, object]], list[dict[str, object]]]], list[dict[str, object]]]:
+        lead_model = _RecordingSummaryModel(["unused"])
+        compact_model = _RecordingSummaryModel([
             "Verified: src/alpha.py:12 enforces constraint ALPHA_ONLY.",
             "Merged: src/alpha.py:12 enforces ALPHA_ONLY; src/beta.py:7 fixes BETA_BUG.",
         ])
+        pool = _separate_compact_pool(lead_model, compact_model)
         cfg = CompactionConfig(
             clear_at=2000,
             summarize_at=4000,
@@ -514,7 +541,8 @@ def test_multi_round_compaction_uses_delta_only_and_respects_ablation(tmp_path: 
         agent = make_agent(
             workdir=tmp_path,
             session=session,
-            model=model,
+            model=lead_model,
+            model_pool=pool,
             compaction=cfg,
         )
         # Seed long round-1 conversation
@@ -525,43 +553,113 @@ def test_multi_round_compaction_uses_delta_only_and_respects_ablation(tmp_path: 
         tokens = Tokens()
         async for _ in compact_context(agent, tokens, "Initial goal", force_reason="manual"):
             pass
-        assert len(model.requests) >= 1
-        r1_msgs, _ = model.requests[-1]
+        assert len(compact_model.requests) >= 1
+        r1_msgs, _ = compact_model.requests[-1]
         r1_text = "\n".join(str(m.get("content") or "") for m in r1_msgs)
         assert SUMMARY_PROMPT.splitlines()[0] in r1_text
-        assert INCREMENTAL_SUMMARY_PROMPT.splitlines()[0] not in r1_text
+        assert "## Context Compaction (Incremental)" not in r1_text
 
         # Now add long round-2 delta messages and compact again
-        r1_req_count = len(model.requests)
+        r1_req_count = len(compact_model.requests)
         for j in range(6):
             session.append({"role": "assistant", "content": f"DELTA_MARKER_{j}: " + ("c" * 350)})
             session.append({"role": "user", "content": f"DELTA_USER_{j}: " + ("d" * 200)})
         async for _ in compact_context(agent, tokens, "Finish beta", force_reason="manual"):
             pass
-        assert len(model.requests) == r1_req_count + 1
-        r2_msgs, r2_tools = model.requests[-1]
-        # Incremental mode skips main-prefix cache reuse so old raw summary isn't re-fed as a conversation turn
+        assert len(compact_model.requests) == r1_req_count + 1
+        r2_msgs, r2_tools = compact_model.requests[-1]
         assert r2_tools == []
-        # None of the non-instruction conversation turns should be the raw Round1 message text or <conversation-summary>
         conv_contents = [str(m.get("content") or "") for m in r2_msgs if m.get("role") != "system"]
         assert any("DELTA_MARKER_0" in c for c in conv_contents)
         assert not any("<conversation-summary>" in c for c in conv_contents)
         assert not any("Round1 work 0" in c for c in conv_contents)
         r2_all_text = "\n".join(conv_contents)
+        assert "## Context Compaction (Incremental)" in r2_all_text
         assert "<prior-summary>" in r2_all_text
         assert "src/alpha.py:12" in r2_all_text
         assert "ALPHA_ONLY" in r2_all_text
-        return model.requests, list(session.messages)
+        return compact_model.requests, list(session.messages)
 
-    _reqs, final_msgs = asyncio.run(_run_incremental())
+    _reqs, final_msgs = asyncio.run(_run_cold_incremental())
     final_head = str(final_msgs[0].get("content") or "")
     assert "ALPHA_ONLY" in final_head
     assert "src/alpha.py:12" in final_head
     assert "src/beta.py:7" in final_head
 
-    # 2. Ablation: incremental_merge=False falls back to standard full-history summarization
+    # 2. Warm main-prefix path (shares_for_prefix=True, no overflow):
+    # preserves KV-cache prefix reuse on Round 2 and falls back to cold delta-only incremental
+    # summary when the main-prefix request is truncated (finish_reason="length").
+    async def _run_warm_and_fallback() -> None:
+        warm_model = _RecordingSummaryModel([
+            "Verified: src/alpha.py:12 enforces constraint ALPHA_ONLY.",
+            "Warm merged: ALPHA_ONLY and src/beta.py:7.",
+        ])
+        cfg = CompactionConfig(
+            clear_at=2000,
+            summarize_at=4000,
+            keep_tool_results=0,
+            keep_recent_turns=1,
+            incremental_merge=True,
+        )
+        session = Session(path=tmp_path / "warm_inc.jsonl", persist=False)
+        agent = make_agent(workdir=tmp_path, session=session, model=warm_model, compaction=cfg)
+        session.append({"role": "user", "content": "Initial goal: keep ALPHA_ONLY intact."})
+        for i in range(6):
+            session.append({"role": "assistant", "content": f"WarmR1 work {i}: " + ("a" * 350)})
+            session.append({"role": "user", "content": f"WarmR1 follow-up {i}: " + ("b" * 200)})
+        tokens = Tokens()
+        async for _ in compact_context(agent, tokens, "Initial goal", force_reason="manual"):
+            pass
+        for j in range(6):
+            session.append({"role": "assistant", "content": f"WARM_DELTA_{j}: " + ("c" * 350)})
+            session.append({"role": "user", "content": f"WARM_USER_{j}: " + ("d" * 200)})
+        r1_count = len(warm_model.requests)
+        async for _ in compact_context(agent, tokens, "Finish warm beta", force_reason="manual"):
+            pass
+        assert len(warm_model.requests) == r1_count + 1
+        warm_r2_msgs, _warm_r2_tools = warm_model.requests[-1]
+        warm_r2_last = str(warm_r2_msgs[-1].get("content") or "")
+        assert "## Context Compaction" in warm_r2_last
+        assert "Preserve all verified facts" in warm_r2_last
+        assert any("ALPHA_ONLY" in str(m.get("content") or "") for m in warm_r2_msgs[:-1])
+
+        # Now verify main-prefix length truncation falls back to cold delta-only incremental retry
+        fb_model = _RecordingSummaryModel(
+            ["Truncated warm summary.", "Recovered cold incremental summary."],
+            finish_reasons=["length", "stop"],
+        )
+        fb_session = Session(path=tmp_path / "fb_inc.jsonl", persist=False)
+        fb_agent = make_agent(workdir=tmp_path, session=fb_session, model=fb_model, compaction=cfg)
+        prior_hdr = summary_message("Verified: src/anchor.py:9 keeps ANCHOR_FACT.", "Anchor task")
+        fb_session.replace([
+            prior_hdr,
+            {"role": "assistant", "content": "FB_DELTA_0: " + ("x" * 1200)},
+            {"role": "user", "content": "FB_USER_0: " + ("y" * 800)},
+            {"role": "assistant", "content": "FB_DELTA_1: " + ("x" * 1200)},
+            {"role": "user", "content": "Latest fb"},
+        ])
+        async for _ in compact_context(fb_agent, Tokens(), "Latest fb", force_reason="manual"):
+            pass
+        assert len(fb_model.requests) == 2
+        fb_warm_msgs, _ = fb_model.requests[0]
+        assert "## Context Compaction" in str(fb_warm_msgs[-1].get("content") or "")
+        fb_cold_msgs, fb_cold_tools = fb_model.requests[1]
+        assert fb_cold_tools == []
+        fb_cold_conv = [str(m.get("content") or "") for m in fb_cold_msgs if m.get("role") != "system"]
+        assert any("FB_DELTA_0" in c for c in fb_cold_conv)
+        assert not any("<conversation-summary>" in c for c in fb_cold_conv)
+        fb_cold_all = "\n".join(fb_cold_conv)
+        assert "## Context Compaction (Incremental)" in fb_cold_all
+        assert "<prior-summary>" in fb_cold_all
+        assert "ANCHOR_FACT" in fb_cold_all
+
+    asyncio.run(_run_warm_and_fallback())
+
+    # 3. Ablation: incremental_merge=False falls back to standard full-history summarization
     async def _run_ablated() -> list[dict[str, object]]:
-        model = _RecordingSummaryModel(["Full re-summary."])
+        lead_model = _RecordingSummaryModel(["unused"])
+        compact_model = _RecordingSummaryModel(["Full re-summary."])
+        pool = _separate_compact_pool(lead_model, compact_model)
         cfg = CompactionConfig(
             clear_at=400,
             summarize_at=600,
@@ -573,7 +671,8 @@ def test_multi_round_compaction_uses_delta_only_and_respects_ablation(tmp_path: 
         agent = make_agent(
             workdir=tmp_path,
             session=session,
-            model=model,
+            model=lead_model,
+            model_pool=pool,
             compaction=cfg,
         )
         prior_hdr = summary_message("Anchored fact: KEEP_ABLATED_FACT", "Task")
@@ -587,8 +686,8 @@ def test_multi_round_compaction_uses_delta_only_and_respects_ablation(tmp_path: 
         tokens = Tokens()
         async for _ in compact_context(agent, tokens, "Latest", force_reason="manual"):
             pass
-        assert model.requests
-        last_msgs, _ = model.requests[-1]
+        assert compact_model.requests
+        last_msgs, _ = compact_model.requests[-1]
         return list(last_msgs)
 
     ablated_msgs = asyncio.run(_run_ablated())
@@ -604,7 +703,9 @@ def test_incremental_compact_preserves_uncleared_tool_output_and_anti_hallucinat
     pytest_marker = "FAILED tests/test_billing.py::test_refund_rounding - AssertionError: 10 != 9"
 
     async def _run() -> list[dict[str, object]]:
-        model = _RecordingSummaryModel(["Updated summary with real pytest failure."])
+        lead_model = _RecordingSummaryModel(["unused"])
+        compact_model = _RecordingSummaryModel(["Updated summary with real pytest failure."])
+        pool = _separate_compact_pool(lead_model, compact_model)
         cfg = CompactionConfig(
             clear_at=400,
             summarize_at=20_000,
@@ -613,7 +714,13 @@ def test_incremental_compact_preserves_uncleared_tool_output_and_anti_hallucinat
             incremental_merge=True,
         )
         session = Session(path=tmp_path / "inc_tool.jsonl", persist=False)
-        agent = make_agent(workdir=tmp_path, session=session, model=model, compaction=cfg)
+        agent = make_agent(
+            workdir=tmp_path,
+            session=session,
+            model=lead_model,
+            model_pool=pool,
+            compaction=cfg,
+        )
         prior_hdr = summary_message("Verified: src/billing.py:18 computes subtotal.", "Fix refund rounding")
         session.replace([
             prior_hdr,
@@ -633,8 +740,8 @@ def test_incremental_compact_preserves_uncleared_tool_output_and_anti_hallucinat
         tokens = Tokens()
         async for _ in compact_context(agent, tokens, "Fix it now", force_reason="manual"):
             pass
-        assert model.requests
-        return list(model.requests[-1][0])
+        assert compact_model.requests
+        return list(compact_model.requests[-1][0])
 
     req_msgs = asyncio.run(_run())
     conv_text = "\n".join(str(m.get("content") or "") for m in req_msgs if m.get("role") != "system")

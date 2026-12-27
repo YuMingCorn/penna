@@ -8,6 +8,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -796,7 +797,7 @@ class LspClient:
             return
         deadline = time.monotonic() + _SYNC_TERMINATE_GRACE_S
         while time.monotonic() < deadline:
-            if proc.returncode is not None:
+            if proc.returncode is not None or _reap_pid_nonblocking(proc.pid):
                 return
             try:
                 os.kill(proc.pid, 0)
@@ -806,7 +807,25 @@ class LspClient:
         try:
             proc.kill()
         except (ProcessLookupError, OSError):
-            pass
+            return
+        reap_deadline = time.monotonic() + 0.3
+        while time.monotonic() < reap_deadline:
+            if _reap_pid_nonblocking(proc.pid):
+                return
+            time.sleep(0.02)
+
+
+def _reap_pid_nonblocking(pid: int) -> bool:
+    """Reap an exited POSIX child PID without blocking; return True if reaped or already gone."""
+    if sys.platform == "win32":
+        return False
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return True
+    except OSError:
+        return False
+    return waited_pid == pid
 
 
 async def _stop_process(proc: asyncio.subprocess.Process) -> None:

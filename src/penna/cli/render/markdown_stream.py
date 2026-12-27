@@ -315,6 +315,11 @@ class StreamingMarkdownBuffer:
         return bool(self._pending)
 
     @property
+    def pending(self) -> str:
+        """Current uncommitted partial line text."""
+        return self._pending
+
+    @property
     def in_fence(self) -> bool:
         """Whether the buffer is currently inside an unclosed fenced code block."""
         return self._in_fence

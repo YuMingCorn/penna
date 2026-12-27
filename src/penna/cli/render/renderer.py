@@ -201,6 +201,8 @@ class Renderer:
         self.coalesce_consecutive_reads = bool(coalesce_consecutive_reads)
         self._stream_markdown = stream_markdown
         self._md_stream = StreamingMarkdownBuffer()
+        self._md_live_key: str | None = None
+        self._md_line_seq = 0
         self.draw_status_elsewhere: Callable[[Text], bool] | None = None
         self.on_status_stale: Callable[[], None] | None = None     # 全螢幕：狀態列快取作廢、馬上重算
         self.card_sink: Callable[[str, Text], None] | None = None
@@ -585,6 +587,7 @@ class Renderer:
         self._thinking_started_at = None
         self._thinking_omitted = False
         self._md_stream.reset()
+        self._md_live_key = None
 
     @staticmethod
     def _extract_agent_meta_note(content: str) -> str:
@@ -678,7 +681,14 @@ class Renderer:
         self._thinking_started_at = None
         self._thinking_omitted = False
         if self._md_stream.has_pending or self._md_stream.in_fence:
-            self._emit_markdown_lines(self._md_stream.flush())
+            flushed = self._md_stream.flush()
+            if flushed and self._md_live_key is not None and self.card_sink is not None:
+                self.card_sink(self._md_live_key, flushed[0])
+                self._md_live_key = None
+                self._emit_markdown_lines(flushed[1:])
+            else:
+                self._emit_markdown_lines(flushed)
+        self._md_live_key = None
         self._md_stream.reset()
         if self._mid_line:
             (self.answer_console or self.console).print()
@@ -777,7 +787,21 @@ class Renderer:
             self.ui_store.update(lambda s: _doing(s, "回覆中", self._clock()))
         if self._markdown_streaming_enabled():
             lines = self._md_stream.feed(e.text)
-            if lines:
+            if self.card_sink is not None:
+                if lines:
+                    if self._md_live_key is not None:
+                        self.card_sink(self._md_live_key, lines[0])
+                        self._md_live_key = None
+                        self._emit_markdown_lines(lines[1:])
+                    else:
+                        self._emit_markdown_lines(lines)
+                pending = self._md_stream.pending.replace("\r", "")
+                if pending:
+                    if self._md_live_key is None:
+                        self._md_line_seq += 1
+                        self._md_live_key = f"md{self._md_line_seq}"
+                    self.card_sink(self._md_live_key, Text(pending))
+            elif lines:
                 self._emit_markdown_lines(lines)
         else:
             self._w(e.text)
@@ -1174,6 +1198,7 @@ class Renderer:
 
     def _on_stream_restart(self, _e: ev.StreamRestart) -> None:
         self._md_stream.reset()
+        self._md_live_key = None
         self._line("· 上面這段回覆不完整，已作廢", "dim")
         self.ui_store.update(lambda s: _doing(s, "重送中", self._clock()))
 

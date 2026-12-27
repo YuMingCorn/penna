@@ -339,9 +339,11 @@ def test_renderer_card_sink_enables_streaming_markdown_with_ansi() -> None:
 
     r.handle(ev.TextDelta(text="**par"))
     assert transcript.open == []
-    assert transcript.lines == []
+    assert len(transcript.lines) == 1
+    assert "".join(txt for _, txt in transcript.lines[0]) == "**par"
 
     r.handle(ev.TextDelta(text="t**\n"))
+    assert len(transcript.lines) == 1
     assert any("bold" in st and "part" in txt for line in transcript.lines for st, txt in line)
     replay = transcript.replay_text()
     assert "part" in replay
@@ -420,3 +422,53 @@ def test_renderer_explicit_stream_markdown_override_and_reset_cards() -> None:
     r_off = Renderer(con_off, stream_markdown=False)
     r_off.handle(ev.TextDelta(text="**raw"))
     assert out_off.getvalue() == "**raw"
+
+
+def test_renderer_card_sink_streams_partial_line_and_replaces_in_place() -> None:
+    transcript = Transcript(width=100, height=30)
+    screen = _FakeScreen(transcript)
+    con = Console(file=_AnsiLineSink(transcript), force_terminal=True, width=100, highlight=False, color_system="truecolor")
+    r = Renderer(con)
+    r.card_sink = screen.put_card
+
+    # Single-line stream with no newline yet appears token-by-token immediately.
+    r.handle(ev.TextDelta(text="Streaming "))
+    assert len(transcript.lines) == 1
+    assert "".join(txt for _, txt in transcript.lines[0]) == "Streaming "
+
+    r.handle(ev.TextDelta(text="**bold**"))
+    assert len(transcript.lines) == 1
+    assert "".join(txt for _, txt in transcript.lines[0]) == "Streaming **bold**"
+
+    # Newline replaces the live preview block in place with styled text (no duplicate line).
+    r.handle(ev.TextDelta(text="\nNext **li"))
+    assert len(transcript.lines) == 2
+    assert "".join(txt for _, txt in transcript.lines[0]) == "Streaming bold"
+    assert any("bold" in st and "bold" in txt for st, txt in transcript.lines[0])
+    assert "".join(txt for _, txt in transcript.lines[1]) == "Next **li"
+
+    # end_stream() replaces the trailing live block in place with styled text (no duplicate line).
+    r.handle(ev.TextDelta(text="ne**"))
+    assert len(transcript.lines) == 2
+    assert "".join(txt for _, txt in transcript.lines[1]) == "Next **line**"
+    r.end_stream()
+    assert len(transcript.lines) == 2
+    assert "".join(txt for _, txt in transcript.lines[1]) == "Next line"
+    assert any("bold" in st and "line" in txt for st, txt in transcript.lines[1])
+
+
+def test_renderer_card_sink_stream_restart_clears_live_key_without_leaking_discarded_tail() -> None:
+    transcript = Transcript(width=100, height=30)
+    screen = _FakeScreen(transcript)
+    con = Console(file=_AnsiLineSink(transcript), force_terminal=True, width=100, highlight=False, color_system="truecolor")
+    r = Renderer(con)
+    r.card_sink = screen.put_card
+
+    r.handle(ev.TextDelta(text="first partial"))
+    assert len(transcript.lines) == 1
+    r.handle(ev.StreamRestart(reason="retry", attempt=1, node="n1"))
+    r.handle(ev.TextDelta(text="clean retry"))
+    r.end_stream()
+    plain_lines = ["".join(txt for _, txt in ln) for ln in transcript.lines]
+    assert any("已作廢" in ln for ln in plain_lines)
+    assert plain_lines[-1] == "clean retry"
