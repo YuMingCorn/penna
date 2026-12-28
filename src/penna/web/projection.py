@@ -251,6 +251,22 @@ def cap_payload_text(text: str, limit: int = MAX_LIVE_PAYLOAD_CHARS) -> tuple[st
     return preview, True
 
 
+def _extract_thinking_text(raw: object) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for entry in raw:
+            if isinstance(entry, str):
+                parts.append(entry)
+            elif isinstance(entry, Mapping):
+                text = entry.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
 def _extract_text_content(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -485,9 +501,11 @@ def project_messages_for_web(
             item["skills"] = loaded_skills
         if optimistic_map and idx in optimistic_map:
             item["optimisticId"] = optimistic_map[idx]
-        reasoning = msg.get("reasoning_content")
-        if isinstance(reasoning, str) and reasoning:
-            r_text, r_trunc = cap_payload_text(reasoning, limit=24_000)
+        reasoning_text = _extract_thinking_text(msg.get("reasoning_content")) or _extract_thinking_text(
+            msg.get("_thinking")
+        )
+        if reasoning_text:
+            r_text, r_trunc = cap_payload_text(reasoning_text, limit=24_000)
             item["thinking"] = r_text
             item["thinkingTruncated"] = r_trunc
         raw_tool_calls = msg.get("tool_calls")

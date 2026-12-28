@@ -69,6 +69,17 @@ uv run pytest -n auto tests/terminal
 - **啟動預算與稽核探針。** `scripts/startup_probe.py` 檢查冷啟動模組與記憶體預算。`scripts/harness_audit.py` 驗證 WAL、Trace、TUI 靜止、渲染快取、CI、延遲 barrel 與跨 OS 行為（H1 至 H8）。
 - **性質與證明測試。** Hypothesis 套件（`tests/test_props_*.py`）與不變量測試（`tests/test_prove_*.py`）驗證權限、密鑰遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、plugins、Web UI 協定與設定檔。
 
+## 執行發布前實機 Dogfooding
+
+可重複使用的獨立 dogfooding 腳本位於 `scripts/dogfood/`，以零 mock 方式透過本機 loopback OpenAI SSE 伺服器實測真實的 `penna web`、PTY/ConPTY TUI、`penna -p` 與 `ModelPool`。安裝需求與 `--out-dir` 參數請見 [scripts/dogfood/README.md](../scripts/dogfood/README.md)。
+
+```bash
+uv run python scripts/dogfood/exam_stress.py      # 決定性 5 情境壓力測試
+uv run python scripts/dogfood/dogfood_web.py      # 實機 Playwright Web Studio 驗證（需 browser extra）
+uv run python scripts/dogfood/dogfood_tui.py      # 實機 PTY/ConPTY TUI、CLI、溢位校準與 Tier-1 路由
+uv run python scripts/dogfood/ui_previews.py      # 獨立 Web + 2x TUI 視覺預覽截圖庫
+```
+
 ## 執行實機評測基準
 
 針對任一本機 OpenAI 相容伺服器執行確定性基準評測。六大評測軌跡、Harbor 預設組合與三層零污染依賴請見 [評測指南](../benchmarks/README.zh-TW.md)。
