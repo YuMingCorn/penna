@@ -7,6 +7,7 @@ import type {
   QueuedTurn,
   SessionTaskInfo,
   SubagentRow,
+  TrustDowngradeInfo,
   UsageInfo,
   WebAttachment,
   WebMessage,
@@ -52,6 +53,7 @@ export interface SessionLedgerEntry {
   mode: PermissionMode;
   modelNode: string;
   availableModels: string[];
+  trustDowngrade: TrustDowngradeInfo | null;
   usage: UsageInfo;
   subagents: SubagentRow[];
   queuedTurns: QueuedTurn[];
@@ -86,6 +88,7 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     mode: "default",
     modelNode: "",
     availableModels: [],
+    trustDowngrade: null,
     usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
     subagents: [],
     queuedTurns: [],
@@ -115,6 +118,7 @@ export function reconcileSessionSnapshot(
     mode: PermissionMode;
     modelNode: string;
     availableModels: string[];
+    trustDowngrade?: TrustDowngradeInfo | null;
     usage: UsageInfo;
     subagents: SubagentRow[];
     queuedTurns?: QueuedTurn[];
@@ -160,6 +164,8 @@ export function reconcileSessionSnapshot(
     mode: incoming.mode,
     modelNode: incoming.modelNode,
     availableModels: incoming.availableModels,
+    trustDowngrade:
+      incoming.trustDowngrade === undefined ? base.trustDowngrade : incoming.trustDowngrade,
     usage: incoming.usage,
     subagents: incoming.subagents,
     queuedTurns: incoming.queuedTurns ?? base.queuedTurns,

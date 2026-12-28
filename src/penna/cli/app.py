@@ -631,6 +631,19 @@ def build(
     else:
         session = Session.create(cfg.workdir, traces_root=trace_root, trace_enabled=cfg.trace_enabled,
                                  sandbox_status=sandbox_dict, workspace_key=workspace_key)
+    mode, clamped_session_mode = settings.resolve_startup_mode(
+        mode,
+        session.path,
+        restricted=bool(cfg.restrict_project),
+        replay=bool(args.resume or args.cont),
+        explicit_override=bool(getattr(args, "mode", None)),
+    )
+    downgrade = settings.trust_downgrade(
+        restricted=bool(cfg.restrict_project),
+        clamped_session_mode=clamped_session_mode,
+    )
+    if downgrade.downgraded:
+        console.print(text_cls(f"· {downgrade.tui_notice()}", style="yellow"), soft_wrap=True)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            memory_recall=cfg.memory_recall,

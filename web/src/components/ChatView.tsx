@@ -16,6 +16,7 @@ import type {
 } from "../types";
 import { ApprovalBar } from "./chat/ApprovalBar";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { TrustDowngradeBanner } from "./chat/TrustDowngradeBanner";
 import {
   AttachmentLightbox,
   ExplorationToolGroup,
@@ -90,6 +91,7 @@ export interface ChatViewProps {
   onChangeModel: (nodeName: string) => void;
   onOpenFolder: () => void;
   onOpenPalette: () => void;
+  onOpenTrustModal?: () => void;
   onSelectTab: (tab: ViewTab) => void;
   onDecideApproval: (
     requestId: string,
@@ -152,6 +154,7 @@ export const ChatView = React.memo(
         onChangeModel,
         onOpenFolder,
         onOpenPalette,
+        onOpenTrustModal,
         onSelectTab,
         onDecideApproval,
         onAnswerQuestion,
@@ -405,6 +408,11 @@ export const ChatView = React.memo(
               </div>
             </div>
           )}
+
+          <TrustDowngradeBanner
+            downgrade={entry.trustDowngrade ?? project?.trust?.trustDowngrade ?? null}
+            onOpenTrustModal={onOpenTrustModal}
+          />
 
           {/* Main Transcript or Vertically Centered AGY Welcome Stage */}
           <div className="chat-scroll-host">

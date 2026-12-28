@@ -280,6 +280,13 @@ export const App: React.FC = () => {
     return cmds;
   }, [activeProject, activeProjectId, handleChangeMode, handleCreateSession, setTrustModalProjectId]);
 
+  const hideRestrictedForChatDowngrade =
+    activeTab === "chat" &&
+    Boolean(
+      activeEntry?.trustDowngrade?.downgraded ||
+        activeProject?.trust?.trustDowngrade?.downgraded
+    );
+
   return (
     <div className="ide-root">
       <header className="app-header">
@@ -390,8 +397,7 @@ export const App: React.FC = () => {
         />
 
         <div className={`stage-frame${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
-          {/* Slim Restricted Mode Banner */}
-          {activeProject?.trust?.restricted && (
+          {activeProject?.trust?.restricted && !hideRestrictedForChatDowngrade && (
             <div className="restricted-banner">
               <div className="restricted-banner-left">
                 <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
@@ -440,6 +446,9 @@ export const App: React.FC = () => {
               onChangeModel={handleChangeModelVoid}
               onOpenFolder={handleOpenFolder}
               onOpenPalette={handleOpenPalette}
+              onOpenTrustModal={
+                activeProject ? () => setTrustModalProjectId(activeProject.id) : undefined
+              }
               onSelectTab={setActiveTab}
               onDecideApproval={handleDecideApproval}
               onAnswerQuestion={handleAnswerQuestion}

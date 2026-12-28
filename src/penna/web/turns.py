@@ -224,6 +224,7 @@ class ManagedSession:
     controller_lease: ControllerLease | None = None
     read_only: bool = False
     controller_holder: ControllerLease | None = None
+    trust_downgrade: dict[str, object] | None = None
     _remove_registry_listener: Callable[[], None] | None = field(default=None, repr=False)
 
     def touch(self) -> None:

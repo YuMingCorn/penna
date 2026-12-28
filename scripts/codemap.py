@@ -248,6 +248,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "context/session.py",
             "context/session_layout.py",
             "context/session_controller.py",
+            "context/session_mode.py",
             "context/session_gc.py",
             "context/prompt.py",
             "context/config.py",

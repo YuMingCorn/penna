@@ -127,6 +127,7 @@ def _list_projects_sync(mgr: SessionManager) -> list[dict[str, object]]:
                 "hasRisks": False,
                 "risks": [],
                 "trustFile": "",
+                "trustDowngrade": None,
             }
         )
         projects.append(payload)

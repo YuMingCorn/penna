@@ -44,6 +44,7 @@ from penna.cli.commands.registry import (
     record_setting,
     refresh_project,
     reload_agent_defs,
+    restore_session_permission_mode,
     set_mode,
     settings_reload_inputs,
     short,
@@ -425,17 +426,15 @@ async def _switch_session(app: App, new: Session) -> Result:
     old = app.agent.scope.session
     for e in await app.agent.end_session("other"):      # 舊對話的 session_end 要在換掉它之前跑
         app.renderer.handle(e)
-    if old is not new:
-        release_fn = getattr(old, "release_controller", None)
-        if callable(release_fn):
-            try:
-                release_fn()
-            except OSError:
-                logger.debug("old session controller lease release failed", exc_info=True)
+    if old is not new and callable(release_fn := getattr(old, "release_controller", None)):
+        try:
+            release_fn()
+        except OSError:
+            logger.debug("old session controller lease release failed", exc_info=True)
     app.agent.adopt_session(new)
+    restore_session_permission_mode(app, new)
     if getattr(new, "persist", False) or getattr(new, "controller_read_only", False):
-        acq_fn = getattr(new, "acquire_controller", None)
-        if getattr(new, "controller_lease", None) is None and callable(acq_fn):
+        if getattr(new, "controller_lease", None) is None and callable(acq_fn := getattr(new, "acquire_controller", None)):
             acq_fn("cli")
     if hasattr(app.renderer, "spills_dir"):
         new_layout = getattr(new, "layout", None)

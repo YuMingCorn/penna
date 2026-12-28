@@ -16,6 +16,11 @@ from penna.config.sources import Resolved, SourceInputs
 from penna.config.specs import CONFIG_SPECS, mask_extra_body
 from penna.context.config import resolve_config_settings
 from penna.context.project import skill_command_message, skill_unmet, user_home
+from penna.context.session_mode import (
+    compute_trust_downgrade,
+    replayed_permission_mode,
+    resolve_replayed_permission_mode,
+)
 from penna.context.settings import load_settings, settings_path_for_scope
 from penna.model.repetition import RepetitionConfig
 from penna.runtime.agent.defs import load_agent_defs
@@ -266,6 +271,37 @@ def set_mode(app: App, mode: str, source: str, **also: Any) -> None:
     old = app.agent.config.mode
     app.agent.reconfigure(mode=mode, **mode_changes(old, mode), **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
+
+
+def restore_session_permission_mode(app: App, session: Session) -> str | None:
+    """Replay persisted session permission_mode on /resume, clamping unprompted modes when untrusted."""
+    replayed = replayed_permission_mode(getattr(session, "path", None))
+    if replayed is None:
+        return None
+    restricted = bool(getattr(app.cfg, "restrict_project", False))
+    current = app.agent.config.mode
+    target_mode, clamped_from = resolve_replayed_permission_mode(
+        current,
+        replayed_mode=replayed,
+        restricted=restricted,
+        explicit_override=False,
+    )
+    if target_mode != current:
+        app.agent.reconfigure(mode=target_mode, **mode_changes(current, target_mode))
+        screen = active_screen(app)
+        invalidate = getattr(screen, "invalidate_status", None) if screen is not None else None
+        if callable(invalidate):
+            invalidate()
+        if clamped_from is None:
+            app.console.print(Text(f"· 已恢復此對話的權限模式：{target_mode}", style="dim"))
+    if clamped_from is not None:
+        notice = compute_trust_downgrade(
+            (),
+            restricted=True,
+            clamped_session_mode=clamped_from,
+        ).tui_notice()
+        app.console.print(Text(notice, style="yellow"), soft_wrap=True)
+    return clamped_from
 
 GROUP_LABELS = {
     "general": "一般",

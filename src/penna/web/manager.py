@@ -98,6 +98,8 @@ from penna.web.projects import (
 )
 from penna.web.session_wiring import (
     build_session_hooks_and_mcp,
+    build_trust_downgrade_payload,
+    replay_session_permission_mode,
     wire_session_hooks_and_mcp,
 )
 from penna.web.turns import (
@@ -229,6 +231,13 @@ class SessionManager(SessionTurnMixin):
                     "source": rel_src,
                 }
             )
+        downgrade_payload: dict[str, object] | None = None
+        if status == "restricted":
+            restricted_settings = load_settings(resolved, restrict_project=True)
+            downgrade_payload = build_trust_downgrade_payload(
+                restricted_settings.skipped,
+                restricted=True,
+            )
         return {
             "status": status,
             "restricted": status == "restricted",
@@ -236,6 +245,7 @@ class SessionManager(SessionTurnMixin):
             "hasRisks": risks.has_risks,
             "risks": risk_items,
             "trustFile": str(store.path),
+            "trustDowngrade": downgrade_payload,
         }
 
     async def apply_workspace_trust(self, project_id: str, decision: str) -> dict[str, object]:
@@ -553,8 +563,22 @@ class SessionManager(SessionTurnMixin):
         else:
             memory_recall = None
 
+        if existing_session is None and session_id is not None:
+            effective_mode, clamped_session_mode = replay_session_permission_mode(
+                session.path,
+                configured_mode=cfg.mode,
+                restricted=bool(cfg.restrict_project),
+            )
+        else:
+            effective_mode, clamped_session_mode = normalize_mode(cfg.mode), None
+        downgrade_payload = build_trust_downgrade_payload(
+            settings.skipped,
+            restricted=bool(cfg.restrict_project),
+            clamped_session_mode=clamped_session_mode,
+        )
+
         run_config = RunConfig(
-            mode=normalize_mode(cfg.mode),
+            mode=effective_mode,
             max_turns=cfg.max_turns,
             compaction=compaction_for(cfg),
             language=cfg.language,
@@ -630,6 +654,7 @@ class SessionManager(SessionTurnMixin):
             settings=settings,
             cfg=cfg,
             model_node=model_node,
+            trust_downgrade=downgrade_payload,
         )
         if session.persist or session.controller_read_only:
             res = session.acquire_controller("web")
@@ -921,6 +946,7 @@ class SessionManager(SessionTurnMixin):
             "mode": managed.agent.config.mode,
             "modelNode": managed.model_node,
             "availableModels": pool.node_names() if pool is not None else [],
+            "trustDowngrade": managed.trust_downgrade,
             "messages": project_messages_for_web(
                 session_id,
                 session.messages,
@@ -954,7 +980,20 @@ class SessionManager(SessionTurnMixin):
             norm = normalize_mode(mode)
             if norm not in _SUPPORTED_MODES:
                 raise ValueError(f"Unsupported permission mode: {mode!r}")
+            old_mode = managed.agent.config.mode
             managed.agent.reconfigure(mode=norm)
+            session = managed.agent.scope.session
+            session.record(
+                ev.SettingChanged(
+                    scope="session",
+                    key="permission_mode",
+                    old=old_mode,
+                    new=norm,
+                    source="web",
+                )
+            )
+            if session.persist:
+                session.flush()
         if model_node is not None and model_node.strip():
             pool = managed.agent.services.model_pool
             if pool is None or model_node not in pool.models:

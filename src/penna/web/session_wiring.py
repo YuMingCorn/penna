@@ -7,22 +7,61 @@ from typing import TYPE_CHECKING
 
 from penna.config.primitives import ChildEnv, user_config_dir
 from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
+from penna.context.session_mode import (
+    compute_trust_downgrade,
+    replayed_permission_mode,
+    resolve_replayed_permission_mode,
+)
 from penna.runtime.core.hooks import HookDispatcher
 from penna.tools.mcp import MCPManager
 from penna.tools.mcp.oauth import OAuthTokenStore
 from penna.utils.remote import is_remote_uri
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from penna.context.project import ProjectContext
-    from penna.context.settings import Settings
+    from penna.context.settings import RiskItem, Settings
     from penna.runtime.agent.agent import RuntimeServices
     from penna.sandbox.sandbox import SandboxPolicy
     from penna.tools.remote.backend import RemoteWorkspace
 
 __all__ = [
     "build_session_hooks_and_mcp",
+    "build_trust_downgrade_payload",
+    "replay_session_permission_mode",
     "wire_session_hooks_and_mcp",
 ]
+
+
+def replay_session_permission_mode(
+    wal_path: Path | None,
+    *,
+    configured_mode: str,
+    restricted: bool,
+) -> tuple[str, str | None]:
+    """Replay the latest persisted session permission_mode from WAL, clamping unprompted modes when untrusted."""
+    replayed = replayed_permission_mode(wal_path)
+    return resolve_replayed_permission_mode(
+        configured_mode,
+        replayed_mode=replayed,
+        restricted=restricted,
+    )
+
+
+def build_trust_downgrade_payload(
+    skipped: Sequence[RiskItem],
+    *,
+    restricted: bool,
+    clamped_session_mode: str | None = None,
+) -> dict[str, object] | None:
+    """Return serialized trustDowngrade payload when untrusted restriction stripped rules or clamped modes."""
+    info = compute_trust_downgrade(
+        skipped,
+        restricted=restricted,
+        clamped_session_mode=clamped_session_mode,
+    )
+    return info.to_payload() if info.downgraded else None
 
 
 def build_session_hooks_and_mcp(
