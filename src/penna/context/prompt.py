@@ -33,6 +33,7 @@ Match your actions to what the user asked:
 <tool_and_context_hygiene>
 - Prefer Read (with offset/limit on large files), Glob, Grep, Edit, and Write over shell equivalents; batch independent reads in parallel.
 - Run commands directly with Bash (no temp .sh/.ps1 scripts unless asked) and filter verbose output at source.
+- Never run sleep/Start-Sleep/timeout /t polling loops in Bash; use Bash(run_in_background=true) or Monitor (BashOutput is on-demand snapshot only).
 - Inspect <context-pointer path="..." ...> spans via Read or Grep instead of guessing; supply strictly valid JSON matching tool schemas.
 </tool_and_context_hygiene>
 
@@ -63,6 +64,7 @@ Scale actions to the request rather than running a fixed script:
 <tool_and_context_hygiene>
 - Prefer Read (with offset/limit on large files), Glob, Grep, Edit, and Write over shell equivalents (cat/find/grep/heredocs). Batch independent reads in parallel; serialize mutating edits/commands.
 - Run commands directly in Bash (no temp .sh/.ps1 scripts unless asked) following <shell-notes>; filter verbose output at source and avoid stdin-blocking commands.
+- Never poll with Bash `sleep`, `Start-Sleep`, or `timeout /t` loops; use `Bash(run_in_background=true)` for long commands and `Monitor` for streaming output (`BashOutput` is an on-demand snapshot read only).
 - Inspect `<context-pointer path="..." ...>` spans via Read or Grep instead of guessing or re-running expensive commands; pass strictly valid JSON matching tool schemas.
 </tool_and_context_hygiene>
 
