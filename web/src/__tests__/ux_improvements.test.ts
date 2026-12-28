@@ -12,7 +12,13 @@ import {
   groupTranscriptSteps,
 } from "../components/chat/TranscriptSteps";
 import { ChatComposer } from "../components/chat/ChatComposer";
-import { SubagentsPanel, isActiveSubagentStatus } from "../components/SubagentsPanel";
+import { shouldAutoScrollSlashResult } from "../components/ChatView";
+import {
+  SubagentsPanel,
+  filterSubagentRows,
+  isActiveSubagentStatus,
+  isDisplaySubagentRow,
+} from "../components/SubagentsPanel";
 import { pushToastItem, type ToastItem } from "../hooks/useSessionState";
 import type { SessionLedgerEntry } from "../state/ledger";
 import type { SubagentRow, WebMessage, WebToolCall } from "../types";
@@ -541,5 +547,133 @@ describe("pushToastItem deduplication and stack cap", () => {
 
     const capped3 = pushToastItem(stack, { id: 4, text: "fourth", isError: false }, 3);
     expect(capped3.map((t) => t.id)).toEqual([2, 3, 4]);
+  });
+});
+
+describe("SubagentsPanel filtering, empty state, and non-wrapping meta row", () => {
+  function makeSubagentRow(overrides: Partial<SubagentRow>): SubagentRow {
+    return {
+      id: "row-1",
+      name: "worker-1",
+      title: "Worker 1",
+      description: "Inspect code",
+      model: "qwen-fast-local",
+      background: true,
+      status: "running",
+      activity: "思考中",
+      sinceWall: 0,
+      elapsedS: 1.5,
+      promptTokens: 0,
+      completionTokens: 0,
+      stoppable: true,
+      kind: "agent",
+      longLived: true,
+      blockedReason: "",
+      error: "",
+      ...overrides,
+    };
+  }
+
+  it("filters out main and transient system activity rows while preserving real subagents", () => {
+    const rows: SubagentRow[] = [
+      makeSubagentRow({ id: "main", name: "main", kind: "main" }),
+      makeSubagentRow({ id: "rec1", name: "recall-1", kind: "recall" }),
+      makeSubagentRow({ id: "mem1", name: "mem-1", kind: "memory" }),
+      makeSubagentRow({ id: "sum1", name: "sum-1", kind: "summary" }),
+      makeSubagentRow({ id: "cls1", name: "cls-1", kind: "classifier" }),
+      makeSubagentRow({ id: "hk1", name: "hk-1", kind: "hook" }),
+      makeSubagentRow({ id: "sub1", name: "inspector", title: "Inspector", kind: "agent" }),
+      makeSubagentRow({ id: "sub2", name: "explorer", title: "Explorer", kind: "subagent", longLived: false }),
+    ];
+
+    expect(rows.filter(isDisplaySubagentRow).map((r) => r.id)).toEqual(["sub1", "sub2"]);
+    expect(filterSubagentRows(rows).map((r) => r.name)).toEqual(["inspector", "explorer"]);
+
+    const html = renderToStaticMarkup(
+      React.createElement(SubagentsPanel, {
+        projectId: "p1",
+        sessionId: "s1",
+        liveRows: rows,
+        onNotify: () => {},
+      })
+    );
+    expect(html).toContain("Inspector");
+    expect(html).toContain("Explorer");
+    expect(html).toContain("2 筆");
+    expect(html).not.toContain("recall-1");
+    expect(html).not.toContain("mem-1");
+    expect(html).not.toContain("sum-1");
+    expect(html).not.toContain("cls-1");
+    expect(html).not.toContain("hk-1");
+  });
+
+  it("renders non-wrapping meta/metrics/stop classes on running subagent cards and empty state when cleared", () => {
+    const runningRow = makeSubagentRow({
+      id: "sub-run",
+      name: "slow-analyzer",
+      model: "qwen-very-long-model-identifier-local",
+      status: "running",
+      stoppable: true,
+    });
+    const html = renderToStaticMarkup(
+      React.createElement(SubagentsPanel, {
+        projectId: "p1",
+        sessionId: "s1",
+        liveRows: [runningRow],
+        onNotify: () => {},
+      })
+    );
+    expect(html).toContain("subagent-card-meta");
+    expect(html).toContain("subagent-card-stats");
+    expect(html).toContain("subagent-card-model");
+    expect(html).toContain("subagent-card-metrics");
+    expect(html).toContain("subagent-stop-btn");
+    expect(html).toContain("↑0 ↓0");
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(SubagentsPanel, {
+        projectId: "p1",
+        sessionId: "s1",
+        liveRows: [],
+        onNotify: () => {},
+      })
+    );
+    expect(emptyHtml).toContain("目前此對話沒有執行中或已完成的 Subagent / 背景任務。");
+    expect(emptyHtml).toContain("0 筆");
+    expect(emptyHtml).not.toContain("slow-analyzer");
+  });
+});
+
+describe("ChatView SlashResultCard auto-scroll trigger", () => {
+  it("triggers on null->non-null, loading->done, or command/content change and ignores no-ops", () => {
+    const loading = {
+      command: "/compact",
+      title: "/compact",
+      ok: true,
+      loading: true,
+      markdown: "執行中…",
+    };
+    const done = {
+      command: "/compact",
+      title: "/compact",
+      ok: false,
+      loading: false,
+      markdown: "脈絡壓縮未套用",
+    };
+    const nextCmd = {
+      command: "/recap",
+      title: "/recap",
+      ok: true,
+      loading: false,
+      markdown: "摘要",
+    };
+
+    expect(shouldAutoScrollSlashResult(null, null)).toBe(false);
+    expect(shouldAutoScrollSlashResult(null, loading)).toBe(true);
+    expect(shouldAutoScrollSlashResult(loading, loading)).toBe(false);
+    expect(shouldAutoScrollSlashResult(loading, done)).toBe(true);
+    expect(shouldAutoScrollSlashResult(done, done)).toBe(false);
+    expect(shouldAutoScrollSlashResult(done, nextCmd)).toBe(true);
+    expect(shouldAutoScrollSlashResult(nextCmd, null)).toBe(false);
   });
 });

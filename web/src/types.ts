@@ -153,10 +153,86 @@ export interface SlashResultCardData {
   loading?: boolean;
 }
 
+export interface MemoryRecallEntry {
+  scope: string;
+  slug: string;
+  name: string;
+  path: string;
+  modified?: string;
+  age?: string;
+}
+
+export interface MemoryExtractedDetail {
+  file: string;
+  name: string;
+  description: string;
+}
+
+export type MemoryLifecycleEvent =
+  | {
+      kind: "selected";
+      id?: string;
+      memories: MemoryRecallEntry[];
+      candidates: number;
+      method: string;
+    }
+  | {
+      kind: "extracted";
+      id?: string;
+      created: string[];
+      updated: string[];
+      deleted: string[];
+      boundary: string;
+      model: string;
+      details?: MemoryExtractedDetail[];
+    }
+  | {
+      kind: "consolidated";
+      id?: string;
+      updated: string[];
+      deleted: string[];
+      trigger: string;
+      model: string;
+    };
+
+export interface CompactionEventData {
+  status: "running" | "done" | "failed";
+  tokensBefore?: number;
+  tokensAfter?: number;
+  reason?: string;
+  stage?: string;
+  detail?: string;
+  applied?: boolean;
+  restored?: boolean;
+  summary?: string;
+}
+
+export interface SidecarStatusData {
+  status: "started" | "ready" | "failed" | "waiting";
+  tokensBefore?: number;
+  snapshot?: number;
+  seconds?: number;
+  error?: string;
+  updatedAt?: number;
+}
+
+export interface MemoryActivityItem {
+  id: string;
+  kind: "memory" | "recall" | string;
+  status: string;
+  activity: string;
+  model: string;
+  sinceWall?: number;
+  elapsedS?: number;
+}
+
 export interface WebMessage {
   slotId: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
+  eventKind?: "compaction" | "memory";
+  memoryEvents?: MemoryLifecycleEvent[];
+  compactionBoundary?: CompactionEventData;
   statusNotice?: "interrupted" | "error" | "crashed";
   skills?: LoadedSkillRef[];
   attachments?: WebAttachment[];
@@ -309,6 +385,7 @@ export interface SessionDetailPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagents: SubagentRow[];
+  memoryActivities?: MemoryActivityItem[];
   queuedTurns?: QueuedTurn[];
   usage: UsageInfo;
 }
@@ -517,6 +594,7 @@ export interface RunningSnapshotPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagentsBySession: Record<string, SubagentRow[]>;
+  memoryActivitiesBySession?: Record<string, MemoryActivityItem[]>;
   queuedTurnsBySession?: Record<string, QueuedTurn[]>;
 }
 

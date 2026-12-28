@@ -149,7 +149,14 @@ class MemoryPanel:
     def _apply_snapshot(self, snap: MemorySnapshot) -> None:
         prev_key = self._selected_key
         self.status = snap.status
-        self.entries = list(snap.entries)
+        entries = list(snap.entries)
+        present_keys = {_entry_key(e) for e in entries}
+        for scope, rel in snap.missing:
+            key = (scope, rel.lower())
+            if key not in present_keys:
+                entries.append(MemoryEntry(scope=scope, rel=rel, name=rel, integrity="missing"))
+                present_keys.add(key)
+        self.entries = entries
         self.missing = tuple(snap.missing)
         if not self.entries:
             self.cursor = 0
@@ -198,6 +205,13 @@ class MemoryPanel:
         key = _entry_key(entry)
         self._preview_key = key
         self._preview_top = 0
+        if entry.integrity == "missing":
+            self._preview_content = (
+                "（記憶檔案已從磁碟遺失，但仍列於雜湊清單或索引中。\n"
+                "請還原該檔案，或執行上方 [重建雜湊] 以清理過期雜湊紀錄。）"
+            )
+            self._preview_sha256 = ""
+            return
         if self._on_read is None:
             self._preview_content = "（未提供內容讀取回呼）"
             self._preview_sha256 = ""
@@ -232,7 +246,13 @@ class MemoryPanel:
                     ActionButton("confirm", self.toolbar_confirm.confirm_label, warn=True),
                     ActionButton("cancel", self.toolbar_confirm.cancel_label, primary=True),
                 )
-            if can_write and self._on_delete is not None and self.selected_entry() is not None:
+            selected = self.selected_entry()
+            if (
+                can_write
+                and self._on_delete is not None
+                and selected is not None
+                and selected.integrity != "missing"
+            ):
                 return (ActionButton("delete", "刪除", warn=True),)
             return ()
         return (
@@ -245,9 +265,14 @@ class MemoryPanel:
             ),
         )
 
-    def _entry_buttons(self) -> tuple[ActionButton, ...]:
+    def _entry_buttons(self, entry: MemoryEntry | None = None) -> tuple[ActionButton, ...]:
+        target = self.selected_entry() if entry is None else entry
         buttons = [ActionButton("preview", "預覽", primary=True)]
-        if not self.read_only and self._on_delete is not None:
+        if (
+            not self.read_only
+            and self._on_delete is not None
+            and (target is None or target.integrity != "missing")
+        ):
             buttons.append(ActionButton("delete", "刪除", warn=True))
         return tuple(buttons)
 
@@ -489,7 +514,7 @@ class MemoryPanel:
         self._apply_snapshot(snap)
         modified_n = sum(1 for e in self.entries if e.integrity == "modified")
         untracked_n = sum(1 for e in self.entries if e.integrity == "untracked")
-        missing_n = len(self.missing)
+        missing_n = sum(1 for e in self.entries if e.integrity == "missing")
         if modified_n == 0 and untracked_n == 0 and missing_n == 0:
             self.message = (OK, "驗證完成：全部相符")
             return
@@ -671,7 +696,7 @@ class MemoryPanel:
                     width,
                 )
             ]
-        buttons = self._entry_buttons()
+        buttons = self._entry_buttons(entry)
         badge_part = f" · {badge_text}"
         label_frags: Fragments = [
             (f"bold fg:{accent}", label),

@@ -465,3 +465,99 @@ def test_inline_cjk_and_punctuation_skill_expansion(tmp_path: Path) -> None:
 
     # URLs and relative paths must NOT trigger false skill matches
     assert expand_web_skills("參考 https://example.com/alpha 與 src/alpha", proj, sess) is None
+
+
+def test_web_compact_failure_copy_and_no_duplicate_notice(tmp_path: Path) -> None:
+    from penna.web.slash import format_compact_slash_result
+
+    # 1. Direct formatter check on failed / non-reducing compaction.
+    fail_event = ev.CompactionDone(
+        agent="lead",
+        tokens_before=9044,
+        tokens_after=9044,
+        kind="summary",
+        detail="摘要失敗：upstream 500",
+    )
+    res_fail = format_compact_slash_result(
+        fail_event,
+        notices=["摘要失敗：upstream 500"],
+        errors=[],
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["command"] == "/compact"
+    md_fail = str(res_fail["markdown"])
+    notice_fail = str(res_fail["notice"])
+    assert "已完成脈絡壓縮" not in md_fail
+    assert "9,044 → 9,044" not in md_fail
+    assert "脈絡壓縮未套用" in md_fail
+    assert "摘要失敗：upstream 500" in md_fail
+    # Failure detail must NOT be duplicated in both notice and markdown.
+    assert notice_fail == ""
+
+    # 2. Direct formatter check on normal reducing compaction.
+    ok_event = ev.CompactionDone(
+        agent="lead",
+        tokens_before=9044,
+        tokens_after=3200,
+        kind="summary",
+        detail="",
+    )
+    res_ok = format_compact_slash_result(ok_event, notices=[], errors=[])
+    assert res_ok["ok"] is True
+    assert "已完成脈絡壓縮（summary）：約 `9,044` → `3,200` tokens。" in str(res_ok["markdown"])
+
+    # 3. End-to-end /compact endpoint when the summarizer model raises an error.
+    class _FailingModel:
+        def __init__(self, name: str = "failing-lead") -> None:
+            self.name = name
+
+        async def stream(
+            self,
+            messages: list[dict[str, object]],
+            tools: list[dict[str, object]],
+        ) -> AsyncIterator[ev.Event]:
+            del messages, tools
+            raise RuntimeError("upstream 503 unavailable")
+            yield ev.StreamDone(finish_reason="stop")
+
+    repo = tmp_path / "repo"
+    config_dir = tmp_path / "cfg"
+    repo.mkdir()
+    config_dir.mkdir()
+    fail_model = _FailingModel()
+    cfg = ModelNodeConfig(
+        name=fail_model.name,
+        base_url="http://127.0.0.1:19999/v1",
+        model="fail-model",
+        context_tokens=16_384,
+    )
+    pool = ModelPool(
+        nodes={fail_model.name: cfg},
+        fallback_order=[fail_model.name],
+        instances={fail_model.name: fail_model},
+    )
+    app = create_app(initial_workdir=repo, config_dir=config_dir, model_pool=pool)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        pid = client.get("/api/projects").json()["projects"][0]["id"]
+        sid = client.post(f"/api/projects/{pid}/sessions").json()["sessionId"]
+        managed = app.state.manager.get_or_load_session(pid, sid)
+        managed.agent.scope.session.messages.extend(
+            [
+                {"role": "user", "content": "First question " + ("details " * 120)},
+                {"role": "assistant", "content": "First answer " + ("output " * 120)},
+                {"role": "user", "content": "Second question"},
+                {"role": "assistant", "content": "Second answer"},
+            ]
+        )
+        managed.agent.scope.session.flush()
+
+        resp = client.post(
+            f"/api/projects/{pid}/sessions/{sid}/slash",
+            json={"command": "/compact"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is False
+        assert "已完成脈絡壓縮" not in body["markdown"]
+        assert "脈絡壓縮未套用" in body["markdown"]
+        assert body["notice"] == "" or body["notice"] not in body["markdown"]

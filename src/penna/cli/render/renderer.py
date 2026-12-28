@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,13 @@ def _format_id_range(entries: list[_TaskEntry], dash: str) -> str:
     return f"（{shown}{'…' if len(entries) > 3 else ''}）"
 
 
+def _fmt_memory_changes(created: Sequence[str], updated: Sequence[str], deleted: Sequence[str]) -> str:
+    groups = (("新增", created), ("更新", updated), ("刪除", deleted))
+    if len(created) + len(updated) + len(deleted) <= 3:
+        return "、".join(f"{verb} {', '.join(items)}" for verb, items in groups if items)
+    return "、".join(f"{verb} {len(items)} 則" for verb, items in groups if items)
+
+
 def _doing(
     state: AppState,
     label: str,
@@ -230,7 +238,9 @@ class Renderer:
         self._agent_cards: dict[str, str] = {}          # 子 agent 名稱 → 它的區塊卡片 id
         self._child_calls: dict[str, tuple[str, str]] = {}   # 子 agent 的 tool call id → (子 agent 名稱, 子卡片 id)
         self.agent_log_fn: Callable[[str], list[str]] | None = None   # 登記表的逐字稿：背景 agent 沒有轉送工具卡時展開用
-        self.agent_timeline_fn: Callable[[str], TimelineSnapshot | None] | None = None
+        self._agent_timeline_fn: Callable[[str], TimelineSnapshot | None] | None = None
+        self._agent_registry: object | None = None
+        self._unsub_agent_registry: Callable[[], None] | None = None
         self._agent_spill_cache: dict[tuple[str, str, int], str] = {}
         self._task_batch: _TaskBatch | None = None
         self.on_event = on_event
@@ -246,6 +256,99 @@ class Renderer:
         self._thinking_omitted = False
         self._clock = clock
         self.last_spill: tuple[str, str] | None = None
+
+    @property
+    def agent_timeline_fn(self) -> Callable[[str], TimelineSnapshot | None] | None:
+        return self._agent_timeline_fn
+
+    @agent_timeline_fn.setter
+    def agent_timeline_fn(self, fn: Callable[[str], TimelineSnapshot | None] | None) -> None:
+        if self._unsub_agent_registry is not None:
+            self._unsub_agent_registry()
+            self._unsub_agent_registry = None
+        self._agent_registry = None
+        self._agent_timeline_fn = fn
+        owner = getattr(fn, "__self__", None)
+        add_listener = getattr(owner, "add_listener", None)
+        snapshot = getattr(owner, "snapshot", None)
+        if owner is not None and callable(add_listener) and callable(snapshot):
+            self._agent_registry = owner
+            self_ref = weakref.ref(self)
+            owner_ref = weakref.ref(owner)
+
+            def _on_registry_change() -> None:
+                renderer = self_ref()
+                reg = owner_ref()
+                if renderer is not None and reg is not None:
+                    renderer._sync_agent_cards_from_registry(reg)
+
+            unsub = add_listener(_on_registry_change)
+            if callable(unsub):
+                self._unsub_agent_registry = unsub
+
+    @staticmethod
+    def _is_queued_meta_segment(segment: str) -> bool:
+        low = segment.strip().casefold()
+        return low.startswith("queued (") or low == "queued"
+
+    @classmethod
+    def _has_queued_meta_note(cls, meta_note: str) -> bool:
+        return bool(meta_note) and any(cls._is_queued_meta_segment(p) for p in meta_note.split(" · "))
+
+    @classmethod
+    def _strip_queued_meta_note(cls, meta_note: str) -> str:
+        if not meta_note:
+            return ""
+        kept = [p.strip() for p in meta_note.split(" · ") if p.strip() and not cls._is_queued_meta_segment(p)]
+        return " · ".join(kept)
+
+    def sync_agent_card_status(
+        self,
+        name: str,
+        status: str,
+        *,
+        activity: str = "",
+        blocked_reason: str = "",
+    ) -> None:
+        """Sync live subagent status onto its AgentCard and clear stale queue warnings once running."""
+        if self.card_sink is None:
+            return
+        card = self._agent_card(name)
+        if card is None or card.status != "running":
+            return
+        if status == "running" and not blocked_reason:
+            new_meta = self._strip_queued_meta_note(card.meta_note)
+            new_activity = activity or ("思考中" if card.activity == "排隊中" else card.activity)
+            if new_meta != card.meta_note or new_activity != card.activity:
+                self._set_card(replace(card, activity=new_activity, meta_note=new_meta))
+        elif status == "queued":
+            new_activity = activity or "排隊中"
+            if new_activity != card.activity:
+                self._set_card(replace(card, activity=new_activity))
+
+    def _sync_agent_cards_from_registry(self, registry: object) -> None:
+        if self.card_sink is None or not self._agent_cards:
+            return
+        snapshot_fn = getattr(registry, "snapshot", None)
+        if not callable(snapshot_fn):
+            return
+        rows = snapshot_fn(pause_eviction=True)
+        if not isinstance(rows, Sequence):
+            return
+        for row in rows:
+            name = getattr(row, "name", "")
+            if not isinstance(name, str) or name not in self._agent_cards:
+                continue
+            status = getattr(row, "status", "")
+            activity = getattr(row, "activity", "")
+            blocked_reason = getattr(row, "blocked_reason", "")
+            if isinstance(status, str):
+                self.sync_agent_card_status(
+                    name,
+                    status,
+                    activity=activity if isinstance(activity, str) else "",
+                    blocked_reason=blocked_reason if isinstance(blocked_reason, str) else "",
+                )
 
     @property
     def result_preview_lines(self) -> int:
@@ -562,7 +665,14 @@ class Renderer:
         self._card_seq += 1
         kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary, meta=meta)   # 區塊標題已經是 agent 名，不再加 [name]
         self._child_calls[e.id] = (e.agent, kid.id)
-        self._set_card(replace(parent, activity=f"執行 {e.name}", children=(*parent.children, kid)))
+        self._set_card(
+            replace(
+                parent,
+                activity=f"執行 {e.name}",
+                meta_note=self._strip_queued_meta_note(parent.meta_note),
+                children=(*parent.children, kid),
+            )
+        )
         return True
 
     def maybe_spill(
@@ -672,6 +782,7 @@ class Renderer:
             result, r_chars, r_lines = compact_spilled_preview(result, False, spill_path, keep_tail=True)
         self._set_card(replace(card, status=status, activity="", summary=" · ".join(meta), label=label,
                                result=result, spill_path=spill_path,
+                               meta_note=self._strip_queued_meta_note(card.meta_note),
                                result_total_chars=r_chars, result_total_lines=r_lines))
 
     def toggle_all_cards(self) -> bool:
@@ -768,6 +879,8 @@ class Renderer:
             return
         if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.StreamRestart, ev.Done,
                                                 ev.TurnStart, ev.TurnEnd)):
+            if isinstance(e, (ev.TurnStart, ev.ThinkingDelta, ev.TextDelta)):
+                self.sync_agent_card_status(e.agent, "running")
             return
         handler = _EVENT_HANDLERS.get(type(e))
         if handler is not None:
@@ -902,7 +1015,11 @@ class Renderer:
                             result_total_chars=r_chars, result_total_lines=r_lines,
                         ))
                     elif meta_note != acard.meta_note:
-                        self._set_card(replace(acard, meta_note=meta_note))
+                        is_queued = self._has_queued_meta_note(meta_note) or "state=queued" in e.content
+                        new_activity = "排隊中" if is_queued and acard.activity == "思考中" else acard.activity
+                        self._set_card(replace(acard, activity=new_activity, meta_note=meta_note))
+                        if is_queued and self._agent_registry is not None:
+                            self._sync_agent_cards_from_registry(self._agent_registry)
                 else:
                     full_body = self._extract_agent_report_body(e.content) or e.content
                     spill_path = self.maybe_spill(
@@ -971,7 +1088,13 @@ class Renderer:
     def _on_permission_request(self, e: ev.PermissionRequest) -> None:
         parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
         if parent is not None:
-            self._set_card(replace(parent, activity=f"等待確認 {e.tool}"))
+            self._set_card(
+                replace(
+                    parent,
+                    activity=f"等待確認 {e.tool}",
+                    meta_note=self._strip_queued_meta_note(parent.meta_note),
+                )
+            )
         self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
 
     def _on_permission_decision(self, e: ev.PermissionDecision) -> None:
@@ -1023,7 +1146,13 @@ class Renderer:
 
     def _set_agent_compaction_note(self, agent: str, note: str) -> None:
         if self.card_sink is not None and (parent := self._agent_card(agent)) is not None:
-            self._set_card(replace(parent, compaction_note=note))
+            self._set_card(
+                replace(
+                    parent,
+                    compaction_note=note,
+                    meta_note=self._strip_queued_meta_note(parent.meta_note),
+                )
+            )
 
     def _on_compaction_started(self, e: ev.CompactionStarted) -> None:
         if e.agent != "lead":
@@ -1034,11 +1163,21 @@ class Renderer:
         self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
 
     def _on_compaction_done(self, e: ev.CompactionDone) -> None:
+        not_applied = e.tokens_after >= e.tokens_before
         if e.agent != "lead":
-            self._set_agent_compaction_note(e.agent, f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}")
+            note = (
+                "壓縮未套用"
+                if not_applied
+                else f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}"
+            )
+            self._set_agent_compaction_note(e.agent, note)
             return
-        self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
-                   + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
+        if not_applied:
+            detail = f"：{e.detail}" if e.detail else ""
+            self._line(f"⚠ 脈絡壓縮未套用（{fmt_k(e.tokens_before)} tokens）{detail}", "yellow")
+        else:
+            self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
+                       + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
         if self.on_status_stale is not None:
             self.on_status_stale()
         else:
@@ -1246,6 +1385,25 @@ class Renderer:
         preview = e.text.replace("\n", " ")[:80]
         self._line(f"· 已注入你的中途指示：{preview}", "cyan")
 
+    def _on_memory_selected(self, e: ev.MemorySelected) -> None:
+        if e.agent != "lead" or not e.memories:
+            return
+        shown = [n for m in e.memories if (n := m.get("slug") or m.get("name") or m.get("path") or "")]
+        label = ", ".join(shown[:3]) + (f" +{len(shown) - 3}" if len(shown) > 3 else "")
+        method = f" · {e.method}" if e.method else ""
+        detail = f": {label}" if label else ""
+        self._line(f"· MemoryRecall({len(e.memories)} 則{detail}{method})", "dim")
+
+    def _on_memory_extracted(self, e: ev.MemoryExtracted) -> None:
+        if e.agent != "lead" or not (e.created or e.updated or e.deleted):
+            return
+        self._line(f"· MemoryExtract({_fmt_memory_changes(e.created, e.updated, e.deleted)})", "dim")
+
+    def _on_memory_consolidated(self, e: ev.MemoryConsolidated) -> None:
+        if e.agent != "lead" or not (e.updated or e.deleted):
+            return
+        self._line(f"· MemoryConsolidate({_fmt_memory_changes((), e.updated, e.deleted)})", "dim")
+
     def _on_notice(self, e: ev.Notice) -> None:
         if is_diagnostic_warning(e.text):
             self._last_read_card_id = None
@@ -1325,6 +1483,9 @@ _EVENT_HANDLERS: dict[type[ev.Event], Callable[[Renderer, Any], None]] = {
     ev.ModelRetry: Renderer._on_model_retry,
     ev.StreamRestart: Renderer._on_stream_restart,
     ev.SteeringInjected: Renderer._on_steering_injected,
+    ev.MemorySelected: Renderer._on_memory_selected,
+    ev.MemoryExtracted: Renderer._on_memory_extracted,
+    ev.MemoryConsolidated: Renderer._on_memory_consolidated,
     ev.Notice: Renderer._on_notice,
     ev.TurnStart: Renderer._on_turn_start,
     ev.TurnEnd: Renderer._on_turn_end,

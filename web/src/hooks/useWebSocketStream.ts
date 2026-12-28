@@ -4,12 +4,15 @@ import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, PennaWsClient, type WsStatus } from "../api/client";
 import {
+  collectUnprojectedMemoryEvents,
   createEmptyEntry,
+  mergeCompactionMetadata,
   nextFenceTimestamp,
   reconcileRunningSnapshotEntry,
   recordSessionFence,
   type SessionLedgerEntry,
 } from "../state/ledger";
+import { applyHarnessWsFrame, HARNESS_WS_FRAME_TYPES } from "./harnessWsFrames";
 import type {
   LoadedSkillRef,
   PendingApproval,
@@ -254,6 +257,11 @@ export function useWebSocketStream({
               next[sid] = { ...next[sid], subagents: rows };
             }
           }
+          for (const [sid, activities] of Object.entries(snap.memoryActivitiesBySession ?? {})) {
+            if (next[sid]) {
+              next[sid] = { ...next[sid], memoryActivities: activities };
+            }
+          }
           for (const [sid, queued] of Object.entries(snap.queuedTurnsBySession ?? {})) {
             if (next[sid]) {
               next[sid] = { ...next[sid], queuedTurns: queued };
@@ -451,6 +459,10 @@ export function useWebSocketStream({
             streamThinking: "",
             streamToolCalls: [],
             streamToolResults: {},
+            streamMemoryEvents: [],
+            liveCompaction: null,
+            sidecarStatus:
+              running && cur.sidecarStatus?.status === "ready" ? null : cur.sidecarStatus,
           };
           if (
             running &&
@@ -469,7 +481,30 @@ export function useWebSocketStream({
             );
           }
           if (!running && serverMessages) {
-            nextEntry.messages = serverMessages;
+            const { messages: enrichedMessages, fallbackMessage } = mergeCompactionMetadata(
+              serverMessages,
+              cur.liveCompaction,
+              sid
+            );
+            const unprojectedMem = collectUnprojectedMemoryEvents(
+              enrichedMessages,
+              cur.streamMemoryEvents
+            );
+            const extraEphemeral: WebMessage[] = [...cur.ephemeralEvents];
+            if (fallbackMessage) {
+              extraEphemeral.push(fallbackMessage);
+            }
+            if (unprojectedMem.length > 0) {
+              extraEphemeral.push({
+                slotId: `${sid}:mem:${now}`,
+                role: "system",
+                eventKind: "memory",
+                content: "",
+                memoryEvents: unprojectedMem,
+              });
+            }
+            nextEntry.messages = enrichedMessages;
+            nextEntry.ephemeralEvents = extraEphemeral;
           }
           return { ...prev, [sid]: nextEntry };
         });
@@ -666,6 +701,16 @@ export function useWebSocketStream({
           const cur = prev[sid];
           if (!cur) return prev;
           return { ...prev, [sid]: { ...cur, tasks: items } };
+        });
+        return;
+      }
+
+      if (HARNESS_WS_FRAME_TYPES.has(type)) {
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          const updated = applyHarnessWsFrame(cur, sid, frame);
+          return updated === cur ? prev : { ...prev, [sid]: updated };
         });
       }
     },

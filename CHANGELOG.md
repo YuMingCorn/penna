@@ -7,6 +7,22 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-29
+
+### Added
+
+- Memory lifecycle visibility and hygiene across runtime, TUI, headless JSON, Trace, and Web Studio:
+  - Added `MemoryExtracted` and `MemoryConsolidated` runtime events (`src/penna/utils/events.py`), wired `activity_registry` (`kind="memory"`, `long_lived=False`) into `consolidate_project_store()` and `maybe_consolidate_project_store()`, and mirrored memory lifecycle events into `Trace` (`src/penna/trace/recorder.py`) while staying quiet on no-op passes.
+  - Tightened memory write prompt guidance, added non-blocking `lint_memory_topic()` (`[memory-lint]` warnings for descriptions over 80 chars or files over 4 KB UTF-8), and rejected `Write` overwrites of existing unread memory files unless read first (`src/penna/context/memory/store.py`, `src/penna/tools/files/edit.py`).
+  - Added single-line dim `MemoryRecall(...)`, `MemoryExtract(...)`, and `MemoryConsolidate(...)` markers in TUI (`src/penna/cli/render/renderer.py`), a transient dim memory-activity line above the composer, and headless `stream-json` serialization (`src/penna/cli/render/json_out.py`).
+  - Added Web Studio WebSocket broadcasts and WAL reload projection for memory recall, extraction, consolidation, compaction boundaries, and sidecar status, rendered via expandable `MemoryEventPill`, hairline `CompactionBoundaryDivider` (visually distinct from `Bash` tool cards), and `LiveHarnessActivityStrip`.
+- Added the 34-state real-UI dogfood preview suite (`scripts/dogfood/ui_previews.py`) covering Web Studio and TUI PTY states including streaming, thinking, subagents, memory lifecycle, and compaction.
+
+### Fixed
+
+- Projected thinking blocks (`_thinking`) from session WAL on Web Studio reload so historical reasoning panels survive page refresh.
+- Fixed seven TUI and Web Studio issues caught by the real UI preview suite: TUI `/compact` failure notice accuracy (`脈絡壓縮未套用` instead of false success), `/memory verify` / `/memory status` multi-line wrapping and integrity display, Web Studio `ChatView` React hook ordering (`#310`), single warning icon rendering on failed compaction/sidecar pills, subagent dock/panel alignment, and Web approval/modal layout polish.
+
 ## [0.13.0] - 2026-12-28
 
 ### Added

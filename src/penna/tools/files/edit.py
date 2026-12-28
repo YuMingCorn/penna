@@ -21,6 +21,7 @@ from penna.context.memory.store import (
     content_sha256,
     delete_memory,
     lint_memory_index,
+    lint_memory_topic,
     memory_target,
     store_topic_rel,
     write_memory_checked,
@@ -195,10 +196,17 @@ def _is_memory_index_path(p: Path, store: FileMemoryStore) -> bool:
     return len(rel.parts) == 1 and rel.parts[0].rstrip(" .").lower() == INDEX_NAME.lower()
 
 
-def _format_index_lint(warnings: list[str]) -> str:
+def _format_memory_lint(warnings: list[str]) -> str:
     if not warnings:
         return ""
     return "\n" + "\n".join(f"[memory-lint] {w}" for w in warnings)
+
+
+def _unread_memory_overwrite_error(raw_path: str) -> str:
+    return (
+        f"Error: memory file {raw_path} already exists and has not been read in this session; "
+        "please Read it before overwriting."
+    )
 
 
 def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -228,6 +236,12 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         if _is_memory_index_path(p, store):
             expected = seen_memory_hash(ctx, p, resolved=resolved)
             try:
+                already_exists = p.is_file()
+            except OSError as e:
+                return f"Error: {e}"
+            if expected is None and already_exists:
+                return _unread_memory_overwrite_error(raw_path)
+            try:
                 new_digest = write_memory_index_checked(
                     store, text_out, expected_sha256=expected, reject_injection=True
                 )
@@ -240,7 +254,7 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                 return f"Error: {e}"
             remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
             set_memory_hash(ctx, p, new_digest, resolved=resolved)
-            lint_suffix = _format_index_lint(lint_memory_index(store))
+            lint_suffix = _format_memory_lint(lint_memory_index(store))
         else:
             topic_rel = store_topic_rel(p, store)
             if topic_rel is None:
@@ -249,6 +263,12 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                     "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be written directly)."
                 )
             expected = seen_memory_hash(ctx, p, resolved=resolved)
+            try:
+                already_exists = p.is_file()
+            except OSError as e:
+                return f"Error: {e}"
+            if expected is None and already_exists:
+                return _unread_memory_overwrite_error(raw_path)
             try:
                 new_digest = write_memory_checked(
                     store, topic_rel, text_out, expected_sha256=expected, reject_injection=True, patch_index=False
@@ -262,6 +282,10 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                 return f"Error: {e}"
             remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
             set_memory_hash(ctx, p, new_digest, resolved=resolved)
+            saved_topic = store.read(topic_rel)
+            lint_suffix = _format_memory_lint(
+                lint_memory_topic(saved_topic if saved_topic is not None else text_out)
+            )
     else:
         encoded = text_out.encode("utf-8")
         try:
@@ -635,7 +659,7 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
                 return f"Error: {e}"
             remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
             set_memory_hash(ctx, p, new_digest, resolved=resolved)
-            lint_suffix = _format_index_lint(lint_memory_index(store))
+            lint_suffix = _format_memory_lint(lint_memory_index(store))
         else:
             topic_rel = store_topic_rel(p, store)
             if topic_rel is None:
@@ -657,6 +681,10 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
                 return f"Error: {e}"
             remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
             set_memory_hash(ctx, p, new_digest, resolved=resolved)
+            saved_topic = store.read(topic_rel)
+            lint_suffix = _format_memory_lint(
+                lint_memory_topic(saved_topic if saved_topic is not None else result)
+            )
     else:
         encoded = result.encode("utf-8")
         try:

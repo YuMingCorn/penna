@@ -72,8 +72,11 @@ from penna.context.settings import (
     settings_path_for_scope,
 )
 from penna.model.pool import VALID_ROLES, ModelNodeConfig, ModelPool
+from penna.utils import events as ev
 from penna.web.manager import SessionManager
+from penna.web.projection import is_display_subagent_row, serialize_agent_row
 from penna.web.routes_core import read_json_body
+from penna.web.turns import broadcast_runtime_event
 
 
 def _as_scope(raw: object, default: Scope = "user") -> Scope:
@@ -871,7 +874,48 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=404)
         store = _project_memory_store(workdir)
         pool = manager.get_shared_pool(workdir)
-        res = await consolidate_project_store(store, pool=pool, workspace_root=workdir)
+        session_id = request.query_params.get("sessionId", "").strip()
+        if not session_id and await request.body():
+            try:
+                body = await read_json_body(request)
+                session_id = str(body.get("sessionId") or "").strip()
+            except ValueError:
+                session_id = ""
+        managed = manager.get_loaded_session(project_id, session_id) if session_id else None
+        if managed is None:
+            loaded = manager.loaded_sessions_for_project(project_id)
+            if loaded:
+                managed = max(loaded, key=lambda m: m.last_activity_at)
+        activity_registry = managed.agent.services.agent_registry if managed is not None else None
+
+        broadcasted = False
+
+        def _on_consolidated(event: ev.MemoryConsolidated) -> None:
+            nonlocal broadcasted
+            if managed is not None:
+                managed.agent.scope.session.record(event)
+                broadcast_runtime_event(manager.hub, managed, event)
+                broadcasted = True
+
+        res = await consolidate_project_store(
+            store,
+            pool=pool,
+            workspace_root=workdir,
+            activity_registry=activity_registry,
+            trigger="manual",
+            on_consolidated=_on_consolidated if managed is not None else None,
+        )
+        if not broadcasted and managed is not None and (res.updated or res.deleted):
+            broadcast_runtime_event(
+                manager.hub,
+                managed,
+                ev.MemoryConsolidated(
+                    updated=res.updated,
+                    deleted=res.deleted,
+                    trigger="manual",
+                    model=res.model,
+                ),
+            )
         return JSONResponse(
             {
                 "ok": not res.skipped_reason,
@@ -1071,33 +1115,12 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             managed = manager.get_or_load_session(project_id, session_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        rows = managed.agent.services.agent_registry.snapshot(pause_eviction=True)
-        return JSONResponse(
-            {
-                "subagents": [
-                    {
-                        "id": r.id,
-                        "name": r.name,
-                        "title": r.title,
-                        "description": r.description,
-                        "model": r.model,
-                        "background": r.background,
-                        "status": r.status,
-                        "activity": r.activity,
-                        "sinceWall": r.since_wall,
-                        "elapsedS": round(r.elapsed_s, 2),
-                        "promptTokens": r.prompt_tokens,
-                        "completionTokens": r.completion_tokens,
-                        "stoppable": r.stoppable,
-                        "kind": r.kind,
-                        "longLived": r.long_lived,
-                        "blockedReason": r.blocked_reason,
-                        "error": r.error,
-                    }
-                    for r in rows
-                ]
-            }
-        )
+        rows = [
+            serialize_agent_row(r)
+            for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)
+            if is_display_subagent_row(r)
+        ]
+        return JSONResponse({"subagents": rows})
 
     async def get_subagent_detail_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]

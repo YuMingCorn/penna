@@ -69,6 +69,7 @@ COMPACT_FAIL_MARKER = "COMPACT_FAIL"
 COMPACT_INFLATE_MARKER = "COMPACT_INFLATE"
 COMPACT_OK_MARKER = "COMPACT_OK"
 OVERFLOW_TURN_MARKER = "PREVIEW_OVERFLOW_TURN"
+MEMORY_RECALL_MARKER = "PREVIEW_MEMORY_RECALL"
 
 
 def _default_out_dir() -> Path:
@@ -137,6 +138,7 @@ class LLMState:
     overflow_fired: bool = False
     edit_approval_called: threading.Event = field(default_factory=threading.Event)
     aborted_streams: int = 0
+    consolidation_seq: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def reset_subagents(self) -> None:
@@ -217,19 +219,33 @@ class LoopbackLLMServer:
                 )
 
                 if "Pick at most" in last_user and "<memories>" in last_user:
+                    if MEMORY_RECALL_MARKER in last_user:
+                        picked: list[str] = []
+                        for candidate in ("topic_01.md", "topic_02.md", "topic_03.md", "topic_04.md"):
+                            if candidate in last_user and len(picked) < 3:
+                                picked.append(candidate)
+                        owner._reply_text(
+                            self,
+                            json.dumps({"selected": picked}, ensure_ascii=False),
+                            is_stream=is_stream,
+                        )
+                        return
                     owner._reply_text(self, "[]", is_stream=is_stream)
                     return
 
                 if "You consolidate a project Memory Store" in all_text:
+                    with owner.state.lock:
+                        owner.state.consolidation_seq += 1
+                        seq = owner.state.consolidation_seq
                     consolidated = json.dumps(
                         {
                             "updates": [
                                 {
                                     "filename": "topic_02.md",
                                     "name": "Topic 02 Note",
-                                    "description": "Consolidated preview memory topic 02",
+                                    "description": f"Consolidated preview memory topic 02 (rev {seq})",
                                     "type": "project",
-                                    "body": "# Topic 02 Note\n\nConsolidated details verified by preview server.",
+                                    "body": f"# Topic 02 Note\n\nConsolidated details verified by preview server (rev {seq}).",
                                 }
                             ],
                             "deletes": [],
@@ -771,6 +787,14 @@ class LoopbackLLMServer:
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         with owner.state.lock:
                             owner.state.aborted_streams += 1
+                    return
+
+                if MEMORY_RECALL_MARKER in last_user:
+                    owner._reply_text(
+                        self,
+                        "已參照召回的專案記憶完成模組邊界檢核，確認 Session WAL 與記憶雜湊一致。",
+                        is_stream=is_stream,
+                    )
                     return
 
                 if "FOLLOWUP_TEST" in last_user:
@@ -2000,15 +2024,14 @@ def main(argv: list[str] | None = None) -> int:
             slash_card.locator(".slash-result-loading").wait_for(
                 state="visible", timeout=10000
             )
-            slash_card.scroll_into_view_if_needed()
-            page_c.wait_for_timeout(250)
+            page_c.wait_for_timeout(300)
             page_c.screenshot(path=str(out_dir / "15a_web_compact_running.png"), full_page=False)
             record(
                 "15a_web_compact_running.png",
                 "Web Manual /compact Running",
                 "web",
                 "1280x840",
-                "SlashResultCard showing live spinner while loopback summary endpoint is held open on Event",
+                "SlashResultCard showing live spinner auto-scrolled into view while loopback summary endpoint is held open on Event",
                 "Captured live",
             )
             print("[OK] 15a_web_compact_running.png")
@@ -2020,8 +2043,7 @@ def main(argv: list[str] | None = None) -> int:
             slash_card.filter(has_text="→").wait_for(
                 state="visible", timeout=10000
             )
-            slash_card.scroll_into_view_if_needed()
-            page_c.wait_for_timeout(300)
+            page_c.wait_for_timeout(350)
             compact_done_text = (
                 slash_card.inner_text().replace("\n", " | ").strip()
             )
@@ -2031,12 +2053,109 @@ def main(argv: list[str] | None = None) -> int:
                 "Web Manual /compact Done",
                 "web",
                 "1280x840",
-                "SlashResultCard displaying completed compaction token reduction (tokens_before -> tokens_after)",
+                "SlashResultCard displaying completed compaction token reduction (tokens_before -> tokens_after) auto-scrolled into view",
                 compact_done_text[:160],
             )
             print(f"[OK] 15b_web_compact_done.png ({compact_done_text[:60]})")
 
+            # 09c_web_memory_pills_and_compaction_reload.png
+            # Use a fresh session with 1 bulky turn + 2 compact turns so compaction summarizes
+            # the bulky turn while keeping only concise tail turns — ensuring the reloaded
+            # CompactionBoundaryDivider and MemoryEventPills fit together in one viewport.
+            composer_c.fill("/new")
+            composer_c.press("Enter")
+            page_c.wait_for_timeout(600)
+            composer_c = page_c.locator(".composer-input")
+            for prompt, sentinel in (
+                (f"Run phase 1 audit ({COMPACT_SEED_1})", "模組盤點結束"),
+                (f"Summarize readiness ({COMPACT_SEED_3})", "可執行壓縮"),
+                (
+                    f"請參照既有專案記憶檢核 Topic 01 Note 與 Topic 02 Note 架構邊界 ({MEMORY_RECALL_MARKER})",
+                    "完成模組邊界檢核",
+                ),
+            ):
+                composer_c.fill(prompt)
+                composer_c.press("Enter")
+                page_c.locator(".turn-prose", has_text=sentinel).last.wait_for(
+                    state="visible", timeout=20000
+                )
+                page_c.locator("button.composer-send-btn.stop").wait_for(
+                    state="hidden", timeout=15000
+                )
+                page_c.wait_for_timeout(200)
+
+            composer_c.fill(f"/compact {COMPACT_OK_MARKER}")
+            composer_c.press("Enter")
+            slash_card_09c = page_c.locator(".slash-result-card").filter(has_text="→")
+            slash_card_09c.wait_for(state="visible", timeout=15000)
+            page_c.wait_for_timeout(350)
+
+            page_c.reload(wait_until="domcontentloaded", timeout=30000)
+            wait_for_app_ready(page_c)
+            compaction_div = page_c.locator(".compaction-divider-block").first
+            recall_pill = page_c.locator(".harness-memory-pill", has_text="MemoryRecall").first
+            compaction_div.wait_for(state="visible", timeout=15000)
+            recall_pill.wait_for(state="visible", timeout=15000)
+            page_c.wait_for_timeout(300)
+
+            # Trigger live manual consolidation so a compact MemoryConsolidate pill also arrives over WS.
+            consolidate_status, _ = http_json(
+                f"{web_c_url}/api/projects/{pid_c}/memory/consolidate",
+                method="POST",
+                payload={},
+                origin=web_c_url,
+            )
+            consolidate_pill = page_c.locator(
+                ".harness-memory-pill", has_text="MemoryConsolidate"
+            ).first
+            if consolidate_status == 200:
+                try:
+                    consolidate_pill.wait_for(state="visible", timeout=10000)
+                except Exception:
+                    pass
+
+            compaction_btn = compaction_div.locator("button.compaction-pill").first
+            if compaction_btn.count() > 0 and compaction_btn.is_visible():
+                compaction_btn.click()
+                page_c.wait_for_timeout(200)
+            recall_pill.click()
+            page_c.wait_for_timeout(250)
+
+            pill_count = page_c.locator(".harness-memory-pill").count()
+            divider_count = page_c.locator(".compaction-divider-block").count()
+            div_box = compaction_div.bounding_box()
+            recall_box = recall_pill.bounding_box()
+            vp = page_c.viewport_size or {"width": 1280, "height": 840}
+            if (
+                pill_count == 0
+                or divider_count == 0
+                or div_box is None
+                or recall_box is None
+                or div_box["y"] < 0
+                or recall_box["y"] + recall_box["height"] > vp["height"]
+            ):
+                issues.append(
+                    f"09c viewport framing issue: pills={pill_count}, dividers={divider_count}, "
+                    f"div_box={div_box}, recall_box={recall_box}"
+                )
+            page_c.screenshot(
+                path=str(out_dir / "09c_web_memory_pills_and_compaction_reload.png"),
+                full_page=False,
+            )
+            record(
+                "09c_web_memory_pills_and_compaction_reload.png",
+                "Web MemoryEventPill & Reloaded CompactionBoundaryDivider",
+                "web",
+                "1280x840",
+                "After page.reload() on compacted session: expanded CompactionBoundaryDivider (restored summary preview), expanded MemoryRecall pill, and compact MemoryConsolidate pill all in frame",
+                f"pills={pill_count}, dividers={divider_count}, consolidate_status={consolidate_status}",
+            )
+            print(
+                f"[OK] 09c_web_memory_pills_and_compaction_reload.png (pills={pill_count}, dividers={divider_count})"
+            )
+
             # 15c_web_compact_error.png
+            composer_c = page_c.locator(".composer-input")
             composer_c.fill("/new")
             composer_c.press("Enter")
             page_c.wait_for_timeout(600)
@@ -2047,8 +2166,7 @@ def main(argv: list[str] | None = None) -> int:
             slash_card_err.wait_for(
                 state="visible", timeout=15000
             )
-            slash_card_err.scroll_into_view_if_needed()
-            page_c.wait_for_timeout(300)
+            page_c.wait_for_timeout(350)
             compact_err_text = (
                 slash_card_err.inner_text().replace("\n", " | ").strip()
             )
@@ -2484,6 +2602,57 @@ def main(argv: list[str] | None = None) -> int:
                     f"has_route={'local-fast' in scr_st}, has_recent={'最近一次萃取' in scr_st}",
                 )
                 print("[OK] 22b_tui_memory_status.png")
+                term.send("/exit" + ENTER)
+                term.wait_exit(timeout=20.0)
+
+            # 22c_tui_memory_lifecycle_markers.png
+            home_t5b = tmp_root / "home_t5b"
+            penna_home_t5b = home_t5b / ".penna"
+            penna_home_t5b.mkdir(parents=True, exist_ok=True)
+            work_t5b = tmp_root / "work_t5b"
+            work_t5b.mkdir()
+            write_settings(penna_home_t5b, llm.base_url, permission_mode="bypassPermissions")
+            populate_memory_store(penna_home_t5b, work_t5b, count=6)
+            with TerminalSession.start(
+                [sys.executable, "-m", "penna", "--trust", "--workdir", str(work_t5b)],
+                make_tui_settings_env(home_t5b, penna_home_t5b),
+                work_t5b,
+                rows=30,
+                cols=100,
+            ) as term:
+                wait_for_prompt(term, timeout=60.0)
+                term.send(
+                    f"請參照 Topic 01 Note 與 Topic 02 Note 檢核架構邊界 ({MEMORY_RECALL_MARKER})"
+                    + ENTER
+                )
+                term.wait_for("MemoryRecall(", timeout=30.0)
+                term.wait_for("完成模組邊界檢核", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                term.send("/memory consolidate" + ENTER)
+                term.wait_for("整併完成", timeout=20.0)
+                wait_for_prompt(term, timeout=15.0)
+                scr_ml = term.screen_text()
+                has_recall = "MemoryRecall(" in scr_ml
+                has_consolidate = "整併完成" in scr_ml
+                if not has_recall:
+                    issues.append("22c_tui_memory_lifecycle_markers.png missing MemoryRecall(")
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "22c_tui_memory_lifecycle_markers.png",
+                    title="Penna TUI — Memory Lifecycle Markers (Recall & Consolidate)",
+                )
+                record(
+                    "22c_tui_memory_lifecycle_markers.png",
+                    "TUI Memory Lifecycle Markers",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI single-line `· MemoryRecall(...)` transcript marker on auto recall followed by `/memory consolidate`",
+                    f"has_recall={has_recall}, has_consolidate={has_consolidate}",
+                )
+                print(
+                    f"[OK] 22c_tui_memory_lifecycle_markers.png (recall={has_recall}, consolidate={has_consolidate})"
+                )
                 term.send("/exit" + ENTER)
                 term.wait_exit(timeout=20.0)
 

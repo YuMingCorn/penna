@@ -92,6 +92,8 @@ HEADER_LINES = DEFAULT_FRONTMATTER_MAX_LINES
 HEADER_MAX_BYTES = DEFAULT_FRONTMATTER_MAX_BYTES
 MAX_SCAN_DEPTH = 3
 INDEX_LINE_MAX = 150            # penna 自動補上的一行索引最多幾個字
+TOPIC_DESCRIPTION_MAX_CHARS = 80
+TOPIC_MAX_BYTES = 4096
 RECALL_MIN_CUT_CHARS = 500      # 剩下的額度少於這個數字就不硬塞一小截，改成只列路徑
 INDEX_TRUNCATED = ("[Index truncated: it is over the index size limit (MEMORY_INDEX_MAX_LINES lines or MEMORY_INDEX_MAX_BYTES bytes). "
                    "Merge memory files that cover the same topic and delete memory files that are no longer true; "
@@ -1416,6 +1418,26 @@ def lint_memory_index(store: FileMemoryStore) -> list[str]:
     return warnings
 
 
+def lint_memory_topic(content: str) -> list[str]:
+    """Non-blocking hygiene lint for memory topic files: concise description (<= 80 chars) and size (<= 4 KB)."""
+    body_text = content[1:] if content.startswith("\ufeff") else content
+    meta = parse_simple_frontmatter(body_text)
+    desc = " ".join(meta.get("description", "").split())
+    raw_bytes = len(content.encode("utf-8"))
+    warnings: list[str] = []
+    if len(desc) > TOPIC_DESCRIPTION_MAX_CHARS:
+        warnings.append(
+            f"Topic frontmatter `description` is {len(desc)}/{TOPIC_DESCRIPTION_MAX_CHARS} chars "
+            f"(recommended <= {TOPIC_DESCRIPTION_MAX_CHARS}); keep it concise and explain when to read this file."
+        )
+    if raw_bytes > TOPIC_MAX_BYTES:
+        warnings.append(
+            f"Topic file size is {raw_bytes}/{TOPIC_MAX_BYTES} bytes (recommended <= 4 KB); "
+            "split into narrower single-subject topic files."
+        )
+    return warnings
+
+
 def _read_index_raw_unlocked(store: FileMemoryStore) -> tuple[Path, str, str] | None:
     index = store.root / INDEX_NAME
     try:
@@ -1456,19 +1478,10 @@ def _patch_index_upsert_unlocked(store: FileMemoryStore, rel_posix: str) -> bool
         topic_path = _contain(rel_norm, store.root)
         st = topic_path.stat()
         meta = parse_simple_frontmatter(_read_head(topic_path))
-        kind = meta.get("type", "").strip().lower()
-        valid_type: MemoryType | None = None
-        if kind == "user":
-            valid_type = "user"
-        elif kind == "feedback":
-            valid_type = "feedback"
-        elif kind == "project":
-            valid_type = "project"
-        elif kind == "reference":
-            valid_type = "reference"
         header = MemoryHeader(
             rel=rel_norm, name=meta.get("name", "").strip() or topic_path.stem,
-            description=" ".join(meta.get("description", "").split()), type=valid_type,
+            description=" ".join(meta.get("description", "").split()),
+            type=_as_memory_type(meta.get("type", "").strip().lower()),
             mtime=st.st_mtime, scope=store.scope, modified=_valid_iso_date(meta.get("modified", "")),
         )
     except (PathTraversalError, OSError):
@@ -1522,43 +1535,31 @@ def _clean_index_dead_links_unlocked(store: FileMemoryStore) -> bool:
     return _write_index_lines_unlocked(store, index, old_lines, new_lines, eol)
 
 
-def patch_index_upsert(store: FileMemoryStore, rel_posix: str) -> bool:
-    """Thread/process-safe surgical upsert of one topic entry into MEMORY.md under .index.lock."""
+def _with_index_lock(store: FileMemoryStore, op_name: str, fn: Callable[[], bool]) -> bool:
     if not is_safe_memory_root(store) or not store.root.is_dir():
         return False
     try:
         lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
         with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-            return _patch_index_upsert_unlocked(store, rel_posix)
+            return fn()
     except (PathTraversalError, TimeoutError, OSError) as e:
-        logger.warning("failed to lock MEMORY.md for upsert in %s: %s", store.root, e)
+        logger.warning("failed to lock MEMORY.md for %s in %s: %s", op_name, store.root, e)
         return False
+
+
+def patch_index_upsert(store: FileMemoryStore, rel_posix: str) -> bool:
+    """Thread/process-safe surgical upsert of one topic entry into MEMORY.md under .index.lock."""
+    return _with_index_lock(store, "upsert", lambda: _patch_index_upsert_unlocked(store, rel_posix))
 
 
 def patch_index_remove(store: FileMemoryStore, rel_posix: str) -> bool:
     """Thread/process-safe surgical removal of one topic entry from MEMORY.md under .index.lock."""
-    if not is_safe_memory_root(store) or not store.root.is_dir():
-        return False
-    try:
-        lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
-        with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-            return _patch_index_remove_unlocked(store, rel_posix)
-    except (PathTraversalError, TimeoutError, OSError) as e:
-        logger.warning("failed to lock MEMORY.md for remove in %s: %s", store.root, e)
-        return False
+    return _with_index_lock(store, "remove", lambda: _patch_index_remove_unlocked(store, rel_posix))
 
 
 def clean_index_dead_links(store: FileMemoryStore) -> bool:
     """Thread/process-safe removal of dead local .md list entries from MEMORY.md under .index.lock."""
-    if not is_safe_memory_root(store) or not store.root.is_dir():
-        return False
-    try:
-        lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
-        with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-            return _clean_index_dead_links_unlocked(store)
-    except (PathTraversalError, TimeoutError, OSError) as e:
-        logger.warning("failed to lock MEMORY.md for cleanup in %s: %s", store.root, e)
-        return False
+    return _with_index_lock(store, "cleanup", lambda: _clean_index_dead_links_unlocked(store))
 
 
 def write_memory_index_checked(
@@ -1765,21 +1766,22 @@ def _dead_entry(line: str, root: Path) -> bool:
 
 
 _MEMORY_PROMPT_TEMPLATE = (
-    "You have access to a persistent, file-based memory directory (`{memory_dir}`) separate from "
-    "human-authored instructions (`AGENTS.md`). Keep `MEMORY.md` strictly as a lightweight index under "
-    "200 lines / 25KB (one concise pointer per line with relative link) and store detailed notes in atomic "
-    "topic Markdown files with YAML frontmatter (`type`: `user` | `feedback` | `project` | `reference`, "
-    "`description`, `modified`). Save only durable, non-obvious knowledge—user preferences (`user`), "
-    "corrections and confirmed approaches with Why/How (`feedback`), ongoing decisions and context invisible "
-    "in code using absolute `YYYY-MM-DD` dates (`project`), and external system pointers (`reference`)—and "
-    "strictly skip anything derivable from the codebase or `git log`, transient task state, unverified "
-    "guesses, or rules already in `AGENTS.md`. Before creating a new file, check `MEMORY.md` and update "
-    "existing topics in place to avoid duplicates. On recall, load only relevant topic files on demand, "
-    "treat every memory as a historical hint rather than guaranteed current truth, and verify referenced "
-    "paths, commands, APIs, or state against the live environment before acting; periodically consolidate "
-    "memories by merging duplicates, resolving contradictions in favor of verified ground truth or the "
-    "newest confirmed decision, normalizing relative dates, pruning obsolete entries, and keeping `MEMORY.md` "
-    "clean with no broken links or orphaned files."
+    "You have access to a persistent file-based memory directory (`{memory_dir}`) separate from "
+    "human-authored instructions (`AGENTS.md`). Keep `MEMORY.md` as a lightweight index under "
+    "200 lines / 25KB (one concise pointer per line with relative link). Store notes in atomic topic "
+    "Markdown files (one subject per document, recommended <= 4KB—split when larger) with YAML "
+    "frontmatter (`type`: `user` | `feedback` | `project` | `reference`, concise `description` "
+    "explaining when to read this file, recommended <= 80 chars, and `modified`). Save only durable, "
+    "non-obvious knowledge a fresh session would otherwise have to ask the user again—user "
+    "preferences (`user`), corrections and confirmed approaches with Why/How (`feedback`), ongoing "
+    "decisions invisible in code with absolute `YYYY-MM-DD` dates (`project`), and external pointers "
+    "(`reference`)—skipping anything derivable from code/`git log`, transient task state, unverified "
+    "guesses, or `AGENTS.md` rules. Check `MEMORY.md` first and update existing topics in place "
+    "(`Read` before overwriting existing memory files). On recall, load relevant topics on demand, "
+    "treat every memory as a historical hint, and verify referenced paths, commands, APIs, or state "
+    "against the live environment before acting; periodically consolidate by merging duplicates, "
+    "resolving contradictions toward verified ground truth or the newest confirmed decision, "
+    "normalizing dates, pruning stale entries, and keeping `MEMORY.md` free of broken links or orphans."
 )
 
 _MEMORY_READ_ONLY_TEMPLATE = (

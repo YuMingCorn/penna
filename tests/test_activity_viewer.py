@@ -1271,7 +1271,11 @@ def test_activity_panel_status_filter_cycling_and_cursor_preservation():
         ActivityItem(id="err1", kind="shell", title="Test", status=FAILED, exit_code=1),
         ActivityItem(id="stop1", kind="agent", title="Stopped", status=STOPPED, stop_reason="cancelled"),
     ]
-    panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        clear_item=lambda _item_id: True,
+        refresh_interval_s=0.0,
+    )
 
     # Initial state: all items visible, header shows filter state and top toolbar has [狀態: 全部].
     assert panel.status_filter == "all"
@@ -1332,7 +1336,11 @@ def test_activity_panel_status_filter_cycling_and_cursor_preservation():
 
 def test_activity_panel_empty_filter_message():
     items = [ActivityItem(id="run1", kind="agent", title="Runner", status=RUNNING)]
-    panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        clear_item=lambda _item_id: True,
+        refresh_interval_s=0.0,
+    )
 
     # all -> active (1 item) -> done (0 matching items, raw list non-empty)
     _trigger_toolbar_action(panel, "filter")
@@ -1669,8 +1677,10 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
     )
 
     wide_txt = _flat_text(panel.render(100, 16))
-    assert any(line.startswith("❯ [檢視] [解除監控] [停止] ") and "mon_att" in line for line in wide_txt.splitlines())
-    assert any(line.startswith("  ") and "mon_solo" in line and "[檢視]" not in line for line in wide_txt.splitlines())
+    wide_lines = wide_txt.splitlines()
+    assert any(line.startswith("❯ ") and "mon_att" in line and "[檢視]" not in line for line in wide_lines)
+    assert any(line.startswith("  ↳ [檢視] [解除監控] [停止]") for line in wide_lines)
+    assert any(line.startswith("  ") and "mon_solo" in line and "[檢視]" not in line for line in wide_lines)
     assert "[操作 ▾]" not in wide_txt
 
     # Non-D-pad keys are ignored.
@@ -1684,20 +1694,19 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
 
     _trigger_strip_action(panel, "stop")
     confirm_txt = _flat_text(panel.render(100, 16))
-    assert any(line.startswith("❯ [確認停止] [取消] ") and "mon_att" in line for line in confirm_txt.splitlines())
+    confirm_lines = confirm_txt.splitlines()
+    assert any(line.startswith("❯ ") and "mon_att" in line for line in confirm_lines)
+    assert any(line.startswith("  ↳ [確認停止] [取消]") for line in confirm_lines)
     assert panel.strip.confirm_focus == "cancel"
     panel.handle("enter")
     assert stopped == []
 
+    # Narrow viewports keep the focused row aligned and stack sub-row actions cleanly.
     narrow_txt = _flat_text(panel.render(48, 16))
-    assert any(line.startswith("❯ [操作 ▾] ") for line in narrow_txt.splitlines())
-    panel.handle("enter")
-    assert panel.strip.expanded is True
-    expanded_txt = _flat_text(panel.render(48, 16))
-    assert "↳ [檢視] [解除監控] [停止]" in expanded_txt
-    panel.handle("escape")
-    assert panel.strip.expanded is False
-    assert panel.closed is False
+    assert any(line.startswith("❯ ") and "mon_att" in line for line in narrow_txt.splitlines())
+    assert "↳ [檢視]" in narrow_txt
+    assert "↳ [停止]" in narrow_txt or "[停止]" in narrow_txt
+    assert "[操作 ▾]" not in narrow_txt
 
     # Move back to wide, verify standalone monitor detach message has no stale hotkey prose.
     panel.render(100, 16)
@@ -1709,11 +1718,15 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
     assert "[停止]" in panel.message[1]
 
     panel.handle("down")
-    assert panel.selected_item().id == "fin1"  # type: ignore[union-attr]
-    fin_txt = _flat_text(panel.render(100, 16))
-    assert any(line.startswith("❯ [檢視] [刪除] ") and "fin1" in line for line in fin_txt.splitlines())
+    selected_fin = panel.selected_item()
+    assert selected_fin is not None and selected_fin.id == "fin1"
+    fin_lines = _flat_text(panel.render(100, 16)).splitlines()
+    assert any(line.startswith("❯ ") and "fin1" in line and "[檢視]" not in line for line in fin_lines)
+    assert any(line.startswith("  ↳ [檢視] [刪除]") for line in fin_lines)
     _trigger_strip_action(panel, "clear")
-    assert any(line.startswith("❯ [確認刪除] [取消] ") and "fin1" in line for line in _flat_text(panel.render(100, 16)).splitlines())
+    fin_confirm_lines = _flat_text(panel.render(100, 16)).splitlines()
+    assert any(line.startswith("❯ ") and "fin1" in line for line in fin_confirm_lines)
+    assert any(line.startswith("  ↳ [確認刪除] [取消]") for line in fin_confirm_lines)
     panel.handle("left")
     panel.handle("enter")
     assert cleared == ["fin1"]
@@ -1857,3 +1870,232 @@ def test_status_line_no_ghost_background_when_done_and_surfaces_queued_subagents
         width=68,
     )
     assert "1a 1q" in narrow_q.plain or ("1 agent" in narrow_q.plain and "1 queued" in narrow_q.plain)
+
+
+def test_activity_panel_focused_row_column_alignment_and_subagent_description() -> None:
+    from prompt_toolkit.utils import get_cwidth
+
+    items = [
+        ActivityItem(
+            id="sub_fast",
+            kind="agent",
+            title="fast_inspector",
+            description="Fast inspector",
+            model="qwen-fast-local",
+            status=DONE,
+            elapsed_s=2.0,
+            prompt_tokens=1200,
+            completion_tokens=300,
+            background=True,
+        ),
+        ActivityItem(
+            id="sub_slow",
+            kind="agent",
+            title="slow_analyzer",
+            description="Slow analyzer",
+            model="qwen-fast-local",
+            status=RUNNING,
+            activity="分析中",
+            elapsed_s=5.0,
+            prompt_tokens=400,
+            completion_tokens=100,
+            background=True,
+            stoppable=True,
+        ),
+        ActivityItem(
+            id="sub_nodesc",
+            kind="agent",
+            title="no_desc_agent",
+            description="",
+            model="qwen-fallback-model",
+            status=DONE,
+            elapsed_s=1.0,
+            background=True,
+        ),
+    ]
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        clear_item=lambda _item_id: True,
+        refresh_interval_s=0.0,
+    )
+    lines = _flat_text(panel.render(120, 16)).splitlines()
+
+    header_line = next(ln for ln in lines if "類型" in ln and "項目" in ln and "說明" in ln)
+    focused_line = next(ln for ln in lines if ln.startswith("❯ ") and "fast_inspector" in ln)
+    unfocused_line = next(ln for ln in lines if ln.startswith("  ") and "slow_analyzer" in ln)
+    nodesc_line = next(ln for ln in lines if "no_desc_agent" in ln)
+    action_line = next(ln for ln in lines if ln.startswith("  ↳ "))
+
+    def _col_offset(line: str, token: str) -> int:
+        idx = line.index(token)
+        return get_cwidth(line[:idx])
+
+    # Header, focused row, and unfocused row all align on every table column.
+    assert _col_offset(focused_line, "Agent") == _col_offset(header_line, "類型")
+    assert _col_offset(unfocused_line, "Agent") == _col_offset(header_line, "類型")
+    assert _col_offset(focused_line, "fast_inspector") == _col_offset(header_line, "項目")
+    assert _col_offset(unfocused_line, "slow_analyzer") == _col_offset(header_line, "項目")
+    assert _col_offset(focused_line, "Fast inspector") == _col_offset(header_line, "說明")
+    assert _col_offset(unfocused_line, "Slow analyzer") == _col_offset(header_line, "說明")
+
+    # Inline actions render on the sub-row rather than shifting row columns.
+    assert "[檢視]" in action_line
+    assert "[刪除]" in action_line
+    assert "[檢視]" not in focused_line
+
+    # Subagent rows prefer task description over model name; fall back to model only when empty.
+    assert "Fast inspector" in focused_line
+    assert "qwen-fast-local" not in focused_line
+    assert "Slow analyzer" in unfocused_line
+    assert "qwen-fast-local" not in unfocused_line
+    assert "qwen-fallback-model" in nodesc_line
+
+
+def test_renderer_compaction_done_warning_on_noop_or_failure() -> None:
+    buf = io.StringIO()
+    con = Console(file=buf, force_terminal=False, width=120, no_color=True, highlight=False)
+    emitted: list[tuple[str, str]] = []
+    renderer = Renderer(con)
+    renderer.card_sink = lambda cid, renderable: emitted.append((cid, renderable.plain))
+
+    # Lead failure / no-op compaction must NOT claim "上下文已壓縮：8.5k → 8.5k tokens".
+    renderer.handle(
+        ev.CompactionDone(
+            agent="lead",
+            tokens_before=8500,
+            tokens_after=8500,
+            kind="summary",
+            detail="摘要失敗：timeout",
+        )
+    )
+    out_fail = buf.getvalue()
+    assert "⚠ 脈絡壓縮未套用（8.5k tokens）：摘要失敗：timeout" in out_fail
+    assert "上下文已壓縮" not in out_fail
+    assert "→" not in out_fail
+
+    # Lead successful compaction still shows before -> after reduction.
+    buf.seek(0)
+    buf.truncate(0)
+    renderer.handle(
+        ev.CompactionDone(
+            agent="lead",
+            tokens_before=8500,
+            tokens_after=3200,
+            kind="summary",
+            detail="",
+        )
+    )
+    out_ok = buf.getvalue()
+    assert "上下文已壓縮：8.5k → 3.2k tokens" in out_ok
+
+    # Subagent failed / no-op compaction records "壓縮未套用" on its AgentCard.
+    renderer.handle(ev.SubagentSpawned(agent="lead", name="worker_c", description="Check"))
+    renderer.handle(
+        ev.CompactionDone(
+            agent="worker_c",
+            tokens_before=8500,
+            tokens_after=8500,
+            kind="summary",
+            detail="摘要失敗：timeout",
+        )
+    )
+    card = renderer._agent_card("worker_c")
+    assert card is not None
+    assert "壓縮未套用" in card.compaction_note
+    assert "8.5k → 8.5k" not in card.compaction_note
+    assert emitted
+
+
+def test_renderer_agent_card_clears_stale_queued_warning_on_dequeue() -> None:
+    buf = io.StringIO()
+    con = Console(file=buf, force_terminal=False, width=120, no_color=True, highlight=False)
+    emitted: list[tuple[str, str]] = []
+
+    reg = AgentRegistry()
+    renderer = Renderer(con)
+    renderer.card_sink = lambda cid, renderable: emitted.append((cid, renderable.plain))
+    renderer.agent_timeline_fn = reg.timeline_snapshot
+
+    reg.start("worker_q", title="Queued worker", description="Slow analyzer", background=True)
+    reg.set_status("worker_q", QUEUED, activity="排隊中", blocked_reason="slot limit")
+
+    renderer.handle(
+        ev.ToolCall(
+            agent="lead",
+            id="tc_agent_1",
+            name="Agent",
+            args={"name": "worker_q", "description": "Slow analyzer", "run_in_background": True},
+        )
+    )
+    renderer.handle(
+        ev.SubagentSpawned(
+            agent="lead",
+            name="worker_q",
+            description="Slow analyzer",
+            background=True,
+            tool_call_id="tc_agent_1",
+        )
+    )
+    renderer.handle(
+        ev.ToolResult(
+            agent="lead",
+            tool_call_id="tc_agent_1",
+            name="Agent",
+            content=(
+                "Background agent worker_q started (id=worker_q).\n"
+                "[note: worktree=/tmp/wt]\n"
+                "[note: queued (slot limit) — waiting for an active background slot (1 concurrent max)]"
+            ),
+            is_error=False,
+        )
+    )
+    queued_card = renderer._agent_card("worker_q")
+    assert queued_card is not None
+    assert "queued (slot limit)" in queued_card.meta_note
+    assert "worktree=/tmp/wt" in queued_card.meta_note
+    assert queued_card.activity == "排隊中"
+
+    # Dequeueing in AgentRegistry immediately clears the stale queued warning while keeping worktree note.
+    reg.set_status("worker_q", RUNNING, activity="思考中", blocked_reason="")
+    running_card = renderer._agent_card("worker_q")
+    assert running_card is not None
+    assert "queued (slot limit)" not in running_card.meta_note
+    assert "worktree=/tmp/wt" in running_card.meta_note
+    assert running_card.activity == "思考中"
+
+    # Also verify non-lead TurnStart fallback clears any stale queued note even without a registry listener.
+    renderer_no_reg = Renderer(con)
+    renderer_no_reg.card_sink = lambda cid, renderable: emitted.append((cid, renderable.plain))
+    renderer_no_reg.handle(
+        ev.ToolCall(
+            agent="lead",
+            id="tc_agent_2",
+            name="Agent",
+            args={"name": "worker_q2", "description": "Fallback", "run_in_background": True},
+        )
+    )
+    renderer_no_reg.handle(
+        ev.SubagentSpawned(
+            agent="lead",
+            name="worker_q2",
+            description="Fallback",
+            background=True,
+            tool_call_id="tc_agent_2",
+        )
+    )
+    renderer_no_reg.handle(
+        ev.ToolResult(
+            agent="lead",
+            tool_call_id="tc_agent_2",
+            name="Agent",
+            content="Started.\n[note: queued (slot limit) — waiting for an active background slot]",
+            is_error=False,
+        )
+    )
+    card2_before = renderer_no_reg._agent_card("worker_q2")
+    assert card2_before is not None and "queued (slot limit)" in card2_before.meta_note
+    renderer_no_reg.handle(ev.TurnStart(agent="worker_q2", turn=1))
+    card2_after = renderer_no_reg._agent_card("worker_q2")
+    assert card2_after is not None
+    assert "queued (slot limit)" not in card2_after.meta_note
+    assert card2_after.activity == "思考中"

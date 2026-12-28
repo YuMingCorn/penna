@@ -345,6 +345,26 @@ class MemorySelected(Event):
 
 
 @dataclass(kw_only=True, slots=True)
+class MemoryExtracted(Event):
+    """Completed background or pre-compact memory extraction pass with mutated project topic paths."""
+    created: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+    deleted: tuple[str, ...] = ()
+    boundary: str = ""
+    skipped_reason: str | None = None
+    model: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
+class MemoryConsolidated(Event):
+    """Completed memory consolidation pass with mutated project topic paths."""
+    updated: tuple[str, ...] = ()
+    deleted: tuple[str, ...] = ()
+    trigger: Literal["auto", "manual"] = "auto"
+    model: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
 class SkillLoaded(Event):
     """一次 Skill 載入。via：tool（模型呼叫 Skill 工具）或 slash（使用者打 /<skill 名稱>，
     這個事件在請求開始前寫進存檔，所以排在那次 request 紀錄之前）。source 是 Skill 所在那層（personal / project）。"""

@@ -33,13 +33,11 @@ from penna.cli.panels.widgets import (
     ActionButton,
     ConfirmSpec,
     RowStripState,
-    render_inline_strip_row,
     render_panel_frame,
     render_tab_bar,
     render_toolbar_row,
     resolve_action_focus,
     step_action_focus,
-    strip_is_narrow,
 )
 from penna.cli.render.subagent import render_subagent_detail_lines
 from penna.cli.theme import current_theme
@@ -250,12 +248,66 @@ def _matches_filter(item: ActivityItem, status_filter: StatusFilter) -> bool:
 
 
 def _item_summary(item: ActivityItem) -> str:
-    parts: list[str] = []
-    if item.model and item.kind == "agent":
-        parts.append(item.model)
     if item.description:
-        parts.append(" ".join(item.description.split()))
-    return " · ".join(parts)
+        return " ".join(item.description.split())
+    if item.model and item.kind == "agent":
+        return item.model
+    return ""
+
+
+def _action_button_fragment(btn: ActionButton, *, focused: bool, accent: str) -> tuple[str, str]:
+    if btn.enabled and focused:
+        style = f"reverse bold fg:{accent}"
+    elif not btn.enabled:
+        style = MUTED
+    elif btn.warn:
+        style = f"bold {WARN}"
+    elif btn.primary:
+        style = f"bold fg:{accent}"
+    else:
+        style = ""
+    return (style, f"[{btn.label}]")
+
+
+def _render_action_subrow(
+    buttons: Sequence[ActionButton],
+    strip: RowStripState,
+    width: int,
+    accent: str,
+) -> list[Fragments]:
+    """Render focused-row actions on an indented sub-row so table columns stay aligned with the header."""
+    if not buttons:
+        return []
+    if strip.confirm is not None:
+        active_buttons: Sequence[ActionButton] = (
+            ActionButton("confirm", strip.confirm.confirm_label, warn=True),
+            ActionButton("cancel", strip.confirm.cancel_label, primary=True),
+        )
+        active_focus: str | None = strip.confirm_focus
+    else:
+        active_buttons = buttons
+        active_focus = strip.resolve(buttons)
+
+    indent = "  ↳ "
+    indent_w = get_cwidth(indent)
+    btns_w = sum(get_cwidth(f"[{btn.label}]") for btn in active_buttons) + max(0, len(active_buttons) - 1)
+    if indent_w + btns_w <= width:
+        frags: Fragments = [(DIM, indent)]
+        for i, btn in enumerate(active_buttons):
+            if i:
+                frags.append(("", " "))
+            frags.append(_action_button_fragment(btn, focused=(btn.id == active_focus), accent=accent))
+        return [clip(frags, width)]
+    return [
+        clip(
+            [
+                (DIM, indent),
+                _action_button_fragment(btn, focused=(btn.id == active_focus), accent=accent),
+            ],
+            width,
+        )
+        for btn in active_buttons
+    ]
 
 
 class ActivityPanel:
@@ -510,7 +562,8 @@ class ActivityPanel:
         )
 
     def _is_row_narrow(self, buttons: Sequence[ActionButton]) -> bool:
-        return strip_is_narrow(self._last_width, buttons, min_label_width=28, prefix_width=2)
+        del buttons
+        return False
 
     def _enter_toolbar(self) -> None:
         buttons = self._toolbar_buttons()
@@ -952,17 +1005,9 @@ class ActivityPanel:
             label_frags.append(("bold" if on else MUTED, fit(summary, desc_w)))
             buttons = self._row_buttons(item)
             if on and body_focused:
-                rendered_rows.append(
-                    render_inline_strip_row(
-                        label_frags,
-                        buttons,
-                        self.strip,
-                        width,
-                        focused=True,
-                        accent=accent,
-                        min_label_width=28,
-                    )
-                )
+                row_line = clip([(f"bold fg:{accent}", "❯ "), *label_frags], width)
+                sub_lines = _render_action_subrow(buttons, self.strip, width, accent)
+                rendered_rows.append([row_line, *sub_lines])
             elif on:
                 rendered_rows.append([clip([(f"bold fg:{accent}", "› "), *label_frags], width)])
             else:

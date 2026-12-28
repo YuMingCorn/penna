@@ -1,6 +1,6 @@
 /** Subagent & Background Activity History Inspector displaying structured SubagentTimeline and stop control. */
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, ChevronDown, ChevronRight, ListChecks, Loader2, RefreshCw, Square, Terminal } from "lucide-react";
 import { api } from "../api/client";
 import { formatTokensExact, formatTokensSI } from "../utils/format";
@@ -19,6 +19,19 @@ interface SubagentsPanelProps {
   liveRows: SubagentRow[];
   liveTasks?: SessionTaskInfo[];
   onNotify: (msg: string, isError?: boolean) => void;
+}
+
+const SYSTEM_ACTIVITY_KINDS = new Set(["summary", "memory", "classifier", "recall", "hook"]);
+
+export function isDisplaySubagentRow(row: SubagentRow): boolean {
+  if (row.id === "main" || row.name === "main" || row.kind === "main") {
+    return false;
+  }
+  return !SYSTEM_ACTIVITY_KINDS.has(row.kind);
+}
+
+export function filterSubagentRows(rows: SubagentRow[]): SubagentRow[] {
+  return rows.filter(isDisplaySubagentRow);
 }
 
 export function isActiveSubagentStatus(status: SubagentRow["status"]): boolean {
@@ -67,7 +80,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
   liveTasks,
   onNotify,
 }) => {
-  const [rows, setRows] = useState<SubagentRow[]>(liveRows);
+  const [rows, setRows] = useState<SubagentRow[]>(() => filterSubagentRows(liveRows));
   const [jobs, setJobs] = useState<BackgroundJobInfo[]>([]);
   const [tasks, setTasks] = useState<SessionTaskInfo[]>(liveTasks ?? []);
   const [showJobs, setShowJobs] = useState(true);
@@ -76,15 +89,24 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
   const [detail, setDetail] = useState<SubagentDetail | null>(null);
   const [showRawLog, setShowRawLog] = useState(false);
   const [loading, setLoading] = useState(false);
+  const prevLiveRowsRef = useRef<SubagentRow[]>(liveRows);
+  const prevLiveTasksRef = useRef<SessionTaskInfo[] | undefined>(liveTasks);
 
   useEffect(() => {
-    if (liveRows.length > 0) {
-      setRows(liveRows);
+    if (prevLiveRowsRef.current === liveRows) return;
+    prevLiveRowsRef.current = liveRows;
+    const nextRows = filterSubagentRows(liveRows);
+    setRows(nextRows);
+    if (nextRows.length === 0) {
+      setSelectedId("");
+      setDetail(null);
     }
   }, [liveRows]);
 
   useEffect(() => {
-    if (liveTasks && liveTasks.length > 0) {
+    if (prevLiveTasksRef.current === liveTasks) return;
+    prevLiveTasksRef.current = liveTasks;
+    if (liveTasks !== undefined) {
       setTasks(liveTasks);
     }
   }, [liveTasks]);
@@ -98,7 +120,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
         api.listJobs(projectId, sessionId),
         api.listTasks(projectId, sessionId),
       ]);
-      setRows(subRes.subagents);
+      setRows(filterSubagentRows(subRes.subagents));
       setJobs(jobRes.jobs);
       setTasks(taskRes.tasks);
     } catch (err) {
@@ -222,26 +244,21 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 6 }}>
                     {row.description || row.activity || row.kind}
                   </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      fontSize: 11.5,
-                      color: "var(--text-muted)",
-                    }}
-                  >
+                  <div className="subagent-card-meta">
                     <span
+                      className="subagent-card-stats"
                       title={`Prompt ${formatTokensExact(row.promptTokens)} / Completion ${formatTokensExact(row.completionTokens)} tokens`}
                     >
-                      {row.model || row.kind} · {row.elapsedS.toFixed(1)}s · ↑{formatTokensSI(row.promptTokens)} ↓
-                      {formatTokensSI(row.completionTokens)}
+                      <span className="subagent-card-model">{row.model || row.kind}</span>
+                      <span className="subagent-card-metrics">
+                        · {row.elapsedS.toFixed(1)}s · ↑{formatTokensSI(row.promptTokens)} ↓
+                        {formatTokensSI(row.completionTokens)}
+                      </span>
                     </span>
                     {row.stoppable && running && (
                       <button
                         type="button"
-                        className="btn btn-danger"
-                        style={{ padding: "2px 8px", fontSize: 11.5 }}
+                        className="btn btn-danger subagent-stop-btn"
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleStop(row.id);

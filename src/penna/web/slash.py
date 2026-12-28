@@ -23,6 +23,7 @@ __all__ = [
     "WebSlashCommand",
     "expand_web_skills",
     "extract_loaded_skills_from_user_text",
+    "format_compact_slash_result",
     "format_skills_markdown",
     "serialize_project_skills",
     "serialize_slash_commands",
@@ -440,3 +441,59 @@ def format_skills_markdown(
             desc = f"{desc}（⚠ {unmet_txt}）" if desc else f"⚠ {unmet_txt}"
         lines.append(f"| `{name}` | `{source}` | {desc} |")
     return "\n".join(lines)
+
+
+def _is_compaction_failure_detail(detail: str) -> bool:
+    low = detail.casefold()
+    return "失敗" in detail or "error" in low or "timeout" in low or "exception" in low
+
+
+def format_compact_slash_result(
+    done_event: ev.CompactionDone | None,
+    notices: Sequence[str],
+    errors: Sequence[str],
+) -> dict[str, object]:
+    """Build the `/compact` SlashResultCard payload without misleading success copy or duplicate notices."""
+    detail = done_event.detail.strip() if done_event is not None and done_event.detail else ""
+    clean_notices = [n.strip() for n in notices if n and n.strip()]
+    clean_errors = [err.strip() for err in errors if err and err.strip()]
+
+    not_applied = done_event is not None and done_event.tokens_after >= done_event.tokens_before
+    failed = bool(clean_errors) or (not_applied and _is_compaction_failure_detail(detail))
+
+    lines: list[str] = []
+    if done_event is not None:
+        if not_applied:
+            lines.append(f"脈絡壓縮未套用（約 `{done_event.tokens_before:,}` tokens）。")
+        else:
+            lines.append(
+                f"已完成脈絡壓縮（{done_event.kind}）：約 `{done_event.tokens_before:,}` → `{done_event.tokens_after:,}` tokens。"
+            )
+        if detail:
+            lines.append(detail)
+    elif failed:
+        lines.append("脈絡壓縮失敗。")
+
+    seen = set(lines)
+    notice_only: list[str] = []
+    for n in clean_notices:
+        if n not in seen:
+            notice_only.append(n)
+            seen.add(n)
+
+    for msg in clean_errors:
+        err_line = f"錯誤：{msg}"
+        if err_line not in seen and msg not in seen:
+            lines.append(err_line)
+            seen.add(err_line)
+
+    md = "\n\n".join(lines) if lines else "脈絡壓縮已完成。"
+    notice_text = "\n".join(notice_only)
+    return {
+        "ok": not failed,
+        "command": "/compact",
+        "title": "脈絡壓縮",
+        "markdown": md,
+        "notice": notice_text,
+        "refreshSession": True,
+    }

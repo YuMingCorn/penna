@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -92,10 +93,51 @@ class SessionSummary:
         }
 
 
+_SYNTHETIC_TITLE_TAGS = (
+    "session-recovered|background-job-done|background-task-done|monitor-event|"
+    "selected-memories|rehydrated-files|memory-extracted|session-start-hook|"
+    "user-prompt-submit-hook|system-reminder|stop-hook-feedback|"
+    "completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
+    "repetition-warning|convergence-mode|task-reminder"
+)
+_SYNTHETIC_TITLE_BLOCK_RE = re.compile(
+    rf"<({_SYNTHETIC_TITLE_TAGS})\b[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+_UNCLOSED_SYNTHETIC_TITLE_PREFIX_RE = re.compile(
+    rf"^\s*<({_SYNTHETIC_TITLE_TAGS}|conversation-summary)\b",
+    re.DOTALL,
+)
+_STEERING_TITLE_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
+_ATTACHED_FILE_TITLE_RE = re.compile(r"<attached-file\b[^>]*>.*?</attached-file>", re.DOTALL)
+_SKILL_TITLE_BLOCK_RE = re.compile(r"<skill\b[^>]*>.*?</skill>", re.DOTALL)
+_RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+
+
+def _clean_preview_text(raw_text: str) -> str:
+    text = raw_text
+    if "<" in text:
+        stripped = text.lstrip()
+        if stripped.startswith("<conversation-summary>"):
+            _, found, rest = stripped.partition(_RECOVERY_HEADER_END)
+            if not found:
+                return ""
+            text = rest
+        if "<" in text:
+            text = _SYNTHETIC_TITLE_BLOCK_RE.sub("", text)
+            text = _ATTACHED_FILE_TITLE_RE.sub("", text)
+            text = _SKILL_TITLE_BLOCK_RE.sub("", text)
+            if "<user-steering>" in text:
+                text = _STEERING_TITLE_RE.sub(r"\1", text)
+            if _UNCLOSED_SYNTHETIC_TITLE_PREFIX_RE.match(text):
+                return ""
+    cleaned = " ".join(text.split())
+    return cleaned[:96]
+
+
 def _extract_preview_text(content: object) -> str:
     if isinstance(content, str):
-        text = " ".join(content.split())
-        return text[:96]
+        return _clean_preview_text(content)
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
@@ -104,7 +146,7 @@ def _extract_preview_text(content: object) -> str:
                 if isinstance(raw, str) and raw.strip():
                     parts.append(raw.strip())
         if parts:
-            return " ".join(" ".join(parts).split())[:96]
+            return _clean_preview_text("\n".join(parts))
     return ""
 
 
@@ -158,7 +200,7 @@ def _scan_one_session_stat(
                         msg_count += 1
                         if not title and msg.get("role") == "user":
                             cand = _extract_preview_text(msg.get("content"))
-                            if cand and not cand.startswith("<system-reminder>"):
+                            if cand:
                                 title = cand
                 elif kind in {"compact", "rewind"}:
                     msgs = rec.get("messages")

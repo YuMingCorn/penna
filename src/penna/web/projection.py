@@ -7,12 +7,18 @@ import html
 import json
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from urllib.parse import quote
 
 from penna.context.session import CUT_OFF_NOTE, ControllerLease
 from penna.permission.checkpoint import Checkpoint
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
-from penna.runtime.subagent.registry import AgentRow
+from penna.runtime.subagent.registry import (
+    ACTIVE_STATUSES,
+    MAIN,
+    SYSTEM_ACTIVITY_KINDS,
+    AgentRow,
+)
 from penna.runtime.subagent.transcript import (
     NestedAgentItem,
     NoticeItem,
@@ -33,13 +39,16 @@ from penna.web.slash import extract_loaded_skills_from_user_text
 
 __all__ = [
     "MAX_LIVE_PAYLOAD_CHARS",
+    "MEMORY_ACTIVITY_KINDS",
     "RASTER_IMAGE_MEDIA_TYPES",
     "active_regular_checkpoints",
     "attachment_url",
     "cap_payload_text",
     "first_user_preview",
+    "is_display_subagent_row",
     "match_checkpoint_for_turn",
     "project_messages_for_web",
+    "serialize_active_memory_activities",
     "serialize_agent_row",
     "serialize_controller",
     "serialize_stored_attachment",
@@ -48,6 +57,7 @@ __all__ = [
 ]
 
 MAX_LIVE_PAYLOAD_CHARS = 48_000
+MEMORY_ACTIVITY_KINDS: frozenset[str] = frozenset({"memory", "recall"})
 RASTER_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
     {"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"}
 )
@@ -57,16 +67,45 @@ _ATTACHED_FILE_RE = re.compile(
 )
 _XML_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"')
 _IMAGE_SUMMARY_LINE_RE = re.compile(r"^\[Image:\s[^\n]+\]\s*$", re.MULTILINE)
+_SYNTHETIC_USER_TAGS = (
+    "session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
+    "rehydrated-files|memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
+    "stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
+    "repetition-warning|convergence-mode|task-reminder"
+)
 _SYNTHETIC_USER_BLOCK_RE = re.compile(
-    r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
-    r"rehydrated-files|memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
-    r"stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
-    r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
+    rf"<({_SYNTHETIC_USER_TAGS})\b[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+_UNCLOSED_SYNTHETIC_PREFIX_RE = re.compile(
+    rf"^\s*<({_SYNTHETIC_USER_TAGS}|conversation-summary)\b",
     re.DOTALL,
 )
 _STEERING_BLOCK_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
+_SELECTED_MEMORIES_BLOCK_RE = re.compile(
+    r"<selected-memories\b[^>]*>(.*?)</selected-memories>",
+    re.DOTALL,
+)
+_MEMORY_ITEM_RE = re.compile(r"<memory\s+([^>]+)>(.*?)</memory>", re.DOTALL)
+_MEMORY_EXTRACTED_BLOCK_RE = re.compile(
+    r"<memory-extracted\b[^>]*>(.*?)</memory-extracted>",
+    re.DOTALL,
+)
+_MEMORY_EXTRACTED_LINE_RE = re.compile(
+    r"^-\s+([^:\n]+?):\s*(.+?)(?:\s+[—–-]\s+(.+))?$"
+)
+_PATH_ONLY_LINE_RE = re.compile(r"^-\s+([^:\n]+?):\s+(.+)$")
+_CONVERSATION_SUMMARY_BLOCK_RE = re.compile(
+    r"<conversation-summary\b[^>]*>(.*?)</conversation-summary>",
+    re.DOTALL,
+)
+_TOOLS_USED_BLOCK_RE = re.compile(
+    r"<tools-used-before-summary\b[^>]*>.*?</tools-used-before-summary>",
+    re.DOTALL,
+)
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+_MAX_COMPACTION_SUMMARY_EXCERPT = 1200
 _ASSISTANT_STATUS_NOTES: dict[str, str] = {
     INTERRUPTED_NOTE: "interrupted",
     ERROR_NOTE: "error",
@@ -91,7 +130,169 @@ def _strip_synthetic_user_envelopes(text: str) -> str:
     text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
     if "<user-steering>" in text:
         text = _STEERING_BLOCK_RE.sub(r"\1", text)
+    if _UNCLOSED_SYNTHETIC_PREFIX_RE.match(text):
+        return ""
     return _collapse_blank_lines(text).strip()
+
+
+def is_display_subagent_row(row: AgentRow) -> bool:
+    """Return True for user-facing subagent rows, excluding main and transient system activities."""
+    if row.id == MAIN or row.name == MAIN or row.kind == MAIN:
+        return False
+    return row.kind not in SYSTEM_ACTIVITY_KINDS
+
+
+def serialize_active_memory_activities(rows: Sequence[AgentRow]) -> list[dict[str, object]]:
+    """Serialize active transient memory/recall registry rows without polluting subagent lists."""
+    out: list[dict[str, object]] = []
+    for row in rows:
+        if row.kind not in MEMORY_ACTIVITY_KINDS or row.status not in ACTIVE_STATUSES:
+            continue
+        out.append(
+            {
+                "id": row.id,
+                "kind": row.kind,
+                "status": row.status,
+                "activity": row.activity or row.title or row.name,
+                "model": row.model,
+                "sinceWall": row.since_wall,
+                "elapsedS": round(row.elapsed_s, 2),
+            }
+        )
+    return out
+
+
+def _extract_compaction_boundary(text: str) -> dict[str, object] | None:
+    stripped = text.lstrip()
+    if not stripped.startswith("<conversation-summary>"):
+        return None
+    has_recovery_end = _RECOVERY_HEADER_END in stripped
+    summary_match = _CONVERSATION_SUMMARY_BLOCK_RE.search(stripped)
+    if summary_match is not None:
+        raw_summary = summary_match.group(1)
+    elif has_recovery_end:
+        before_end, _, _ = stripped.partition(_RECOVERY_HEADER_END)
+        raw_summary = before_end.removeprefix("<conversation-summary>")
+    else:
+        return None
+    cleaned = _TOOLS_USED_BLOCK_RE.sub("", raw_summary)
+    cleaned = _collapse_blank_lines(cleaned).strip()
+    if len(cleaned) > _MAX_COMPACTION_SUMMARY_EXCERPT:
+        cleaned = cleaned[: _MAX_COMPACTION_SUMMARY_EXCERPT - 1].rstrip() + "…"
+    return {
+        "status": "done",
+        "applied": True,
+        "restored": True,
+        "stage": "swap" if has_recovery_end else "summary",
+        "summary": cleaned,
+    }
+
+
+def _slug_from_path(raw_path: str, fallback: str) -> str:
+    cleaned = raw_path.strip().replace("\\", "/")
+    if cleaned:
+        leaf = Path(cleaned).name
+        if leaf:
+            return leaf
+    return fallback
+
+
+def _extract_memory_events(text: str) -> list[dict[str, object]]:
+    events: list[dict[str, object]] = []
+    if "<memory-extracted" in text:
+        for match in _MEMORY_EXTRACTED_BLOCK_RE.finditer(text):
+            body = match.group(1).strip()
+            if not body:
+                continue
+            updated: list[str] = []
+            details: list[dict[str, str]] = []
+            for raw_line in body.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                m = _MEMORY_EXTRACTED_LINE_RE.match(line)
+                if m is None:
+                    continue
+                filename = html.unescape(m.group(1).strip())
+                name = html.unescape(m.group(2).strip())
+                desc = html.unescape((m.group(3) or "").strip())
+                if not filename:
+                    continue
+                if filename not in updated:
+                    updated.append(filename)
+                details.append({"file": filename, "name": name, "description": desc})
+            if updated:
+                events.append(
+                    {
+                        "kind": "extracted",
+                        "created": [],
+                        "updated": updated,
+                        "deleted": [],
+                        "boundary": "",
+                        "model": "",
+                        "details": details,
+                    }
+                )
+    if "<selected-memories" in text:
+        for match in _SELECTED_MEMORIES_BLOCK_RE.finditer(text):
+            body = match.group(1)
+            memories: list[dict[str, str]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for item_match in _MEMORY_ITEM_RE.finditer(body):
+                attrs = {k: html.unescape(v) for k, v in _XML_ATTR_RE.findall(item_match.group(1))}
+                scope = attrs.get("scope") or "project"
+                name = attrs.get("name") or ""
+                path = attrs.get("path") or ""
+                if not name and not path:
+                    continue
+                slug = _slug_from_path(path, name)
+                key = (scope, path or name)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                entry: dict[str, str] = {
+                    "scope": scope,
+                    "slug": slug,
+                    "name": name or slug,
+                    "path": path,
+                }
+                if attrs.get("modified"):
+                    entry["modified"] = attrs["modified"]
+                if attrs.get("age"):
+                    entry["age"] = attrs["age"]
+                memories.append(entry)
+            if "超過召回的字數上限" in body:
+                _, _, overflow = body.partition("超過召回的字數上限")
+                for raw_line in overflow.splitlines()[1:]:
+                    line = raw_line.strip()
+                    pm = _PATH_ONLY_LINE_RE.match(line)
+                    if pm is None:
+                        continue
+                    name = html.unescape(pm.group(1).strip())
+                    path = html.unescape(pm.group(2).strip())
+                    slug = _slug_from_path(path, name)
+                    key = ("project", path or name)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    memories.append(
+                        {
+                            "scope": "project",
+                            "slug": slug,
+                            "name": name or slug,
+                            "path": path,
+                        }
+                    )
+            if memories:
+                events.append(
+                    {
+                        "kind": "selected",
+                        "memories": memories,
+                        "candidates": len(memories),
+                        "method": "",
+                    }
+                )
+    return events
 
 
 def first_user_preview(messages: Sequence[Mapping[str, object]]) -> str:
@@ -462,6 +663,9 @@ def project_messages_for_web(
         if role == "system":
             continue
         status_notice: str | None = None
+        compaction_boundary: dict[str, object] | None = None
+        memory_events: list[dict[str, object]] = []
+        event_kind: str | None = None
         if role == "user":
             raw_text, attachments = _project_user_content_and_store_images(
                 session_id,
@@ -470,11 +674,16 @@ def project_messages_for_web(
                 attachment_store=attachment_store,
                 fallback_attachment_store=fallback_attachment_store,
             )
+            compaction_boundary = _extract_compaction_boundary(raw_text)
+            memory_events = _extract_memory_events(raw_text)
             raw_text = _strip_synthetic_user_envelopes(raw_text)
             raw_text, loaded_skills = extract_loaded_skills_from_user_text(raw_text)
             raw_text = raw_text.strip()
             if not raw_text and not attachments and not loaded_skills:
-                continue
+                if compaction_boundary is None and not memory_events:
+                    continue
+                role = "system"
+                event_kind = "compaction" if compaction_boundary is not None else "memory"
         else:
             raw_text = _extract_text_content(msg.get("content"))
             attachments = []
@@ -493,6 +702,12 @@ def project_messages_for_web(
             "truncated": truncated,
             "fullLength": len(raw_text),
         }
+        if event_kind is not None:
+            item["eventKind"] = event_kind
+        if compaction_boundary is not None:
+            item["compactionBoundary"] = compaction_boundary
+        if memory_events:
+            item["memoryEvents"] = memory_events
         if status_notice is not None:
             item["statusNotice"] = status_notice
         if attachments:

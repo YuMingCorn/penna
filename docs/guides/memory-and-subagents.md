@@ -37,6 +37,12 @@ Background extraction batches every `3` turns (`DEFAULT_TURN_BATCH_TURNS`) with 
 
 Consolidation is a manual or threshold-gated zero-tool pass that merges overlapping notes and prunes stale entries. Default thresholds in `src/penna/context/memory/extract.py` are `CONSOLIDATION_MIN_TOPICS = 2`, `CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`, `CONSOLIDATION_COOLDOWN_SECONDS = 86400`, and `CONSOLIDATION_MIN_SESSIONS = 5`. Prompt budgeting in `src/penna/context/memory/budgets.py` applies adaptive excerpt water-filling across up to 40 topics and tracks `omitted_topics` to gate consolidation cooldowns accurately.
 
+### Visibility, lint, and overwrite guard
+
+- **Lifecycle visibility.** Memory recall, extraction, and consolidation emit `MemorySelected`, `MemoryExtracted`, and `MemoryConsolidated` events (quiet on no-op passes) and mirror them into `Trace` and headless `stream-json` output. In the TUI main conversation, they render inline as single-line dim markers (`MemoryRecall(...)`, `MemoryExtract(...)`, `MemoryConsolidate(...)`), with a transient dim activity line above the composer while running. In the Web Studio main conversation, they render inline as expandable `MemoryRecall` / `MemoryExtract` / `MemoryConsolidate` pills (`MemoryEventPill`) alongside hairline `CompactionBoundaryDivider` markers (plus `LiveHarnessActivityStrip` while running), and survive session reload via WAL projection.
+- **Topic hygiene lint.** `lint_memory_topic()` appends non-blocking `[memory-lint]` hints when a topic description exceeds 80 characters or a topic file exceeds 4 KB UTF-8.
+- **Read-before-overwrite guard.** Calling `Write` on an existing memory file that has not been read in the current session is rejected so existing notes are not silently clobbered (creating a brand-new memory file remains allowed).
+
 ### Write boundaries and `/memory`
 
 Memory is read-only for subagents, untrusted workspaces, and single-shot `-p` runs. Pass `--allow-memory-write` with `-p` only when you want non-interactive memory writes in a trusted workspace.

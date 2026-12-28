@@ -371,3 +371,146 @@ def test_web_subagent_snapshots_pause_eviction_keeps_finished_rows_past_5s(
         if managed._remove_registry_listener is not None:
             managed._remove_registry_listener()
         session.close(timeout=5.0)
+
+
+def test_web_sidebar_title_skips_synthetic_xml_envelopes(tmp_path: Path) -> None:
+    from penna.web.projection import first_user_preview
+    from penna.web.projects import scan_session_summaries
+
+    session = Session.create(tmp_path, persist=True)
+    try:
+        session.append(
+            {
+                "role": "user",
+                "content": (
+                    '<background-task-done id="bg1" status="completed">\n'
+                    "worker finished output\n"
+                    "</background-task-done>"
+                ),
+            }
+        )
+        session.append({"role": "user", "content": "<system-reminder>Date: 2026-12-28</system-reminder>"})
+        session.append({"role": "user", "content": "<selected-memories>- mem A</selected-memories>"})
+        session.append({"role": "user", "content": "<memory-extracted>saved</memory-extracted>"})
+        session.append({"role": "user", "content": "<conversation-summary>old summary</conversation-summary>"})
+        session.append(
+            {
+                "role": "user",
+                "content": '<background-task-done id="bg2" status="completed">\n' + ("long " * 40),
+            }
+        )
+        session.append({"role": "user", "content": "幫我檢查 Sidebar 標題"})
+        session.append({"role": "assistant", "content": "好的。"})
+        assert session.flush(timeout=5.0)
+
+        assert first_user_preview(session.messages) == "幫我檢查 Sidebar 標題"
+        summaries = scan_session_summaries("p1", tmp_path)
+        by_id = {s.id: s for s in summaries}
+        assert by_id[session.id].title == "幫我檢查 Sidebar 標題"
+        assert "<background-task-done" not in by_id[session.id].title
+    finally:
+        session.close(timeout=5.0)
+
+    # Session with ONLY synthetic XML messages falls back cleanly to Session <id>, never leaking XML.
+    only_xml = Session.create(tmp_path, persist=True)
+    try:
+        only_xml.append(
+            {
+                "role": "user",
+                "content": '<background-task-done id="bg_only">done</background-task-done>',
+            }
+        )
+        assert only_xml.flush(timeout=5.0)
+        assert first_user_preview(only_xml.messages) == ""
+        summaries_xml = scan_session_summaries("p1", tmp_path)
+        title = next(s.title for s in summaries_xml if s.id == only_xml.id)
+        assert title.startswith("Session ")
+        assert "<background-task-done" not in title
+    finally:
+        only_xml.close(timeout=5.0)
+
+
+def test_web_foreground_subagent_events_do_not_leak_and_system_rows_filtered(tmp_path: Path) -> None:
+    hub = _RecordingHub()
+    approvals = ApprovalBroker(hub)
+    manager = SessionManager(
+        tmp_path,
+        hub=hub,
+        approvals=approvals,
+        config_dir=tmp_path / ".cfg",
+        attachments_dir=tmp_path / ".att",
+    )
+    project = manager.registry.list_projects()[0]
+    session = Session.create(tmp_path, persist=False)
+    agent = make_agent(tmp_path, FakeModel(text("ok")), tools=[], session=session)
+    managed = ManagedSession(
+        project_id=project.id,
+        session_id=session.id,
+        workdir=tmp_path,
+        agent=agent,
+        settings=Settings(),
+        cfg=agent.config,
+        model_node="fake",
+    )
+    manager._sessions[(project.id, session.id)] = managed
+    manager._wire_session_callbacks(managed)
+
+    try:
+        # 1. Foreground subagent streaming/turn events must NOT leak to lead assistant stream.
+        hub.events.clear()
+        non_lead_events: list[ev.Event] = [
+            ev.TurnStart(agent="sub1", turn=1),
+            ev.ThinkingDelta(agent="sub1", text="sub thinking"),
+            ev.TextDelta(agent="sub1", text="sub answer"),
+            ev.ToolCallStart(agent="sub1", id="c1", name="Read", index=0),
+            ev.ToolCallArgsDelta(agent="sub1", text='{"path":"a.py"}', index=0),
+            ev.ToolCall(agent="sub1", id="c1", name="Read", args={"path": "a.py"}),
+            ev.ToolProgress(agent="sub1", tool_call_id="c1", name="Read", message="reading..."),
+            ev.ToolResult(agent="sub1", tool_call_id="c1", name="Read", content="file body", is_error=False),
+            ev.StreamRestart(agent="sub1", attempt=1, node="n1", reason="retry"),
+            ev.TurnEnd(agent="sub1", turn=1, stop_reason="done"),
+        ]
+        for item in non_lead_events:
+            broadcast_runtime_event(hub, managed, item)
+        assert hub.events == []
+
+        # Lead text delta still broadcasts normally.
+        broadcast_runtime_event(hub, managed, ev.TextDelta(agent="lead", text="lead answer"))
+        assert any(kind == "text_delta" and p.get("text") == "lead answer" for kind, p in hub.events)
+
+        # 2. main & transient system rows (recall/memory/summary/classifier/hook) are excluded from Web subagent payloads.
+        hub.events.clear()
+        reg = agent.services.agent_registry
+        reg.start("main", title="Lead", kind="main", background=False)
+        reg.start("recall_1", title="Recall", kind="recall", background=True)
+        reg.start("mem_1", title="Memory", kind="memory", background=True)
+        reg.start("sum_1", title="Summary", kind="summary", background=True)
+        reg.start("cls_1", title="Classifier", kind="classifier", background=True)
+        reg.start("hook_1", title="Hook", kind="hook", background=True)
+        reg.start("worker_real", title="Real Worker", kind="agent", background=True)
+
+        listener_events = [p for kind, p in hub.events if kind == "subagents_updated"]
+        assert listener_events
+        assert _subagent_names(listener_events[-1]["subagents"]) == {"worker_real"}
+
+        snap = manager.running_snapshot()
+        subagents_by_session = snap["subagentsBySession"]
+        assert isinstance(subagents_by_session, dict)
+        assert _subagent_names(subagents_by_session[session.id]) == {"worker_real"}
+
+        detail = manager.session_detail_payload(project.id, session.id)
+        assert _subagent_names(detail["subagents"]) == {"worker_real"}
+
+        hub.events.clear()
+        broadcast_runtime_event(
+            hub,
+            managed,
+            ev.SubagentSpawned(agent="lead", name="worker_real", description="Inspect"),
+        )
+        runtime_events = [p for kind, p in hub.events if kind == "subagents_updated"]
+        assert len(runtime_events) == 1
+        assert _subagent_names(runtime_events[0]["subagents"]) == {"worker_real"}
+    finally:
+        if managed._remove_registry_listener is not None:
+            managed._remove_registry_listener()
+        session.close(timeout=5.0)

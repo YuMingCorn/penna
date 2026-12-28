@@ -24,6 +24,7 @@ from penna.context.compact import (
     is_context_overflow,
     parse_overflow_context_limit,
 )
+from penna.context.memory.extract import bind_consolidation_context
 from penna.context.memory.store import (
     display_path,
     render_selected_memories,
@@ -573,6 +574,18 @@ class TurnRunner:
         self.session.record(e)
         return e
 
+    def _drain_memory_events(self) -> list[ev.Event]:
+        if not self.agent.scope.is_lead:
+            return []
+        extractor = getattr(self.agent.services, "memory_extractor", None)
+        take_events = getattr(extractor, "take_events", None)
+        if not callable(take_events):
+            return []
+        raw: object = take_events()
+        if not isinstance(raw, Sequence):
+            return []
+        return [item for item in raw if isinstance(item, ev.Event)]
+
     async def start(self) -> AsyncIterator[ev.Event]:
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
         effective_prompt = (
@@ -610,6 +623,8 @@ class TurnRunner:
         memory_block, memory_events = await _select_memories(agent, effective_prompt)
         for e in memory_events:
             yield self.out(e)
+        for mem_ev in self._drain_memory_events():
+            yield self.out(mem_ev)
         for e in inject_turn_inputs(agent, turn=0, prompt=self.prompt, attachments=self.attachments,
                                     memory_context=memory_block,
                                     session_context=session_context, prompt_context=prompt_context):
@@ -842,19 +857,30 @@ class TurnRunner:
         first_before = last_after = 0
         last_kind = ""
         saw_done = False
-        async for e in compact_context(
-            self.agent,
-            self.tokens,
-            self.prompt,
-            force_reason=force_reason,
-            effective_window_override=self.effective_window_override,
+        extractor = getattr(self.agent.services, "memory_extractor", None)
+        enqueue_fn = getattr(extractor, "enqueue_event", None)
+        act_reg = getattr(self.agent.services, "agent_registry", None)
+        with bind_consolidation_context(
+            activity_registry=act_reg,
+            on_consolidated=enqueue_fn if callable(enqueue_fn) else None,
         ):
-            yield self.out(e)
-            if isinstance(e, ev.CompactionDone):
-                if not saw_done:
-                    first_before = e.tokens_before
-                saw_done = True
-                last_after, last_kind = e.tokens_after, e.kind
+            async for e in compact_context(
+                self.agent,
+                self.tokens,
+                self.prompt,
+                force_reason=force_reason,
+                effective_window_override=self.effective_window_override,
+            ):
+                for mem_ev in self._drain_memory_events():
+                    yield self.out(mem_ev)
+                yield self.out(e)
+                if isinstance(e, ev.CompactionDone):
+                    if not saw_done:
+                        first_before = e.tokens_before
+                    saw_done = True
+                    last_after, last_kind = e.tokens_after, e.kind
+        for mem_ev in self._drain_memory_events():
+            yield self.out(mem_ev)
         if not saw_done:
             return
         self._clear_read_ledger()
@@ -890,6 +916,8 @@ class TurnRunner:
                 yield self.out(e)
         for e in _late_notices(agent):
             yield self.out(e)
+        for mem_ev in self._drain_memory_events():
+            yield self.out(mem_ev)
         async for e in self._run_compaction():
             yield e
 
@@ -1411,4 +1439,6 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         pool = agent.services.model_pool
         if not (pool is not None and evaluate_slot_memory_policy(pool, memory_extraction=True).single_slot_limited):
             agent.schedule_memory_extraction("turn_batch")
+    for mem_ev in run._drain_memory_events():
+        yield run.out(mem_ev)
     yield run.finalize(decision.terminal)

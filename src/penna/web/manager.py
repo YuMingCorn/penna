@@ -85,7 +85,9 @@ from penna.web.projection import (
     attachment_url,
     cap_payload_text,
     first_user_preview,
+    is_display_subagent_row,
     project_messages_for_web,
+    serialize_active_memory_activities,
     serialize_agent_row,
     serialize_controller,
     serialize_stored_attachment,
@@ -496,10 +498,17 @@ class SessionManager(SessionTurnMixin):
         pending_counts = self.approvals.pending_counts_by_session()
         for summary in summaries:
             managed = self._sessions.get((project_id, summary.id))
-            by_id[summary.id] = summary.to_payload(
+            payload = summary.to_payload(
                 running=bool(managed and managed.running),
                 pending_count=pending_counts.get(summary.id, 0),
             )
+            if managed is not None and (
+                not summary.title or summary.title == f"Session {summary.id[:15]}"
+            ):
+                live_title = first_user_preview(managed.agent.scope.session.messages)
+                if live_title:
+                    payload["title"] = live_title
+            by_id[summary.id] = payload
         for (pid, sid), managed in list(self._sessions.items()):
             if pid != project_id or sid in by_id:
                 continue
@@ -716,13 +725,44 @@ class SessionManager(SessionTurnMixin):
         agent.scope.approve_plan_exit = _approve_plan_exit
         agent.services.permission_queue.set_handler(_bg_perm_handler)
 
+        last_memory_activity_sig: tuple[tuple[str, str, str, str, str], ...] = ()
+
         def _on_registry_change() -> None:
-            rows = [serialize_agent_row(r) for r in agent.services.agent_registry.snapshot(pause_eviction=True)]
+            nonlocal last_memory_activity_sig
+            snapshot = agent.services.agent_registry.snapshot(pause_eviction=True)
+            rows = [
+                serialize_agent_row(r)
+                for r in snapshot
+                if is_display_subagent_row(r)
+            ]
             self.hub.broadcast(
                 "subagents_updated",
                 {"projectId": pid, "sessionId": sid, "subagents": rows},
                 droppable=True,
             )
+            mem_activities = serialize_active_memory_activities(snapshot)
+            sig = tuple(
+                (
+                    str(a["id"]),
+                    str(a["kind"]),
+                    str(a["status"]),
+                    str(a["activity"]),
+                    str(a["model"]),
+                )
+                for a in mem_activities
+            )
+            if sig != last_memory_activity_sig:
+                last_memory_activity_sig = sig
+                self.hub.broadcast(
+                    "memory_activity",
+                    {
+                        "projectId": pid,
+                        "sessionId": sid,
+                        "activities": mem_activities,
+                        "serverTime": time.time(),
+                    },
+                    droppable=False,
+                )
 
         managed._remove_registry_listener = agent.services.agent_registry.add_listener(_on_registry_change)
 
@@ -934,7 +974,9 @@ class SessionManager(SessionTurnMixin):
                     droppable=False,
                 )
         usage = managed.agent.scope.usage.root().total
-        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
+        all_rows = managed.agent.services.agent_registry.snapshot(pause_eviction=True)
+        rows = [serialize_agent_row(r) for r in all_rows if is_display_subagent_row(r)]
+        mem_activities = serialize_active_memory_activities(all_rows)
         pool = managed.agent.services.model_pool
         return {
             "projectId": project_id,
@@ -958,6 +1000,7 @@ class SessionManager(SessionTurnMixin):
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
             "subagents": rows,
+            "memoryActivities": mem_activities,
             "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],
             "usage": {
                 "promptTokens": usage.prompt_tokens,
@@ -1014,11 +1057,16 @@ class SessionManager(SessionTurnMixin):
         """Single source of truth replayed on every WebSocket connect or reconnect."""
         running_sessions: list[dict[str, object]] = []
         subagents_by_session: dict[str, list[dict[str, object]]] = {}
+        memory_activities_by_session: dict[str, list[dict[str, object]]] = {}
         queued_by_session: dict[str, list[dict[str, object]]] = {}
         for managed in self._sessions.values():
-            rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
+            all_rows = managed.agent.services.agent_registry.snapshot(pause_eviction=True)
+            rows = [serialize_agent_row(r) for r in all_rows if is_display_subagent_row(r)]
             if rows:
                 subagents_by_session[managed.session_id] = rows
+            mem_rows = serialize_active_memory_activities(all_rows)
+            if mem_rows:
+                memory_activities_by_session[managed.session_id] = mem_rows
             if managed.queued_turns:
                 queued_by_session[managed.session_id] = [serialize_queued_turn(q) for q in managed.queued_turns]
             if managed.running:
@@ -1036,5 +1084,6 @@ class SessionManager(SessionTurnMixin):
             "pendingApprovals": self.approvals.list_approvals(),
             "pendingQuestions": self.approvals.list_questions(),
             "subagentsBySession": subagents_by_session,
+            "memoryActivitiesBySession": memory_activities_by_session,
             "queuedTurnsBySession": queued_by_session,
         }

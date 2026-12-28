@@ -16,6 +16,11 @@ import type {
 } from "../types";
 import { ApprovalBar } from "./chat/ApprovalBar";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import {
+  CompactionBoundaryDivider,
+  LiveHarnessActivityStrip,
+  MemoryEventPill,
+} from "./chat/HarnessEventPills";
 import { TrustDowngradeBanner } from "./chat/TrustDowngradeBanner";
 import {
   AttachmentLightbox,
@@ -118,6 +123,21 @@ export function countActiveBackground(subagents: readonly SubagentRow[]): number
   return count;
 }
 
+export function shouldAutoScrollSlashResult(
+  prev: SlashResultCardData | null,
+  next: SlashResultCardData | null
+): boolean {
+  if (!next) return false;
+  if (!prev) return true;
+  return (
+    prev !== next ||
+    prev.command !== next.command ||
+    prev.loading !== next.loading ||
+    prev.title !== next.title ||
+    prev.markdown !== next.markdown
+  );
+}
+
 const STARTER_PROMPTS = [
   "快速導覽這個專案的架構與進入點",
   "檢查目前 Git 變更並做 Code Review",
@@ -162,6 +182,8 @@ export const ChatView = React.memo(
       ref
     ) => {
       const scrollRef = useRef<HTMLDivElement | null>(null);
+      const slashCardRef = useRef<HTMLDivElement | null>(null);
+      const prevSlashRef = useRef<SlashResultCardData | null>(null);
       const composerRef = useRef<ChatComposerHandle | null>(null);
 
       useImperativeHandle(
@@ -186,6 +208,13 @@ export const ChatView = React.memo(
       const [thinkingStartMs, setThinkingStartMs] = useState<number | null>(null);
       const [dragActive, setDragActive] = useState(false);
       const [lightboxItem, setLightboxItem] = useState<WebAttachment | null>(null);
+      const [dismissedSidecarAt, setDismissedSidecarAt] = useState<number | null>(null);
+      const transcriptMessages = useMemo(() => {
+        if (!entry) return [];
+        return entry.ephemeralEvents.length > 0
+          ? [...entry.messages, ...entry.ephemeralEvents]
+          : entry.messages;
+      }, [entry]);
       const hasEntry = Boolean(entry);
       const hasStreamThinking = Boolean(entry?.streamThinking);
       const streamToolResultsCount = entry ? Object.keys(entry.streamToolResults).length : 0;
@@ -215,8 +244,36 @@ export const ChatView = React.memo(
       useEffect(() => {
         stickToBottomRef.current = true;
         lastScrollTopRef.current = 0;
+        prevSlashRef.current = null;
+        setDismissedSidecarAt(null);
         setJumpVisible(false);
       }, [entry?.sessionId, setJumpVisible]);
+
+      useEffect(() => {
+        const prev = prevSlashRef.current;
+        prevSlashRef.current = slashResult;
+        if (!shouldAutoScrollSlashResult(prev, slashResult)) return;
+        stickToBottomRef.current = true;
+        setJumpVisible(false);
+        const rafId = window.requestAnimationFrame(() => {
+          const el = scrollRef.current;
+          if (el) {
+            el.scrollTop = el.scrollHeight;
+            lastScrollTopRef.current = el.scrollTop;
+          }
+          const cardEl = slashCardRef.current;
+          if (cardEl && typeof cardEl.scrollIntoView === "function") {
+            const prefersReduced =
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            cardEl.scrollIntoView({
+              block: "nearest",
+              behavior: prefersReduced ? "auto" : "smooth",
+            });
+          }
+        });
+        return () => window.cancelAnimationFrame(rafId);
+      }, [slashResult, setJumpVisible]);
 
       useEffect(() => {
         const el = scrollRef.current;
@@ -299,7 +356,16 @@ export const ChatView = React.memo(
       }, []);
 
       useEffect(() => {
-        if (!entry || (entry.messages.length === 0 && !entry.running && !slashResult)) return;
+        if (
+          !entry ||
+          (entry.messages.length === 0 &&
+            entry.ephemeralEvents.length === 0 &&
+            !entry.running &&
+            !entry.liveCompaction &&
+            !slashResult)
+        ) {
+          return;
+        }
         if (!stickToBottomRef.current || scrollRafRef.current !== null) return;
         scrollRafRef.current = window.requestAnimationFrame(() => {
           scrollRafRef.current = null;
@@ -316,10 +382,13 @@ export const ChatView = React.memo(
       }, [
         entry?.sessionId,
         entry?.messages.length,
+        entry?.ephemeralEvents.length,
         entry?.running,
         entry?.streamText,
         entry?.streamThinking,
         entry?.streamToolCalls.length,
+        entry?.streamMemoryEvents.length,
+        entry?.liveCompaction,
         streamToolResultsCount,
         entry?.streamToolResults,
         approvals.length,
@@ -388,8 +457,18 @@ export const ChatView = React.memo(
         );
       }
 
-      const isEmpty = entry.messages.length === 0 && !entry.running && !slashResult;
+      const isEmpty =
+        entry.messages.length === 0 &&
+        entry.ephemeralEvents.length === 0 &&
+        !entry.running &&
+        !entry.liveCompaction &&
+        !slashResult;
       const activeMode = PERMISSION_MODES.find((m) => m.value === entry.mode) ?? PERMISSION_MODES[0];
+      const visibleSidecarStatus =
+        entry.sidecarStatus &&
+        (dismissedSidecarAt === null || entry.sidecarStatus.updatedAt !== dismissedSidecarAt)
+          ? entry.sidecarStatus
+          : null;
 
       return (
         <div
@@ -448,11 +527,26 @@ export const ChatView = React.memo(
                 )}
 
                 <TranscriptHistory
-                  messages={entry.messages}
+                  messages={transcriptMessages}
                   modelNode={entry.modelNode}
                   pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   onOpenLightbox={setLightboxItem}
                 />
+
+                {entry.liveCompaction && (
+                  <CompactionBoundaryDivider data={entry.liveCompaction} />
+                )}
+
+                {entry.streamMemoryEvents.length > 0 && (
+                  <div className="harness-memory-row is-live">
+                    {entry.streamMemoryEvents.map((evItem, idx) => (
+                      <MemoryEventPill
+                        key={evItem.id ?? `${entry.sessionId}:live-mem:${idx}`}
+                        event={evItem}
+                      />
+                    ))}
+                  </div>
+                )}
 
                 {entry.running && (
                   <article className="assistant-turn">
@@ -526,7 +620,9 @@ export const ChatView = React.memo(
                 )}
 
                 {slashResult && (
-                  <SlashResultCard data={slashResult} onDismiss={onDismissSlashResult} />
+                  <div ref={slashCardRef}>
+                    <SlashResultCard data={slashResult} onDismiss={onDismissSlashResult} />
+                  </div>
                 )}
 
                 {entry.lastNotice && (
@@ -561,6 +657,14 @@ export const ChatView = React.memo(
           {/* Bottom Floating Two-Tier AGY-Style Composer Dock */}
           <div className="bottom-wrap">
             <div className="bottom-inner">
+              <LiveHarnessActivityStrip
+                memoryActivities={entry.memoryActivities}
+                sidecarStatus={visibleSidecarStatus}
+                onDismissSidecar={() =>
+                  setDismissedSidecarAt(entry.sidecarStatus?.updatedAt ?? Date.now())
+                }
+              />
+
               <ApprovalBar
                 approvals={approvals}
                 questions={questions}

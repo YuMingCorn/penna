@@ -40,11 +40,13 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
   setting_changed      設定、權限模式、權限規則清單的改動：scope、key、old、new、source（秘密與網址密碼已遮掉）
   workspace_rewound    /rewind 還原到哪個檢查點：checkpoint_id、label、tree_sha、turn
 
-這次請求的上下文是怎麼來的，另有兩種事件（對話存檔裡也有同樣的紀錄）：
-  memory_selected   挑進上下文的記憶（至少一則才寫）：memories（每項 scope＝project 或 user、slug＝相對那一層記憶資料夾的路徑、name、path）、
-                    candidates（掃到的記憶總數）、method（model 模型挑、keyword 關鍵字評分含模型失敗後退回）
-  skill_loaded      一次 Skill 載入：name、source（project / personal）、path、via（tool 模型呼叫、slash 使用者打 /<名稱>）；
-                    slash 的在請求開始前寫入，所以排在那次 request 紀錄之前
+這次請求的上下文是怎麼來的，另有記憶與 Skill 事件（對話存檔裡也有同樣的紀錄）：
+  memory_selected      挑進上下文的記憶（至少一則才寫）：memories（每項 scope＝project 或 user、slug＝相對那一層記憶資料夾的路徑、name、path）、
+                       candidates（掃到的記憶總數）、method（model 模型挑、keyword 關鍵字評分含模型失敗後退回）
+  memory_extracted     背景或壓縮前記憶萃取寫入專案記憶（至少變更一則才寫）：created、updated、deleted、boundary、skipped_reason、model
+  memory_consolidated  記憶整合寫入或刪除主題檔（至少變更一則才寫）：updated、deleted、trigger（auto / manual）、model
+  skill_loaded         一次 Skill 載入：name、source（project / personal）、path、via（tool 模型呼叫、slash 使用者打 /<名稱>）；
+                       slash 的在請求開始前寫入，所以排在那次 request 紀錄之前
 
 查詢範例（過濾式用單引號；PowerShell 5.1 會吃掉內層雙引號，請把過濾式存成檔案改用 jq -f）。
 在 trace 目錄 <run-id>/ 底下跑，每個問題一行 JSON；output_path 在工作目錄裡時相對於工作目錄，否則是絕對路徑：
@@ -826,7 +828,37 @@ class Trace:
             payload["details"] = details
         self.record("verifier_signal", **payload)
 
+    def memory_extracted(self, event: ev.MemoryExtracted) -> int:
+        """Record a `memory_extracted` event to `events.jsonl` mirroring `memory_selected`."""
+        return self.record(
+            "memory_extracted",
+            agent=event.agent,
+            created=list(event.created),
+            updated=list(event.updated),
+            deleted=list(event.deleted),
+            boundary=event.boundary,
+            skipped_reason=event.skipped_reason,
+            model=event.model,
+        )
+
+    def memory_consolidated(self, event: ev.MemoryConsolidated) -> int:
+        """Record a `memory_consolidated` event to `events.jsonl` mirroring `memory_selected`."""
+        return self.record(
+            "memory_consolidated",
+            agent=event.agent,
+            updated=list(event.updated),
+            deleted=list(event.deleted),
+            trigger=event.trigger,
+            model=event.model,
+        )
+
     def event(self, event: ev.Event) -> None:
+        if isinstance(event, ev.MemoryExtracted):
+            self.memory_extracted(event)
+            return
+        if isinstance(event, ev.MemoryConsolidated):
+            self.memory_consolidated(event)
+            return
         d = event.to_dict()
         self.record(d.pop("type", "event"), **d)
 
