@@ -7,11 +7,11 @@ Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, PR #30, and
   H4  render-cache-decouple  ActivityPanel 500KB detail render reuses cached Fragments without O(N) churn.
   H5  ci-budget-sharding     CI job count <= 20, E2E shards balanced, benchmark pytest disables heavy plugins.
   H6  test-determinism       Tests avoid unguarded <100ms CI timers, <250ms unguarded CI wall-clock budgets, scalar-mtime sorts, high-example subprocess Hypothesis tests, shared .mypy_cache calls, and float-subtraction TTL checks.
-  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths, and subprocess text=True calls pass explicit encoding=.
+  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths, subprocess text=True calls pass explicit encoding=, POSIX PTY attaches TIOCSCTTY, and POSIX kill(pid, 0) loops reap with waitpid(WNOHANG).
   H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
 
 Usage:
-    uv run python scripts/harness_audit.py [--fast] [--json] [--root PATH]
+    uv run python scripts/harness_audit.py [--fast] [--json] [--check-rulesets] [--root PATH]
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -385,15 +386,22 @@ def check_h4_render_cache_decoupling() -> CheckResult:
     )
 
 
-def _count_ci_jobs(ci_text: str) -> tuple[int, int]:
-    """Parse .github/workflows/ci.yml with stdlib only; return (total_jobs, e2e_shards)."""
+def _strip_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def _parse_ci_job_matrices(ci_text: str) -> dict[str, dict[str, list[str]]]:
+    """Parse .github/workflows/ci.yml jobs and matrix lists with stdlib only."""
     lines = ci_text.splitlines()
     in_jobs = False
     current_job: str | None = None
     in_matrix = False
     matrix_indent = -1
-    job_matrices: dict[str, dict[str, int]] = {}
-    e2e_shards = 1
+    skip_sub_indent: int | None = None
+    job_matrices: dict[str, dict[str, list[str]]] = {}
 
     for raw in lines:
         stripped = raw.strip()
@@ -404,6 +412,7 @@ def _count_ci_jobs(ci_text: str) -> tuple[int, int]:
             in_jobs = stripped == "jobs:"
             current_job = None
             in_matrix = False
+            skip_sub_indent = None
             continue
         if not in_jobs:
             continue
@@ -411,30 +420,67 @@ def _count_ci_jobs(ci_text: str) -> tuple[int, int]:
             current_job = stripped[:-1]
             job_matrices[current_job] = {}
             in_matrix = False
+            skip_sub_indent = None
             continue
         if current_job is None:
             continue
         if stripped == "matrix:":
             in_matrix = True
             matrix_indent = indent
+            skip_sub_indent = None
             continue
         if in_matrix:
             if indent <= matrix_indent:
                 in_matrix = False
+                skip_sub_indent = None
+                continue
+            if skip_sub_indent is not None:
+                if indent > skip_sub_indent:
+                    continue
+                skip_sub_indent = None
+            if stripped in ("include:", "exclude:"):
+                skip_sub_indent = indent
                 continue
             m = re.match(r"^([A-Za-z0-9_-]+):\s*\[([^\]]*)\]", stripped)
             if m:
                 key = m.group(1)
-                items = [x.strip() for x in m.group(2).split(",") if x.strip()]
-                job_matrices[current_job][key] = max(1, len(items))
-                if current_job == "e2e" and key == "shard":
-                    e2e_shards = max(1, len(items))
+                items = [_strip_yaml_scalar(x) for x in m.group(2).split(",") if x.strip()]
+                job_matrices[current_job][key] = items
+    return job_matrices
 
+
+def expected_ci_check_names(ci_yml_text: str) -> set[str]:
+    """Compute all GitHub check-run names emitted by .github/workflows/ci.yml."""
+    job_matrices = _parse_ci_job_matrices(ci_yml_text)
+    names: set[str] = set()
+    for job_id, dims in job_matrices.items():
+        if not dims:
+            names.add(job_id)
+            continue
+        non_empty = [vals for vals in dims.values() if vals]
+        if not non_empty:
+            names.add(job_id)
+            continue
+        for combo in itertools.product(*non_empty):
+            names.add(f"{job_id} ({', '.join(combo)})")
+    return names
+
+
+def find_orphaned_required_checks(ci_yml_text: str, required_names: Iterable[str]) -> list[str]:
+    """Return sorted required check names not emitted by .github/workflows/ci.yml."""
+    expected = expected_ci_check_names(ci_yml_text)
+    return sorted({name for name in required_names if name not in expected})
+
+
+def _count_ci_jobs(ci_text: str) -> tuple[int, int]:
+    """Parse .github/workflows/ci.yml with stdlib only; return (total_jobs, e2e_shards)."""
+    job_matrices = _parse_ci_job_matrices(ci_text)
+    e2e_shards = max(1, len(job_matrices.get("e2e", {}).get("shard", [])))
     total = 0
     for dims in job_matrices.values():
         prod = 1
-        for n in dims.values():
-            prod *= n
+        for vals in dims.values():
+            prod *= max(1, len(vals))
         total += prod
     return total, e2e_shards
 
@@ -1262,8 +1308,345 @@ def _check_subprocess_explicit_encoding(root: Path) -> list[AuditFinding]:
     return findings
 
 
+def _is_raw_argv_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Name) and expr.id == "argv":
+        return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in ("list", "tuple")
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id == "argv"
+    ):
+        return True
+    return False
+
+
+def _resolve_local_assigned_expr(
+    func_node: ast.AST,
+    var_name: str,
+    before_line: int,
+) -> ast.expr | None:
+    best_line = -1
+    best_expr: ast.expr | None = None
+    for sub in ast.walk(func_node):
+        if isinstance(sub, ast.Assign) and sub.lineno < before_line:
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                if sub.lineno > best_line:
+                    best_line = sub.lineno
+                    best_expr = sub.value
+    return best_expr
+
+
+def _check_posix_pty_ctty(root: Path) -> list[AuditFinding]:
+    """Ensure _PosixPtyBackend attaches a controlling terminal (TIOCSCTTY) when start_new_session=True."""
+    driver_file = root / "tests" / "terminal" / "driver.py"
+    if not driver_file.is_file():
+        return []
+    src = driver_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(driver_file))
+    except SyntaxError:
+        return []
+    has_tiocsctty = any(
+        (isinstance(n, ast.Constant) and isinstance(n.value, str) and "TIOCSCTTY" in n.value)
+        or (isinstance(n, ast.Name) and n.id == "TIOCSCTTY")
+        or (isinstance(n, ast.Attribute) and n.attr == "TIOCSCTTY")
+        for n in ast.walk(tree)
+    )
+    findings: list[AuditFinding] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and node.name == "_PosixPtyBackend"):
+            continue
+        for item in node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for sub in ast.walk(item):
+                if not isinstance(sub, ast.Call):
+                    continue
+                if not (
+                    isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "Popen"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "subprocess"
+                ):
+                    continue
+                kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg is not None}
+                sns = kw_map.get("start_new_session")
+                if not (isinstance(sns, ast.Constant) and sns.value is True):
+                    continue
+                cmd_expr = sub.args[0] if sub.args else kw_map.get("args")
+                if cmd_expr is not None and isinstance(cmd_expr, ast.Name):
+                    resolved = _resolve_local_assigned_expr(item, cmd_expr.id, sub.lineno)
+                    if resolved is not None:
+                        cmd_expr = resolved
+                is_raw = cmd_expr is None or _is_raw_argv_expr(cmd_expr)
+                is_wrapped = isinstance(cmd_expr, ast.Call) and not is_raw
+                has_preexec = "preexec_fn" in kw_map
+                if not has_tiocsctty or is_raw or (not is_wrapped and not has_preexec):
+                    findings.append(
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            f"tests/terminal/driver.py:{sub.lineno}",
+                            "_PosixPtyBackend subprocess.Popen(start_new_session=True) must wrap argv with a TIOCSCTTY controlling-terminal helper (e.g., _posix_ctty_argv(argv)) instead of passing raw argv/list(argv).",
+                        )
+                    )
+    return findings
+
+
+_REAP_FUNC_PREFIXES: tuple[str, ...] = ("terminate", "stop", "close", "_wait", "_reap")
+
+
+def _is_os_kill_zero_call(call: ast.Call, direct_kill_names: frozenset[str]) -> bool:
+    func = call.func
+    is_kill = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "kill"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "os"
+    ) or (isinstance(func, ast.Name) and func.id in direct_kill_names)
+    if not is_kill or len(call.args) < 2:
+        return False
+    sig = call.args[1]
+    return isinstance(sig, ast.Constant) and type(sig.value) is int and sig.value == 0
+
+
+def _func_loop_has_kill_zero(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    direct_kill_names: frozenset[str],
+) -> bool:
+    for node in ast.walk(func):
+        if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and _is_os_kill_zero_call(sub, direct_kill_names):
+                    return True
+    return False
+
+
+def _func_reaps_child(func: ast.AST) -> bool:
+    for sub in ast.walk(func):
+        if not isinstance(sub, ast.Call):
+            continue
+        f = sub.func
+        if isinstance(f, ast.Attribute):
+            if f.attr in ("waitpid", "poll", "wait"):
+                return True
+        elif isinstance(f, ast.Name) and f.id == "waitpid":
+            return True
+    return False
+
+
+def _called_helper_names(func: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for sub in ast.walk(func):
+        if not isinstance(sub, ast.Call):
+            continue
+        if isinstance(sub.func, ast.Name):
+            names.add(sub.func.id)
+        elif (
+            isinstance(sub.func, ast.Attribute)
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id in ("self", "cls")
+        ):
+            names.add(sub.func.attr)
+    return names
+
+
+def _reaches_reap(
+    start: ast.FunctionDef | ast.AsyncFunctionDef,
+    funcs_by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> bool:
+    seen: set[int] = set()
+    stack: list[ast.FunctionDef | ast.AsyncFunctionDef] = [start]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if _func_reaps_child(cur):
+            return True
+        for callee in _called_helper_names(cur):
+            for target in funcs_by_name.get(callee, ()):
+                if id(target) not in seen:
+                    stack.append(target)
+    return False
+
+
+def _check_posix_child_reap_on_kill_zero(root: Path) -> list[AuditFinding]:
+    """Ensure cleanup loops calling os.kill(pid, 0) also reap exited POSIX zombies via waitpid/poll/wait."""
+    findings: list[AuditFinding] = []
+    src_dir = root / "src" / "penna"
+    if not src_dir.is_dir():
+        return findings
+    for path in sorted(src_dir.rglob("*.py")):
+        src = path.read_text(encoding="utf-8", errors="replace")
+        if "kill" not in src:
+            continue
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except SyntaxError:
+            continue
+        direct_kill: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "os":
+                for alias in node.names:
+                    if alias.name == "kill":
+                        direct_kill.add(alias.asname or alias.name)
+        direct_kill_names = frozenset(direct_kill)
+
+        funcs_by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs_by_name.setdefault(node.name, []).append(node)
+
+        rel = path.relative_to(root).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith(_REAP_FUNC_PREFIXES):
+                continue
+            if not _func_loop_has_kill_zero(node, direct_kill_names):
+                continue
+            if not _reaches_reap(node, funcs_by_name):
+                findings.append(
+                    AuditFinding(
+                        "H7",
+                        "error",
+                        f"{rel}:{node.lineno}",
+                        f"{node.name}() loops on os.kill(pid, 0) without reaping exited POSIX zombies via waitpid(WNOHANG), .poll(), or .wait().",
+                    )
+                )
+    return findings
+
+
+def _check_github_rulesets_drift(root: Path) -> tuple[bool, str, list[str]]:
+    """Query GitHub classic branch protection and /rulesets via gh api; flag orphaned required checks."""
+    ci_file = root / ".github" / "workflows" / "ci.yml"
+    if not ci_file.is_file():
+        return False, "Missing .github/workflows/ci.yml", []
+    ci_text = ci_file.read_text(encoding="utf-8")
+
+    repo_proc = subprocess.run(
+        ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if repo_proc.returncode != 0:
+        err = (repo_proc.stderr or repo_proc.stdout).strip()
+        return False, f"gh repo view failed (rc={repo_proc.returncode}): {err}", []
+    repo = repo_proc.stdout.strip()
+    if not repo:
+        return False, "gh repo view returned empty repository name", []
+
+    required: list[str] = []
+
+    bp_proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/branches/master/protection/required_status_checks"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if bp_proc.returncode == 0:
+        bp_raw: object = json.loads(bp_proc.stdout or "{}")
+        if isinstance(bp_raw, dict):
+            contexts = bp_raw.get("contexts")
+            if isinstance(contexts, list):
+                required.extend(c for c in contexts if isinstance(c, str))
+            checks = bp_raw.get("checks")
+            if isinstance(checks, list):
+                for item in checks:
+                    if isinstance(item, dict) and isinstance(item.get("context"), str):
+                        required.append(item["context"])
+    else:
+        combined = (bp_proc.stdout + "\n" + bp_proc.stderr).lower()
+        if "404" not in combined and "not protected" not in combined:
+            return (
+                False,
+                f"gh api classic branch protection failed (rc={bp_proc.returncode}): {(bp_proc.stderr or bp_proc.stdout).strip()}",
+                [],
+            )
+
+    rs_proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/rulesets"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if rs_proc.returncode != 0:
+        err = (rs_proc.stderr or rs_proc.stdout).strip()
+        return False, f"gh api rulesets failed (rc={rs_proc.returncode}): {err}", []
+
+    rulesets_raw: object = json.loads(rs_proc.stdout or "[]")
+    if isinstance(rulesets_raw, list):
+        for summary in rulesets_raw:
+            if not isinstance(summary, dict):
+                continue
+            rid = summary.get("id")
+            if isinstance(rid, bool) or not isinstance(rid, int):
+                continue
+            det_proc = subprocess.run(
+                ["gh", "api", f"repos/{repo}/rulesets/{rid}"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if det_proc.returncode != 0:
+                err = (det_proc.stderr or det_proc.stdout).strip()
+                return False, f"gh api rulesets/{rid} failed (rc={det_proc.returncode}): {err}", []
+            detail_raw: object = json.loads(det_proc.stdout or "{}")
+            if not isinstance(detail_raw, dict):
+                continue
+            if detail_raw.get("enforcement") == "disabled":
+                continue
+            rules = detail_raw.get("rules")
+            if not isinstance(rules, list):
+                continue
+            for rule in rules:
+                if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+                    continue
+                params = rule.get("parameters")
+                if not isinstance(params, dict):
+                    continue
+                rsc = params.get("required_status_checks")
+                if not isinstance(rsc, list):
+                    continue
+                for entry in rsc:
+                    if isinstance(entry, dict) and isinstance(entry.get("context"), str):
+                        required.append(entry["context"])
+
+    orphaned = find_orphaned_required_checks(ci_text, required)
+    if orphaned:
+        return (
+            False,
+            f"Orphaned required status check(s) in {repo} not emitted by ci.yml: {orphaned}",
+            orphaned,
+        )
+    expected_count = len(expected_ci_check_names(ci_text))
+    unique_req = len(set(required))
+    return (
+        True,
+        f"OK ({repo}: {unique_req} required check(s) matched against {expected_count} ci.yml check name(s))",
+        [],
+    )
+
+
 def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
-    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, install.ps1, git longpaths, and subprocess UTF-8 encoding."""
+    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, install.ps1, git longpaths, subprocess UTF-8 encoding, POSIX PTY ctty, and POSIX kill(pid, 0) reaping."""
     t0 = time.perf_counter()
     wf_findings, wf_scanned = _check_workflow_yaml_hygiene(root)
     findings: list[AuditFinding] = [
@@ -1273,6 +1656,8 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         *_check_install_ps1_module_free_hash(root),
         *_check_checkpoint_git_longpaths(root),
         *_check_subprocess_explicit_encoding(root),
+        *_check_posix_pty_ctty(root),
+        *_check_posix_child_reap_on_kill_zero(root),
     ]
     dt = time.perf_counter() - t0
     ok = not any(f.severity == "error" for f in findings)
@@ -1281,7 +1666,7 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         "cross-os-ci-hygiene",
         ok,
         dt,
-        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, install.ps1, git longpaths, and subprocess encodings clean)"
+        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, install.ps1, git longpaths, subprocess encodings, POSIX PTY ctty, and POSIX child reaping clean)"
         if ok
         else findings[0].message,
         tuple(findings),
@@ -1415,20 +1800,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root path")
     parser.add_argument("--fast", action="store_true", help="Skip 0.75s live _tick() sleep (for precommit)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+    parser.add_argument(
+        "--check-rulesets",
+        action="store_true",
+        help="Online check: verify GitHub branch protection and Rulesets required checks match ci.yml",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
     t0 = time.perf_counter()
     results = run_audit(root, fast=args.fast)
+    ruleset_result: tuple[bool, str, list[str]] | None = None
+    if args.check_rulesets:
+        ruleset_result = _check_github_rulesets_drift(root)
     total_s = time.perf_counter() - t0
     failed = [r for r in results if not r.ok]
+    ruleset_ok = True if ruleset_result is None else ruleset_result[0]
 
     if args.as_json:
-        payload = {
-            "ok": not failed,
+        payload: dict[str, object] = {
+            "ok": not failed and ruleset_ok,
             "elapsed_s": round(total_s, 3),
             "checks": [asdict(r) for r in results],
         }
+        if ruleset_result is not None:
+            payload["rulesets"] = {
+                "ok": ruleset_result[0],
+                "detail": ruleset_result[1],
+                "orphaned": ruleset_result[2],
+            }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         mode = "fast" if args.fast else "full"
@@ -1438,8 +1838,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [{status}] {r.check_id} {r.title:22s} ({r.elapsed_s * 1000:5.1f}ms)  {r.detail}")
             for f in r.findings:
                 print(f"         [{f.severity}] {f.location}: {f.message}")
+        if ruleset_result is not None:
+            rs_status = "PASS" if ruleset_result[0] else "FAIL"
+            print(f"  [{rs_status}] RULESETS ci-drift              {ruleset_result[1]}")
 
-    return 0 if not failed else 1
+    return 0 if (not failed and ruleset_ok) else 1
 
 
 if __name__ == "__main__":

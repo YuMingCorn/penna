@@ -159,7 +159,18 @@ def _attr(name: Literal["mode_changes"]) -> Callable[[str, str], dict[str, Any]]
 @overload
 def _attr(name: Literal["run_plugin_subcommand"]) -> Callable[..., int | None]: ...
 @overload
-def _attr(name: Literal["repetition_config", "resolve_classifier_model", "diagnostic_warning", "render_approval_preview", "evaluate_slot_memory_policy", "run_config_subcommand", "has_blocking_non_daemon_threads", "_hard_exit"]) -> Callable[..., Any]: ...
+def _attr(
+    name: Literal[
+        "repetition_config",
+        "resolve_classifier_model",
+        "diagnostic_warning",
+        "render_approval_preview",
+        "evaluate_slot_memory_policy",
+        "run_config_subcommand",
+        "has_blocking_non_daemon_threads",
+        "_hard_exit",
+    ],
+) -> Callable[..., Any]: ...
 @overload
 def _attr(name: str) -> object: ...
 def _attr(name: str) -> object:

@@ -118,3 +118,43 @@ uv run python benchmarks/harbor/run_harbor.py --pack benchmarks/harbor/jobs/<job
 uv run python benchmarks/harbor/run_harbor.py --unpack <job_name>.tar.gz
 harbor view benchmarks/harbor/jobs
 ```
+
+## CLI reference (`run_harbor.py`)
+
+| Flag | Description |
+| --- | --- |
+| `--stage` | Evaluation stage (`1`: 15-task comparison; `2`: full dataset; default `1`) |
+| `--agents` | Comma-separated agent list override |
+| `--peer-arena` | Run `penna`, `mini-swe-agent`, and `terminus-2` when `--agents` is omitted |
+| `--peer-arena-extended` | Run `penna`, `opencode`, `mini-swe-agent`, and `terminus-2` when `--agents` is omitted |
+| `--resource-headroom` | Container CPU/memory headroom multiplier (`>= 1.0`, default `3.0`) |
+| `--preset` | Named Docker benchmark preset (see table above) |
+| `--profile` | Resource-tiered slice: `smoke` (3), `quick` (15), or `full` (all tasks) |
+| `--dataset` | Harbor dataset specifier in `name@version` format |
+| `--n-tasks` | Override task count (`0` means all tasks) |
+| `--trials` | Attempts/trials per task (maps to Harbor `n_attempts`, default `1`) |
+| `--config` | Path to local benchmark config JSON |
+| `--base-url` | Host model server base URL |
+| `--model` | Model ID (adds `openai/` prefix if missing) |
+| `--api-key` | API key forwarded to Harbor agents |
+| `--concurrency` | Harbor `n_concurrent_trials` |
+| `--temperature` | Optional pinned sampling temperature |
+| `--top-p` | Optional pinned `top_p` |
+| `--max-tokens` | Optional pinned `max_tokens` |
+| `--seed` | Optional pinned RNG seed |
+| `--sampling-json` | Optional JSON object of pinned sampling parameters |
+| `--allow-web` | Allow web/browser tools inside Penna containers |
+| `--metering-log` | JSONL output path for `MeteringProxy` wire-level call logging |
+| `--wheelhouse-dir` | Host wheelhouse directory uploaded to containers for offline installs |
+| `--ephemeral-harbor` | Invoke Harbor via `uvx --from harbor harbor` |
+| `--proxy-port` | Localhost-to-Docker proxy listen port (default `18080`) |
+| `--no-proxy` | Skip `host_proxy.py` and pass `--base-url` directly to containers |
+| `--skip-wheel-build` | Reuse existing `dist/penna-*.whl` instead of running `uv build --wheel` |
+| `--job-name` | Explicit Harbor `job_name` override |
+| `--job-dir` | Harbor job directory path used with `--export-scorecard` |
+| `--export-scorecard` | Export a Harbor job into unified `run_meta.json` + `results.json` |
+| `--dry-run` | Render runtime YAML and validate via `harbor run --print-config` |
+| `--pack` | Pack a Harbor job directory into a SHA-256-verified v2 `.tar.gz` archive |
+| `--unpack` | Unpack and SHA-256 verify a Harbor `.tar.gz` bundle |
+| `--bundle-out` | Optional output archive path for `--pack` |
+| `--dest-dir` | Optional destination root directory for `--unpack` |

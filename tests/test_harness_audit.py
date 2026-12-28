@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 
@@ -10,6 +11,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import guard
 import harness_audit
 
 
@@ -382,3 +384,114 @@ def test_h8_catches_eager_tools_barrel_import_and_allows_lazy(tmp_path: Path) ->
     )
     res_ok = harness_audit.check_h8_lazy_barrel_isolation(tmp_path)
     assert res_ok.ok, res_ok.findings
+
+
+def test_h7_catches_posix_kill_zero_loop_without_reap_mutation(tmp_path: Path) -> None:
+    lsp_src = (REPO_ROOT / "src" / "penna" / "tools" / "lsp.py").read_text(encoding="utf-8")
+    mutated = lsp_src.replace(
+        "if proc.returncode is not None or _reap_pid_nonblocking(proc.pid):",
+        "if proc.returncode is not None:",
+    ).replace(
+        "if _reap_pid_nonblocking(proc.pid):",
+        "if False:",
+    )
+    assert mutated != lsp_src
+    target = tmp_path / "src" / "penna" / "tools" / "lsp.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(mutated, encoding="utf-8")
+
+    findings = harness_audit._check_posix_child_reap_on_kill_zero(tmp_path)
+    assert findings
+    assert any(f.check_id == "H7" and f.severity == "error" and "terminate_sync" in f.message for f in findings)
+    assert any("src/penna/tools/lsp.py:" in f.location for f in findings)
+
+    # Unmutated copy passes cleanly.
+    target.write_text(lsp_src, encoding="utf-8")
+    assert harness_audit._check_posix_child_reap_on_kill_zero(tmp_path) == []
+
+
+def test_h7_catches_posix_pty_missing_ctty_wrapper_mutation(tmp_path: Path) -> None:
+    driver_src = (REPO_ROOT / "tests" / "terminal" / "driver.py").read_text(encoding="utf-8")
+    assert "_posix_ctty_argv(argv)" in driver_src
+    mutated = driver_src.replace("_posix_ctty_argv(argv)", "list(argv)", 1)
+    assert mutated != driver_src
+    target = tmp_path / "tests" / "terminal" / "driver.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(mutated, encoding="utf-8")
+
+    findings = harness_audit._check_posix_pty_ctty(tmp_path)
+    assert findings
+    assert any(f.check_id == "H7" and f.severity == "error" and "TIOCSCTTY" in f.message for f in findings)
+    assert any("tests/terminal/driver.py:" in f.location for f in findings)
+
+    # Unmutated copy passes cleanly.
+    target.write_text(driver_src, encoding="utf-8")
+    assert harness_audit._check_posix_pty_ctty(tmp_path) == []
+
+
+def test_expected_ci_check_names_and_orphaned_detection() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    names = harness_audit.expected_ci_check_names(ci_text)
+    assert len(names) == 17
+    for required in (
+        "gates",
+        "web",
+        "macos-smoke",
+        "e2e (ubuntu-latest, 3.11, 1)",
+        "e2e (ubuntu-latest, 3.11, 2)",
+        "unit-and-package (windows-latest, 3.13)",
+    ):
+        assert required in names
+
+    orphaned = harness_audit.find_orphaned_required_checks(
+        ci_text,
+        ["gates", "e2e (ubuntu-latest, 3.11, 3)"],
+    )
+    assert orphaned == ["e2e (ubuntu-latest, 3.11, 3)"]
+
+    # Matrix include/exclude entries must not corrupt Cartesian product names.
+    with_include = (
+        "jobs:\n"
+        "  test:\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        os: [ubuntu-latest]\n"
+        "        py: ['3.11', '3.13']\n"
+        "        include:\n"
+        "          - os: macos-latest\n"
+        "            py: '3.13'\n"
+    )
+    assert harness_audit.expected_ci_check_names(with_include) == {
+        "test (ubuntu-latest, 3.11)",
+        "test (ubuntu-latest, 3.13)",
+    }
+
+
+def test_guard_packed_lines_flags_code_and_ignores_strings_and_comments() -> None:
+    def _scan_source(src: str) -> list[guard.Violation]:
+        mod = guard.ParsedModule(
+            path=Path("src/penna/synthetic.py"),
+            rel_posix="synthetic.py",
+            mod_name="penna.synthetic",
+            subpkg="<root>",
+            pkg_parts=("penna",),
+            source=src,
+            tree=ast.parse(src),
+        )
+        metrics = guard.ScanMetrics()
+        guard._scan_packed_lines(mod, metrics)
+        return metrics.hard_violations
+
+    wide_code = "__all__ = [" + ", ".join(f"'sym_{i:02d}'" for i in range(30)) + "]\n"
+    assert len(wide_code.rstrip("\n")) > 200
+    bad = _scan_source(wide_code)
+    assert len(bad) == 1
+    assert bad[0].rule_id == "quality.packed_lines"
+    assert bad[0].location == "src/penna/synthetic.py:1"
+
+    wide_str = 'MSG = "' + ("x" * 240) + '"\n'
+    wide_comment = "# " + ("c" * 240) + "\n"
+    wide_multiline_str = 'DOC = """\n' + ("d" * 240) + '\n"""\n'
+    assert _scan_source(wide_str) == []
+    assert _scan_source(wide_comment) == []
+    assert _scan_source(wide_multiline_str) == []

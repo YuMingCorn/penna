@@ -7,6 +7,19 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-28
+
+### Added
+
+- Bilingual benchmark guide and peer-eval CLI documentation (`benchmarks/README.md`, `benchmarks/README.zh-TW.md`, `benchmarks/harbor/README.md`).
+- H7 POSIX PTY `TIOCSCTTY` controlling-terminal and `os.waitpid(WNOHANG)` child-reaping hygiene checks plus the opt-in `--check-rulesets` CI required-check drift detector in `scripts/harness_audit.py`.
+- Zero-ceiling `quality.packed_lines` guardrail (>200-char non-string/non-comment code lines) in `scripts/guard.py`.
+- Benchmark documentation sync checks in `tests/test_docs_sync.py` and contract tests for auxiliary `sampling` forwarding, Harbor YAML schema, and LSP `atexit` cleanup in `tests/test_peer_eval_and_incremental_compact.py`.
+
+### Fixed
+
+- Attached a POSIX controlling terminal (`TIOCSCTTY` zero-fork exec trampoline) in `tests/terminal/driver.py` and added startup `SIGINT` handling (`_StartupSigintGuard`) in `src/penna/cli/launch.py`, resolving `macos-smoke` startup `Ctrl+C` timeouts.
+
 ## [0.12.0] - 2026-12-27
 
 ### Added

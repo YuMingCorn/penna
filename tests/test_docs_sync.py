@@ -15,7 +15,13 @@ COMMANDS_GUIDE = REPO_ROOT / "docs" / "guides" / "commands-and-tools.md"
 README_EN = REPO_ROOT / "README.md"
 README_ZH = REPO_ROOT / "README.zh-TW.md"
 
+BENCH_README_EN = REPO_ROOT / "benchmarks" / "README.md"
+BENCH_README_ZH = REPO_ROOT / "benchmarks" / "README.zh-TW.md"
+HARBOR_README = REPO_ROOT / "benchmarks" / "harbor" / "README.md"
+RUN_HARBOR_PY = REPO_ROOT / "benchmarks" / "harbor" / "run_harbor.py"
+
 _INTERNAL_FLAGS: frozenset[str] = frozenset()
+_HARBOR_INTERNAL_FLAGS: frozenset[str] = frozenset()
 _MD_LINK_RX = re.compile(r"\[[^\]]*\]\(([^)#]+)(?:#[^)]*)?\)|href=\"([^\"#]+)(?:#[^\"]*)?\"")
 
 
@@ -110,3 +116,43 @@ def test_installer_scripts_reference_sha256sums() -> None:
         assert script_path.is_file(), f"{script_name} must exist in repo root"
         content = script_path.read_text(encoding="utf-8")
         assert "SHA256SUMS.txt" in content, f"{script_name} must reference SHA256SUMS.txt"
+
+
+def test_benchmark_harbor_flags_documented() -> None:
+    tree = ast.parse(RUN_HARBOR_PY.read_text(encoding="utf-8"), filename=str(RUN_HARBOR_PY))
+    flags = sorted(
+        {
+            arg.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            for arg in node.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--")
+        }
+        - _HARBOR_INTERNAL_FLAGS
+    )
+    assert flags, "Expected CLI flags in benchmarks/harbor/run_harbor.py"
+    readme_text = HARBOR_README.read_text(encoding="utf-8")
+    missing = [flag for flag in flags if f"`{flag}" not in readme_text]
+    assert not missing, f"Harbor CLI flags missing from {HARBOR_README.name}: {missing}"
+
+
+def test_benchmark_peer_harnesses_documented() -> None:
+    from benchmarks.adapters.peer_cli import LOCAL_PEER_HARNESSES
+
+    assert LOCAL_PEER_HARNESSES
+    for doc in (BENCH_README_EN, BENCH_README_ZH):
+        text = doc.read_text(encoding="utf-8")
+        missing = [peer for peer in LOCAL_PEER_HARNESSES if f"`{peer}`" not in text]
+        assert not missing, f"Local peer harnesses missing from {doc.relative_to(REPO_ROOT)}: {missing}"
+
+
+def test_benchmark_readme_local_links_exist() -> None:
+    broken: list[str] = []
+    for doc in (BENCH_README_EN, BENCH_README_ZH, HARBOR_README):
+        for target in _local_links(doc):
+            resolved = (doc.parent / target).resolve()
+            if not resolved.exists():
+                broken.append(f"{doc.relative_to(REPO_ROOT)}: {target}")
+    assert not broken, f"Broken benchmark doc local links: {broken}"
