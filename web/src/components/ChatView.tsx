@@ -1,6 +1,6 @@
 /** AGY-proportioned Chat View with vertically centered calm welcome stage, structured tool-call spine, docked Approval Bar, and floating two-tier composer. */
 
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { ArrowDown, FolderOpen, Loader2, Trash2, Upload, X } from "lucide-react";
 import type { PendingAttachment, SessionLedgerEntry } from "../state/ledger";
 import type {
@@ -10,17 +10,21 @@ import type {
   ProjectEntry,
   SlashCatalogPayload,
   SlashResultCardData,
+  SubagentRow,
   ViewTab,
   WebAttachment,
 } from "../types";
 import { ApprovalBar } from "./chat/ApprovalBar";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { TrustDowngradeBanner } from "./chat/TrustDowngradeBanner";
 import {
   AttachmentLightbox,
+  ExplorationToolGroup,
   LiveToolStep,
   SlashResultCard,
   ThinkingStep,
   TranscriptHistory,
+  groupLiveToolSteps,
 } from "./chat/TranscriptSteps";
 import { PERMISSION_MODES } from "./ComposerSelectMenu";
 import { PixelQuill } from "./PixelQuill";
@@ -87,6 +91,7 @@ export interface ChatViewProps {
   onChangeModel: (nodeName: string) => void;
   onOpenFolder: () => void;
   onOpenPalette: () => void;
+  onOpenTrustModal?: () => void;
   onSelectTab: (tab: ViewTab) => void;
   onDecideApproval: (
     requestId: string,
@@ -97,6 +102,20 @@ export interface ChatViewProps {
     requestId: string,
     answers: { selected: string[]; text?: string; skipped?: boolean }[]
   ) => Promise<void>;
+}
+
+export function countActiveBackground(subagents: readonly SubagentRow[]): number {
+  let count = 0;
+  for (const row of subagents) {
+    if (
+      row.background &&
+      row.longLived &&
+      (row.status === "running" || row.status === "queued" || row.status === "waiting")
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 const STARTER_PROMPTS = [
@@ -135,6 +154,7 @@ export const ChatView = React.memo(
         onChangeModel,
         onOpenFolder,
         onOpenPalette,
+        onOpenTrustModal,
         onSelectTab,
         onDecideApproval,
         onAnswerQuestion,
@@ -169,6 +189,13 @@ export const ChatView = React.memo(
       const hasEntry = Boolean(entry);
       const hasStreamThinking = Boolean(entry?.streamThinking);
       const streamToolResultsCount = entry ? Object.keys(entry.streamToolResults).length : 0;
+      const pendingApprovalToolCallIds = useMemo(() => {
+        const ids = new Set<string>();
+        for (const a of approvals) {
+          if (a.toolCallId) ids.add(a.toolCallId);
+        }
+        return ids;
+      }, [approvals]);
 
       const setJumpVisible = useCallback((next: boolean) => {
         if (showJumpRef.current !== next) {
@@ -382,6 +409,11 @@ export const ChatView = React.memo(
             </div>
           )}
 
+          <TrustDowngradeBanner
+            downgrade={entry.trustDowngrade ?? project?.trust?.trustDowngrade ?? null}
+            onOpenTrustModal={onOpenTrustModal}
+          />
+
           {/* Main Transcript or Vertically Centered AGY Welcome Stage */}
           <div className="chat-scroll-host">
             <div className="chat-scroll" ref={scrollRef}>
@@ -418,6 +450,7 @@ export const ChatView = React.memo(
                 <TranscriptHistory
                   messages={entry.messages}
                   modelNode={entry.modelNode}
+                  pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   onOpenLightbox={setLightboxItem}
                 />
 
@@ -444,13 +477,43 @@ export const ChatView = React.memo(
                             startTimeMs={thinkingStartMs}
                           />
                         )}
-                        {entry.streamToolCalls.map((tc) => (
-                          <LiveToolStep
-                            key={tc.id}
-                            tc={tc}
-                            res={entry.streamToolResults[tc.id]}
-                          />
-                        ))}
+                        {groupLiveToolSteps(
+                          entry.streamToolCalls,
+                          entry.streamToolResults,
+                          pendingApprovalToolCallIds
+                        ).map((node) => {
+                          if (node.kind === "single") {
+                            return (
+                              <LiveToolStep
+                                key={node.key}
+                                tc={node.item}
+                                res={entry.streamToolResults[node.item.id]}
+                              />
+                            );
+                          }
+                          const runningCount = node.items.filter(
+                            (tc) => !entry.streamToolResults[tc.id]
+                          ).length;
+                          return (
+                            <ExplorationToolGroup
+                              key={node.key}
+                              groupKind={node.groupKind}
+                              count={node.items.length}
+                              hasError={node.hasError}
+                              hasPendingApproval={node.hasPendingApproval}
+                              autoExpand={node.autoExpand}
+                              runningCount={runningCount}
+                            >
+                              {node.items.map((tc) => (
+                                <LiveToolStep
+                                  key={tc.id}
+                                  tc={tc}
+                                  res={entry.streamToolResults[tc.id]}
+                                />
+                              ))}
+                            </ExplorationToolGroup>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -585,6 +648,7 @@ export const ChatView = React.memo(
                 project={project}
                 sessionId={entry.sessionId}
                 running={entry.running}
+                backgroundActiveCount={countActiveBackground(entry.subagents)}
                 stopping={stopping}
                 modalOpen={modalOpen}
                 lightboxOpen={Boolean(lightboxItem)}

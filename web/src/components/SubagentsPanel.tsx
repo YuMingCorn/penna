@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Bot, ChevronDown, ChevronRight, ListChecks, Loader2, RefreshCw, Square, Terminal } from "lucide-react";
 import { api } from "../api/client";
+import { formatTokensExact, formatTokensSI } from "../utils/format";
 import type {
   BackgroundJobInfo,
   SessionTaskInfo,
@@ -18,6 +19,10 @@ interface SubagentsPanelProps {
   liveRows: SubagentRow[];
   liveTasks?: SessionTaskInfo[];
   onNotify: (msg: string, isError?: boolean) => void;
+}
+
+export function isActiveSubagentStatus(status: SubagentRow["status"]): boolean {
+  return status === "running" || status === "queued" || status === "waiting";
 }
 
 const renderTimelineItem = (item: TimelineItem, idx: number): React.ReactNode => {
@@ -184,7 +189,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
             </div>
           ) : (
             rows.map((row) => {
-              const running = row.status === "running" || row.status === "waiting";
+              const running = isActiveSubagentStatus(row.status);
               return (
                 <div
                   key={row.id}
@@ -226,9 +231,11 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                       color: "var(--text-muted)",
                     }}
                   >
-                    <span>
-                      {row.model || row.kind} · {row.elapsedS.toFixed(1)}s · ↑{row.promptTokens} ↓
-                      {row.completionTokens}
+                    <span
+                      title={`Prompt ${formatTokensExact(row.promptTokens)} / Completion ${formatTokensExact(row.completionTokens)} tokens`}
+                    >
+                      {row.model || row.kind} · {row.elapsedS.toFixed(1)}s · ↑{formatTokensSI(row.promptTokens)} ↓
+                      {formatTokensSI(row.completionTokens)}
                     </span>
                     {row.stoppable && running && (
                       <button
@@ -424,7 +431,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                         <Terminal size={12} /> Raw Log ({detail.log.length})
                       </button>
                     </div>
-                    {detail.stoppable && detail.status === "running" && (
+                    {detail.stoppable && isActiveSubagentStatus(detail.status) && (
                       <button
                         type="button"
                         className="btn btn-danger"

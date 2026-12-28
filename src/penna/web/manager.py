@@ -8,11 +8,11 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from penna.config.defaults import set_constant_overrides
 from penna.config.modes import normalize_mode
-from penna.config.primitives import ChildEnv
+from penna.config.primitives import ChildEnv, user_config_dir
 from penna.context.config import (
     Config,
     apply_model_profile,
@@ -61,7 +61,6 @@ from penna.runtime.agent.wiring import (
     attach_tasks,
     attach_worktrees,
 )
-from penna.runtime.core.hooks import HookDispatcher
 from penna.sandbox.sandbox import SandboxPolicy, detect_sandbox_status
 from penna.task.store import TaskStore
 from penna.task.worktree import WorktreeManager
@@ -75,6 +74,9 @@ from penna.utils.attachments import (
     StoredAttachment,
 )
 from penna.utils.gitroot import project_trust_root
+
+if TYPE_CHECKING:
+    from penna.tools.remote.backend import RemoteWorkspace
 from penna.web.approvals import ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.projection import (
@@ -88,7 +90,18 @@ from penna.web.projection import (
     serialize_controller,
     serialize_stored_attachment,
 )
-from penna.web.projects import ProjectEntry, ProjectRegistry, scan_session_summaries
+from penna.web.projects import (
+    ProjectEntry,
+    ProjectRegistry,
+    is_forbidden_project_root,
+    scan_session_summaries,
+)
+from penna.web.session_wiring import (
+    build_session_hooks_and_mcp,
+    build_trust_downgrade_payload,
+    replay_session_permission_mode,
+    wire_session_hooks_and_mcp,
+)
 from penna.web.turns import (
     ManagedSession,
     SessionTurnMixin,
@@ -132,7 +145,7 @@ class SessionManager(SessionTurnMixin):
 
     def __init__(
         self,
-        initial_workdir: Path,
+        initial_workdir: Path | None,
         *,
         hub: WsHub,
         approvals: ApprovalBroker,
@@ -141,7 +154,12 @@ class SessionManager(SessionTurnMixin):
         attachments_dir: Path | None = None,
         model_pool_override: ModelPool | None = None,
     ) -> None:
-        self.initial_workdir = initial_workdir.resolve()
+        resolved_initial = initial_workdir.resolve() if initial_workdir is not None else None
+        self.initial_workdir: Path | None = (
+            None
+            if resolved_initial is None or is_forbidden_project_root(resolved_initial)
+            else resolved_initial
+        )
         self.hub = hub
         self.approvals = approvals
         self._config_dir = config_dir
@@ -213,6 +231,13 @@ class SessionManager(SessionTurnMixin):
                     "source": rel_src,
                 }
             )
+        downgrade_payload: dict[str, object] | None = None
+        if status == "restricted":
+            restricted_settings = load_settings(resolved, restrict_project=True)
+            downgrade_payload = build_trust_downgrade_payload(
+                restricted_settings.skipped,
+                restricted=True,
+            )
         return {
             "status": status,
             "restricted": status == "restricted",
@@ -220,6 +245,7 @@ class SessionManager(SessionTurnMixin):
             "hasRisks": risks.has_risks,
             "risks": risk_items,
             "trustFile": str(store.path),
+            "trustDowngrade": downgrade_payload,
         }
 
     async def apply_workspace_trust(self, project_id: str, decision: str) -> dict[str, object]:
@@ -334,6 +360,10 @@ class SessionManager(SessionTurnMixin):
         if managed._remove_registry_listener is not None:
             with contextlib.suppress(RuntimeError):
                 managed._remove_registry_listener()
+        mcp = managed.agent.services.mcp
+        if mcp is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                await mcp.close_all()
         with contextlib.suppress(OSError, RuntimeError):
             managed.agent.scope.session.flush_pending_disk()
         with contextlib.suppress(OSError, RuntimeError):
@@ -341,29 +371,49 @@ class SessionManager(SessionTurnMixin):
                 managed.agent.scope.session.release_controller()
         managed.controller_lease = None
 
-    def load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
-        """Load resolved workspace Config, Settings, ChildEnv, and project dotenv names."""
-        restricted = self.is_workspace_restricted(workdir)
+    def default_workdir(self) -> Path | None:
+        """Return the launch workspace or most recently opened valid project, else None."""
+        if self.initial_workdir is not None:
+            return self.initial_workdir
+        for entry in self.registry.list_projects():
+            candidate = Path(entry.path).resolve()
+            if candidate.is_dir() and not is_forbidden_project_root(candidate):
+                return candidate
+        return None
+
+    def _load_env_and_settings(self, workdir: Path | None) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
+        if workdir is None or is_forbidden_project_root(workdir):
+            safe_dir = (self._config_dir if self._config_dir is not None else user_config_dir()).resolve()
+            restricted = True
+            settings = load_settings(safe_dir, include_project=False)
+            cfg_workdir = safe_dir
+        else:
+            restricted = self.is_workspace_restricted(workdir)
+            settings = load_settings(workdir, restrict_project=restricted)
+            cfg_workdir = workdir
         loaded = load_env()
         child_env = ChildEnv()
         child_env.dotenv_names |= loaded.names
-        settings = load_settings(workdir, restrict_project=restricted)
         set_constant_overrides(settings.constants)
         inputs = collect_sources(loaded, child_env.dotenv_names, {})
         resolved = resolve_config_settings(inputs, settings.layers, settings.generated_settings())
         cfg = Config.from_resolved(resolved)
-        cfg.workdir = workdir
+        cfg.workdir = cfg_workdir
         cfg.restrict_project = restricted
         cfg.source_inputs = inputs
         apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
         return cfg, settings, child_env, loaded.project_dotenv_names
 
+    def load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
+        """Load resolved workspace Config, Settings, ChildEnv, and project dotenv names."""
+        return self._load_env_and_settings(workdir)
+
     def get_shared_pool(self, workdir: Path | None = None) -> ModelPool:
         """Return the process-wide shared ModelPool, building it lazily if needed."""
         if self._shared_pool is not None:
             return self._shared_pool
-        target = workdir if workdir is not None else self.initial_workdir
-        cfg, settings, child_env, _ = self.load_workspace_env_and_settings(target)
+        target = workdir if workdir is not None else self.default_workdir()
+        cfg, settings, child_env, _ = self._load_env_and_settings(target)
         node_errors: list[str] = []
         node_warnings: list[str] = []
         default_node = default_node_config(settings, cfg, node_errors, node_warnings)
@@ -382,8 +432,8 @@ class SessionManager(SessionTurnMixin):
         async with self._pool_lock:
             if self._model_pool_override is not None:
                 return self._model_pool_override
-            target = workdir if workdir is not None else self.initial_workdir
-            cfg, settings, child_env, _ = self.load_workspace_env_and_settings(target)
+            target = workdir if workdir is not None else self.default_workdir()
+            cfg, settings, child_env, _ = self._load_env_and_settings(target)
             node_errors: list[str] = []
             node_warnings: list[str] = []
             default_node = default_node_config(settings, cfg, node_errors, node_warnings)
@@ -474,6 +524,7 @@ class SessionManager(SessionTurnMixin):
         session_id: str | None,
         *,
         existing_session: Session | None = None,
+        remote: RemoteWorkspace | None = None,
     ) -> ManagedSession:
         project = self.require_project(project_id)
         workdir = Path(project.path)
@@ -512,8 +563,22 @@ class SessionManager(SessionTurnMixin):
         else:
             memory_recall = None
 
+        if existing_session is None and session_id is not None:
+            effective_mode, clamped_session_mode = replay_session_permission_mode(
+                session.path,
+                configured_mode=cfg.mode,
+                restricted=bool(cfg.restrict_project),
+            )
+        else:
+            effective_mode, clamped_session_mode = normalize_mode(cfg.mode), None
+        downgrade_payload = build_trust_downgrade_payload(
+            settings.skipped,
+            restricted=bool(cfg.restrict_project),
+            clamped_session_mode=clamped_session_mode,
+        )
+
         run_config = RunConfig(
-            mode=normalize_mode(cfg.mode),
+            mode=effective_mode,
             max_turns=cfg.max_turns,
             compaction=compaction_for(cfg),
             language=cfg.language,
@@ -526,15 +591,25 @@ class SessionManager(SessionTurnMixin):
             default_subagent_background=True,
             token_budget=cfg.max_query_tokens or "auto",
         )
+        hooks, mcp_mgr, is_remote = build_session_hooks_and_mcp(
+            workdir,
+            settings,
+            child_env=child_env,
+            sandbox_policy=sandbox_policy,
+            project_path=project.path,
+            remote=remote,
+        )
         services = RuntimeServices(
             permissions=perms,
-            hooks=HookDispatcher(workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+            hooks=hooks,
             model_pool=pool,
             jobs=JobManager(sandbox_policy=sandbox_policy),
             checkpoints=checkpoints,
+            mcp=mcp_mgr,
             child_env=child_env,
             sandbox_policy=sandbox_policy,
             sandbox_status=sandbox_status,
+            remote=remote,
         )
         agent = Agent.create(
             workdir,
@@ -562,6 +637,7 @@ class SessionManager(SessionTurnMixin):
             memory_read_only=bool(cfg.restrict_project),
         )
         attach_project(agent, proj_ctx)
+        wire_session_hooks_and_mcp(services, settings, proj_ctx, is_remote=is_remote)
         agent_defs = load_agent_defs(workdir, plugin_discovery=proj_ctx.plugin_discovery)
         attach_subagents(agent, max_turns=cfg.max_turns, defs=agent_defs)
         attach_tasks(agent, TaskStore.for_workdir(workdir, session.id))
@@ -578,6 +654,7 @@ class SessionManager(SessionTurnMixin):
             settings=settings,
             cfg=cfg,
             model_node=model_node,
+            trust_downgrade=downgrade_payload,
         )
         if session.persist or session.controller_read_only:
             res = session.acquire_controller("web")
@@ -869,6 +946,7 @@ class SessionManager(SessionTurnMixin):
             "mode": managed.agent.config.mode,
             "modelNode": managed.model_node,
             "availableModels": pool.node_names() if pool is not None else [],
+            "trustDowngrade": managed.trust_downgrade,
             "messages": project_messages_for_web(
                 session_id,
                 session.messages,
@@ -902,7 +980,20 @@ class SessionManager(SessionTurnMixin):
             norm = normalize_mode(mode)
             if norm not in _SUPPORTED_MODES:
                 raise ValueError(f"Unsupported permission mode: {mode!r}")
+            old_mode = managed.agent.config.mode
             managed.agent.reconfigure(mode=norm)
+            session = managed.agent.scope.session
+            session.record(
+                ev.SettingChanged(
+                    scope="session",
+                    key="permission_mode",
+                    old=old_mode,
+                    new=norm,
+                    source="web",
+                )
+            )
+            if session.persist:
+                session.flush()
         if model_node is not None and model_node.strip():
             pool = managed.agent.services.model_pool
             if pool is None or model_node not in pool.models:

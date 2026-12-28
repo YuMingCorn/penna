@@ -30,7 +30,7 @@ export const NAV_ITEMS: { id: ViewTab; label: string; shortcut: string; icon: Re
   { id: "plugins", label: "插件", shortcut: "Alt+7", icon: <Puzzle size={15} /> },
 ];
 
-const PRIMARY_SIDEBAR_TABS: ViewTab[] = ["files", "rewind", "subagents", "memory", "plugins"];
+const PRIMARY_SIDEBAR_TABS: ViewTab[] = ["chat", "files", "rewind", "subagents", "memory", "plugins"];
 
 function formatRelativeAge(updatedAt?: number): string {
   if (!updatedAt) return "";
@@ -260,13 +260,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
               const handleSelectSession = () => {
                 onSelectSession(activeProject.id, sess.id);
-                if (
-                  activeTab !== "chat" &&
-                  activeTab !== "rewind" &&
-                  activeTab !== "subagents"
-                ) {
-                  onSelectTab("chat");
-                }
+                onSelectTab("chat");
               };
 
               return (

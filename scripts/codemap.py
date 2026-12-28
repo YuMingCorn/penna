@@ -203,6 +203,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "web/projects.py",
             "web/projection.py",
             "web/turns.py",
+            "web/session_wiring.py",
             "web/manager.py",
             "web/slash.py",
             "web/routes_core.py",
@@ -247,6 +248,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "context/session.py",
             "context/session_layout.py",
             "context/session_controller.py",
+            "context/session_mode.py",
             "context/session_gc.py",
             "context/prompt.py",
             "context/config.py",
@@ -262,6 +264,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Tool-output clearing with Context Pointers, background sharded Sidecar summary, LLM summarizer, read-only /recap",
         (
             "runtime/core/compaction.py",
+            "runtime/core/compaction_sidecar.py",
             "context/compact.py",
             "context/compact_clearing.py",
             "context/compact_incremental.py",

@@ -7,6 +7,7 @@ import type {
   QueuedTurn,
   SessionTaskInfo,
   SubagentRow,
+  TrustDowngradeInfo,
   UsageInfo,
   WebAttachment,
   WebMessage,
@@ -52,6 +53,7 @@ export interface SessionLedgerEntry {
   mode: PermissionMode;
   modelNode: string;
   availableModels: string[];
+  trustDowngrade: TrustDowngradeInfo | null;
   usage: UsageInfo;
   subagents: SubagentRow[];
   queuedTurns: QueuedTurn[];
@@ -86,6 +88,7 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     mode: "default",
     modelNode: "",
     availableModels: [],
+    trustDowngrade: null,
     usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
     subagents: [],
     queuedTurns: [],
@@ -115,6 +118,7 @@ export function reconcileSessionSnapshot(
     mode: PermissionMode;
     modelNode: string;
     availableModels: string[];
+    trustDowngrade?: TrustDowngradeInfo | null;
     usage: UsageInfo;
     subagents: SubagentRow[];
     queuedTurns?: QueuedTurn[];
@@ -126,12 +130,11 @@ export function reconcileSessionSnapshot(
     return null;
   }
   const base = prev ?? createEmptyEntry(incoming.projectId, incoming.sessionId);
-  if (prev && prev.entryFence > 0 && fetchRequestedAt <= prev.entryFence) {
+  if (prev && isSnapshotStale(prev.entryFence, fetchRequestedAt)) {
     return {
       ...base,
       availableModels: incoming.availableModels.length ? incoming.availableModels : base.availableModels,
       subagents: incoming.subagents,
-      usage: incoming.usage,
     };
   }
 
@@ -160,6 +163,8 @@ export function reconcileSessionSnapshot(
     mode: incoming.mode,
     modelNode: incoming.modelNode,
     availableModels: incoming.availableModels,
+    trustDowngrade:
+      incoming.trustDowngrade === undefined ? base.trustDowngrade : incoming.trustDowngrade,
     usage: incoming.usage,
     subagents: incoming.subagents,
     queuedTurns: incoming.queuedTurns ?? base.queuedTurns,
@@ -168,6 +173,50 @@ export function reconcileSessionSnapshot(
     streamToolCalls: incoming.running ? base.streamToolCalls : [],
     streamToolResults: incoming.running ? base.streamToolResults : {},
     entryFence: Math.max(base.entryFence, fetchRequestedAt),
+  };
+}
+
+let lastFenceTimestamp = 0;
+
+/** Return a strictly increasing millisecond fence timestamp for local tab events. */
+export function nextFenceTimestamp(now: number = Date.now()): number {
+  const ts = now > lastFenceTimestamp ? now : lastFenceTimestamp + 1;
+  lastFenceTimestamp = ts;
+  return ts;
+}
+
+export function recordSessionFence(
+  fences: Map<string, number>,
+  sessionId: string,
+  fence: number
+): number {
+  if (!sessionId || fence <= 0) return 0;
+  const next = Math.max(fences.get(sessionId) ?? 0, fence);
+  fences.set(sessionId, next);
+  return next;
+}
+
+export function getSessionFence(fences: ReadonlyMap<string, number>, sessionId: string): number {
+  return fences.get(sessionId) ?? 0;
+}
+
+export function isSnapshotStale(entryFence: number, fetchRequestedAt: number): boolean {
+  return entryFence > 0 && fetchRequestedAt <= entryFence;
+}
+
+export function reconcileRunningSnapshotEntry(
+  entry: SessionLedgerEntry,
+  isRunning: boolean
+): SessionLedgerEntry {
+  if (entry.running === isRunning) return entry;
+  if (isRunning) return { ...entry, running: true };
+  return {
+    ...entry,
+    running: false,
+    streamText: "",
+    streamThinking: "",
+    streamToolCalls: [],
+    streamToolResults: {},
   };
 }
 

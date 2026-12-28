@@ -51,6 +51,7 @@ from penna.context.session import inspect_controller, session_turn_lock
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
+    FAILED,
     MAIN,
     QUEUED,
     RUNNING,
@@ -380,12 +381,13 @@ def named_agent_defs(agent: Agent) -> list[AgentDef]:
 def _is_recent_panel_row(row: object, now: float) -> bool:
     if getattr(row, "name", "") == MAIN or getattr(row, "kind", "") == MAIN:
         return False
-    if getattr(row, "status", "") in ACTIVE_STATUSES:
+    status = getattr(row, "status", "")
+    if status in ACTIVE_STATUSES:
         return True
-    if not getattr(row, "long_lived", True):
-        return True
+    if status != FAILED:
+        return False
     fin = getattr(row, "finished_at", None)
-    return fin is None or now < float(fin) + DONE_FADE_S
+    return fin is not None and now < float(fin) + DONE_FADE_S
 
 
 def build_status_line(
@@ -404,12 +406,13 @@ def build_status_line(
     comp = agent.effective_compaction()
     non_main = [r for r in rows if _is_recent_panel_row(r, ts)]
     running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
-    active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
+    queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
+    active_agents = running_agents + queued_agents
     running_shells = agent.services.jobs.live_count()
-    running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
+    running_activities = sum(1 for r in non_main if not r.long_lived and r.status in ACTIVE_STATUSES)
     transient_tags = sorted({
         r.kind for r in non_main
-        if not r.long_lived and r.status == RUNNING and r.kind not in ("memory", "recall")
+        if not r.long_lived and r.status in ACTIVE_STATUSES and r.kind not in ("memory", "recall")
     })
     if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
         if interrupter.request is not None:
@@ -417,10 +420,13 @@ def build_status_line(
         elif active_agents > 0 or running_shells > 0:
             bits = [Text("背景執行中", style="cyan")]
     remote = getattr(agent.services, "remote", None)
+    usage = agent.scope.usage.snapshot()
+    if screen is not None:
+        usage = {k: v for k, v in usage.items() if k != "last_request_s"}
     return status_line(
         console,
         task_bits=bits,
-        usage=agent.scope.usage.snapshot(),
+        usage=usage,
         ctx_tokens=context_estimate(agent),
         window=effective_window(agent, cfg),
         clear_at=comp.clear_at,
@@ -428,6 +434,7 @@ def build_status_line(
         mode=agent.config.mode,
         background=background_summary_label(agent),
         agents=running_agents,
+        queued_agents=queued_agents,
         shells=running_shells,
         activities=running_activities,
         panel_rows=len(non_main),

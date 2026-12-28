@@ -801,7 +801,7 @@ async def test_item9_cmd_clear_redraws_welcome_banner_and_resets_cards():
     assert "test-model" in out
     assert "plan" in out
     assert "受限模式" in out
-    assert "已清空畫面與對話上下文" in out
+    assert "已清空畫面與對話上下文" not in out
 
 
 # ===========================================================================
@@ -1468,8 +1468,8 @@ def test_status_bar_and_registry_ttl_synced_to_5s_while_alt_j_retains_history(tm
     )
     line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
     line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
-    assert line_before is not None and "1 bg" in line_before.plain
-    assert line_after is not None and "1 bg" not in line_after.plain
+    assert line_before is not None and "1 Background" in line_before.plain
+    assert line_after is not None and "1 Background" not in line_after.plain
 
 
 def test_registry_and_status_bar_evict_at_exact_ttl_across_float_power_of_two_boundary(tmp_path: Path):
@@ -1499,8 +1499,8 @@ def test_registry_and_status_bar_evict_at_exact_ttl_across_float_power_of_two_bo
     )
     line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
     line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
-    assert line_before is not None and "1 bg" in line_before.plain
-    assert line_after is not None and "1 bg" not in line_after.plain
+    assert line_before is not None and "1 Background" in line_before.plain
+    assert line_after is not None and "1 Background" not in line_after.plain
 
 
 def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():
@@ -1762,3 +1762,98 @@ def test_pager_panel_pure_dpad_no_action_bar():
     pager2 = PagerPanel("Test", lambda: lines, live=False)
     pager2.handle("c-c")
     assert pager2.closed is True
+
+
+def test_status_line_no_ghost_background_when_done_and_surfaces_queued_subagents(tmp_path: Path):
+    from penna.cli.interactive import build_status_line
+    from penna.context.session import Session
+
+    def _row(
+        name: str,
+        *,
+        kind: str = "agent",
+        status: str = DONE,
+        long_lived: bool = True,
+        finished_at: float | None = 100.0,
+    ) -> AgentRow:
+        return AgentRow(
+            id=name,
+            name=name,
+            title=name,
+            description="",
+            model="m1",
+            background=True,
+            status=status,
+            activity="",
+            since_wall=0.0,
+            elapsed_s=1.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            stoppable=status in (RUNNING, QUEUED),
+            kind=kind,
+            long_lived=long_lived,
+            finished_at=finished_at,
+        )
+
+    def _render(rows: list[AgentRow], *, now: float = 101.0, shells: int = 0, width: int = 120) -> Text:
+        con = Console(file=io.StringIO(), force_terminal=False, width=width)
+        fake_agent = SimpleNamespace(
+            effective_compaction=lambda: SimpleNamespace(clear_at=0, summarize_at=0),
+            services=SimpleNamespace(jobs=SimpleNamespace(live_count=lambda: shells)),
+            scope=SimpleNamespace(usage=UsageTracker(), session=Session(tmp_path / "sess.jsonl"), model=None),
+            config=SimpleNamespace(mode="default"),
+            sidecar=None,
+            system_prompt=lambda: "",
+            window_tokens=lambda: 100000,
+        )
+        bar = build_status_line(
+            con,
+            SimpleNamespace(context_tokens=100000),
+            fake_agent,
+            SimpleNamespace(request=None),
+            None,
+            None,
+            rows,
+            now=now,
+        )
+        assert bar is not None
+        return bar
+
+    for row in (
+        _row("mem1", kind="memory", status=DONE, long_lived=False, finished_at=100.0),
+        _row("mem2", kind="memory", status=STOPPED, long_lived=False, finished_at=100.0),
+        _row("sub_done", kind="agent", status=DONE, long_lived=True, finished_at=100.0),
+        _row("sub_stop", kind="agent", status=STOPPED, long_lived=True, finished_at=100.0),
+        _row("mem_fail_old", kind="memory", status=FAILED, long_lived=False, finished_at=100.0),
+        _row("mem_fail_nofin", kind="memory", status=FAILED, long_lived=False, finished_at=None),
+    ):
+        ts = 105.0 if row.name == "mem_fail_old" else 101.0
+        bar = _render([row], now=ts)
+        assert "Background" not in bar.plain, (row.name, bar.plain)
+        assert "閒置" in bar.plain
+
+    queued_bar = _render([_row("q1", kind="agent", status=QUEUED, long_lived=True, finished_at=None)])
+    assert "1 queued" in queued_bar.plain
+    assert "Background" not in queued_bar.plain
+    assert "背景執行中" in queued_bar.plain
+    queued_span = next(sp for sp in queued_bar.spans if "1 queued" in queued_bar.plain[sp.start:sp.end])
+    assert queued_span.style == current_theme().status_warn
+
+    mixed = [
+        _row("r1", kind="agent", status=RUNNING, long_lived=True, finished_at=None),
+        _row("q1", kind="agent", status=QUEUED, long_lived=True, finished_at=None),
+        _row("sum1", kind="summary", status=QUEUED, long_lived=False, finished_at=None),
+    ]
+    mixed_wide = _render(mixed, shells=1, width=140)
+    assert "1 agent" in mixed_wide.plain
+    assert "1 queued" in mixed_wide.plain
+    assert "1 shell" in mixed_wide.plain
+    assert "summary" in mixed_wide.plain
+    assert "Background" not in mixed_wide.plain
+
+    narrow_q = _render(
+        [_row("r1", kind="agent", status=RUNNING, long_lived=True, finished_at=None),
+         _row("q1", kind="agent", status=QUEUED, long_lived=True, finished_at=None)],
+        width=68,
+    )
+    assert "1a 1q" in narrow_q.plain or ("1 agent" in narrow_q.plain and "1 queued" in narrow_q.plain)

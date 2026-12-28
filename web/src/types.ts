@@ -31,6 +31,15 @@ export interface WorkspaceRiskItem {
   source: string;
 }
 
+export interface TrustDowngradeInfo {
+  restricted: boolean;
+  downgraded: boolean;
+  strippedProjectRules: number;
+  clampedDefaultMode: string | null;
+  clampedSessionMode: string | null;
+  reason: string;
+}
+
 export interface WorkspaceTrustInfo {
   status: TrustStatus;
   restricted: boolean;
@@ -38,6 +47,7 @@ export interface WorkspaceTrustInfo {
   hasRisks: boolean;
   risks: WorkspaceRiskItem[];
   trustFile: string;
+  trustDowngrade?: TrustDowngradeInfo | null;
 }
 
 export interface BrowseDirEntry {
@@ -293,6 +303,7 @@ export interface SessionDetailPayload {
   mode: PermissionMode;
   modelNode: string;
   availableModels: string[];
+  trustDowngrade?: TrustDowngradeInfo | null;
   messages: WebMessage[];
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];

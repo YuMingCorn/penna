@@ -41,6 +41,7 @@ class PendingApproval:
     destructive: bool
     created_at: float
     future: asyncio.Future[PermissionResult] = field(repr=False)
+    turn_id: str = ""
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -71,6 +72,8 @@ class PendingQuestion:
     questions: list[ev.Question]
     created_at: float
     future: asyncio.Future[list[ev.QuestionAnswer]] = field(repr=False)
+    agent_name: str = "lead"
+    turn_id: str = ""
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -173,6 +176,7 @@ class ApprovalBroker:
         suggestion: Sequence[str] = (),
         source: str = "",
         agent_name: str = "lead",
+        turn_id: str = "",
     ) -> PermissionResult:
         """Suspend tool execution until a user approves or denies in any connected Web tab."""
         loop = asyncio.get_running_loop()
@@ -193,6 +197,7 @@ class ApprovalBroker:
             destructive=destructive,
             created_at=time.time(),
             future=fut,
+            turn_id=turn_id,
         )
         self._approvals[request_id] = pending
         self._begin_wait(session_id)
@@ -283,6 +288,8 @@ class ApprovalBroker:
         session_id: str,
         tool_call_id: str,
         questions: Sequence[ev.Question],
+        agent_name: str = "lead",
+        turn_id: str = "",
     ) -> list[ev.QuestionAnswer]:
         """Suspend AskUser execution until answered in the composer Approval Bar."""
         loop = asyncio.get_running_loop()
@@ -296,6 +303,8 @@ class ApprovalBroker:
             questions=list(questions),
             created_at=time.time(),
             future=fut,
+            agent_name=agent_name,
+            turn_id=turn_id,
         )
         self._questions[request_id] = pending
         self._begin_wait(session_id)
@@ -349,6 +358,50 @@ class ApprovalBroker:
         )
         self._maybe_end_wait(pending.session_id)
         return True
+
+    def cancel_turn(
+        self,
+        session_id: str,
+        *,
+        agent_name: str = "lead",
+        turn_id: str | None = None,
+        reason: str = "Turn ended.",
+    ) -> int:
+        """Cancel pending approvals and questions scoped to one agent (and optional turn), preserving others."""
+        cancelled = 0
+        for req_id, pending in list(self._approvals.items()):
+            if pending.session_id != session_id or pending.agent_name != agent_name:
+                continue
+            if turn_id is not None and pending.turn_id and pending.turn_id != turn_id:
+                continue
+            self._approvals.pop(req_id, None)
+            if not pending.future.done():
+                pending.future.set_result(PermissionResult(allow=False, message=reason))
+            self._hub.broadcast(
+                "approval_resolved",
+                {"requestId": req_id, "sessionId": session_id, "action": "cancelled"},
+                droppable=False,
+            )
+            cancelled += 1
+        for req_id, q in list(self._questions.items()):
+            if q.session_id != session_id or q.agent_name != agent_name:
+                continue
+            if turn_id is not None and q.turn_id and q.turn_id != turn_id:
+                continue
+            self._questions.pop(req_id, None)
+            if not q.future.done():
+                q.future.set_result(
+                    [ev.QuestionAnswer(header=item.header, question=item.question, skipped=True) for item in q.questions]
+                )
+            self._hub.broadcast(
+                "question_resolved",
+                {"requestId": req_id, "sessionId": session_id, "cancelled": True},
+                droppable=False,
+            )
+            cancelled += 1
+        if cancelled:
+            self._maybe_end_wait(session_id)
+        return cancelled
 
     def cancel_session(self, session_id: str) -> None:
         """Cancel all pending approvals and questions belonging to a stopped or deleted session."""

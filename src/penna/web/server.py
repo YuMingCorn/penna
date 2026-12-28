@@ -21,7 +21,7 @@ from penna.utils.attachments import AttachmentError
 from penna.web.approvals import ApprovalAction, ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.manager import SessionManager
-from penna.web.projects import ProjectRegistry
+from penna.web.projects import ProjectRegistry, is_forbidden_project_root
 from penna.web.routes_core import core_routes
 from penna.web.routes_files import file_routes
 from penna.web.routes_manage import build_manage_routes
@@ -147,12 +147,13 @@ def create_app(
     model_pool: ModelPool | None = None,
 ) -> Starlette:
     """Build the Starlette ASGI application for Penna Web Surface."""
-    workdir = (initial_workdir or Path.cwd()).resolve()
-    registry = ProjectRegistry(workdir, config_dir=config_dir)
+    raw_workdir = (initial_workdir if initial_workdir is not None else Path.cwd()).resolve()
+    effective_workdir: Path | None = None if is_forbidden_project_root(raw_workdir) else raw_workdir
+    registry = ProjectRegistry(effective_workdir, config_dir=config_dir)
     hub = WsHub()
     approvals = ApprovalBroker(hub)
     manager = SessionManager(
-        workdir,
+        effective_workdir,
         hub=hub,
         approvals=approvals,
         registry=registry,

@@ -26,6 +26,12 @@ from penna.context.config import (
     node_key_env_name,
     set_user_env_var,
 )
+from penna.context.session_mode import (
+    TrustDowngradeInfo,
+    compute_trust_downgrade,
+    replayed_permission_mode,
+    resolve_replayed_permission_mode,
+)
 from penna.context.user_file import (
     builtin_defaults,
     constant_names,
@@ -140,6 +146,37 @@ class Settings:
         if key == "permission_mode":
             return self.default_mode
         return None
+
+    def trust_downgrade(
+        self,
+        *,
+        restricted: bool,
+        clamped_session_mode: str | None = None,
+    ) -> TrustDowngradeInfo:
+        """Return whether untrusted restriction stripped project allow rules or clamped modes."""
+        return compute_trust_downgrade(
+            self.skipped,
+            restricted=restricted,
+            clamped_session_mode=clamped_session_mode,
+        )
+
+    def resolve_startup_mode(
+        self,
+        configured_mode: str,
+        wal_path: Path | None,
+        *,
+        restricted: bool,
+        replay: bool,
+        explicit_override: bool = False,
+    ) -> tuple[str, str | None]:
+        """Resolve effective startup permission mode from config and optional WAL replay."""
+        replayed = replayed_permission_mode(wal_path) if replay else None
+        return resolve_replayed_permission_mode(
+            configured_mode,
+            replayed_mode=replayed,
+            restricted=restricted,
+            explicit_override=explicit_override,
+        )
 
 
 _DEPRECATED_IGNORED_CONFIG_KEYS: frozenset[str] = frozenset({"theme"})

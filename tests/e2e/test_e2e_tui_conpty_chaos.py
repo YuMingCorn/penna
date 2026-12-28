@@ -227,7 +227,7 @@ def test_tui_plugins_panel_4_tab_navigation_and_esc_close(
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
             term.wait_for("[Installed]", 15)
-            term.wait_for("[檢視] [停用] [授權] [移除]", 10)
+            term.wait_for("[檢視] [停用] [授權] [更新] [移除]", 10)
             assert locate(term, "navpack") is not None, term.dump()
 
             # Move focus from body -> toolbar -> tabs via pure D-pad
@@ -267,7 +267,7 @@ def test_tui_plugins_panel_trust_toggle_and_detail_navigation(tmp_path: Path, ac
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
-            strip = "[檢視] [停用] [授權] [移除]"
+            strip = "[檢視] [停用] [授權] [更新] [移除]"
             term.wait_for(strip, 15)
             term.wait_stable(0.3)
 
@@ -363,7 +363,7 @@ def test_tui_compact_picker_and_clear_reset(tmp_path: Path, case: str):
             with open_tui(tmp_path / "work", server, memory_extraction=False) as term:
                 ask(term, "old question")
                 assert locate(term, "OLD-REPLY-MARKER") is not None
-                run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)
+                run_command(term, "/clear", "Welcome to penna", echo=False)
                 assert locate(term, "OLD-REPLY-MARKER") is None, term.dump()
                 ask(term, "new question")
                 assert locate(term, "FRESH-REPLY-MARKER") is not None
@@ -483,7 +483,7 @@ def test_tui_rapid_shift_tab_and_arrow_key_spam_chaos(tmp_path: Path, chaos_kind
                     time.sleep(0.02)
             else:
                 for _ in range(3):
-                    run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)
+                    run_command(term, "/clear", "Welcome to penna", echo=False)
 
             term.wait_stable(0.4)
             ask(term, "are you still responsive?")

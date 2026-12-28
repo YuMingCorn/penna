@@ -24,23 +24,30 @@ from penna.cli.commands.registry import (
 from penna.cli.panels.plugins import PluginsPanel
 from penna.cli.render import data_table, kv_table, section
 from penna.context.plugins import (
+    NEW_SESSION_NOTICE,
     PluginDiscoveryResult,
     PluginInstallError,
     PluginPack,
+    PluginUpdateOutcome,
     add_marketplace,
     approved_plugin_hooks,
     approved_plugin_mcp,
     async_add_marketplace,
     async_install_plugin_pack,
     async_refresh_marketplaces,
+    async_update_all_plugins,
+    async_update_plugin,
     default_plugins_dir,
     discover_plugins,
     install_plugin_pack,
     list_marketplaces,
+    refresh_marketplaces,
     remove_marketplace,
     remove_plugin_pack,
     set_plugin_enabled,
     set_plugin_exec_approved,
+    update_all_plugins,
+    update_plugin,
     valid_plugin_prefix,
 )
 from penna.context.project import safe_resolve, skill_dirs, skill_unmet, user_home
@@ -225,7 +232,7 @@ async def cmd_skills(app: App, args: str) -> Result | None:
                                         wrap_columns=(2, 3))))
     print_all(app, parts)
 
-PLUGINS_USAGE = "用法：/plugin(s) [list | add|install <來源> [--scope user|project] [--force] | remove <前綴> | enable|disable <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
+PLUGINS_USAGE = "用法：/plugin(s) [list | add|install <來源> [--scope user|project] [--force] | update [<前綴>|--all] [--scope user|project] [--source <來源>] | remove <前綴> | enable|disable <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
 
 _PLUGIN_SOURCE_LABELS = {
     "penna_plugins": "penna",
@@ -359,6 +366,7 @@ def _plugins_add_core(
         if n.code in ("skipped:hooks", "skipped:mcpServers") or n.code.startswith("security:") or n.severity == "error":
             style = "red" if n.severity == "error" else "yellow"
             console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
+    console.print(Text(NEW_SESSION_NOTICE, style="yellow"), soft_wrap=True)
     return pack, False
 
 def _plugins_remove_core(
@@ -396,7 +404,129 @@ def _plugins_remove_core(
         console.print(Text(f"{dest} 裡沒有本機安裝的 Plugin Pack {words[0]!r}", style="yellow"), soft_wrap=True)
         return None, True
     console.print(Text(f"已移除 Plugin Pack {words[0]}（{dest}）", style="green"), soft_wrap=True)
+    console.print(Text(NEW_SESSION_NOTICE, style="yellow"), soft_wrap=True)
     return words[0], False
+
+
+def _parse_plugin_update_args(rest: str) -> tuple[str | None, bool, str, str | None]:
+    tokens = [
+        t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+        for t in shlex.split(rest, posix=False)
+    ]
+    update_all = False
+    scope = "user"
+    source: str | None = None
+    words: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--all":
+            update_all = True
+        elif tok == "--scope":
+            if i + 1 >= len(tokens):
+                raise ValueError("--scope 需要指定 user 或 project")
+            scope = tokens[i + 1].strip().lower()
+            i += 1
+        elif tok.startswith("--scope="):
+            scope = tok.split("=", 1)[1].strip().lower()
+        elif tok == "--source":
+            if i + 1 >= len(tokens):
+                raise ValueError("--source 需要指定來源路徑或 URL")
+            source = tokens[i + 1].strip()
+            i += 1
+        elif tok.startswith("--source="):
+            source = tok.split("=", 1)[1].strip()
+        else:
+            words.append(tok)
+        i += 1
+    if scope not in ("user", "project"):
+        raise ValueError(f"無效的 scope {scope!r}（僅支援 user 或 project）")
+    if update_all and words:
+        raise ValueError("--all 不能與指定外掛前綴同時使用")
+    if len(words) > 1:
+        raise ValueError(PLUGINS_USAGE)
+    prefix = words[0] if words else None
+    return prefix, (update_all or prefix is None), scope, source
+
+
+def _print_update_outcomes(
+    console: Console,
+    outcomes: tuple[PluginUpdateOutcome, ...],
+    *,
+    show_notice: bool,
+) -> bool:
+    if not outcomes:
+        console.print(Text("目前沒有已安裝的本機 Plugin Pack。", style="dim"))
+        return False
+    style_map = {"updated": "green", "unchanged": "dim", "skipped": "yellow", "error": "red"}
+    has_error = False
+    for outcome in outcomes:
+        if outcome.status == "error":
+            has_error = True
+        label = outcome.message or outcome.status
+        console.print(Text(f"· {outcome.prefix}: {label}", style=style_map.get(outcome.status, "dim")), soft_wrap=True)
+    if show_notice:
+        console.print(Text(NEW_SESSION_NOTICE, style="yellow"), soft_wrap=True)
+    return has_error
+
+
+def _plugins_update_sync(
+    console: Console,
+    rest: str,
+    *,
+    home: Path | None = None,
+    workdir: Path | None = None,
+    is_remote: bool = False,
+) -> bool:
+    try:
+        prefix, update_all, scope, source = _parse_plugin_update_args(rest)
+        if is_remote and scope == "project":
+            console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+            return True
+        dest = (Path(workdir) / ".penna" / "plugins") if (scope == "project" and workdir is not None) else default_plugins_dir(home)
+        if update_all:
+            result = update_all_plugins(dest, home=home)
+            return _print_update_outcomes(console, result.outcomes, show_notice=result.requires_new_session)
+        if prefix is None:
+            console.print(Text(PLUGINS_USAGE, style="yellow"))
+            return True
+        outcome = update_plugin(prefix, dest, source=source, home=home)
+        return _print_update_outcomes(console, (outcome,), show_notice=outcome.requires_new_session)
+    except (ValueError, PluginInstallError, OSError) as exc:
+        console.print(Text(str(exc), style="red"), soft_wrap=True)
+        return True
+
+
+async def _plugins_update_async(
+    console: Console,
+    rest: str,
+    *,
+    home: Path | None = None,
+    workdir: Path | None = None,
+    is_remote: bool = False,
+) -> bool:
+    try:
+        prefix, update_all, scope, source = _parse_plugin_update_args(rest)
+        if is_remote and scope == "project":
+            console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+            return True
+        dest = (Path(workdir) / ".penna" / "plugins") if (scope == "project" and workdir is not None) else default_plugins_dir(home)
+        if update_all:
+            console.print(Text("正在非同步更新所有 Plugin Packs …", style="dim"))
+            result = await async_update_all_plugins(dest, home=home)
+            return _print_update_outcomes(console, result.outcomes, show_notice=result.requires_new_session)
+        if prefix is None:
+            console.print(Text(PLUGINS_USAGE, style="yellow"))
+            return True
+        console.print(Text(f"正在非同步更新 Plugin Pack {prefix} …", style="dim"), soft_wrap=True)
+        outcome = await async_update_plugin(prefix, dest, source=source, home=home)
+        return _print_update_outcomes(console, (outcome,), show_notice=outcome.requires_new_session)
+    except asyncio.CancelledError:
+        console.print(Text("已取消更新 Plugin Pack。", style="yellow"))
+        return True
+    except (ValueError, PluginInstallError, OSError) as exc:
+        console.print(Text(str(exc), style="red"), soft_wrap=True)
+        return True
 
 def _plugin_enable_core(
     console: Console,
@@ -490,7 +620,16 @@ def _plugin_marketplace_sync(console: Console, rest: str, *, home: Path | None =
         return 0
     if msub_l in ("remove", "rm"):
         return 1 if _marketplace_remove(console, mrest, home=home) else 0
-    console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove）", style="yellow"))
+    if msub_l in ("update", "refresh"):
+        ok_list, errs = refresh_marketplaces(home=home)
+        if ok_list:
+            console.print(Text(f"已更新 Marketplace：{', '.join(ok_list)}", style="green"))
+        for e in errs:
+            console.print(Text(f"· 更新失敗：{e}", style="red"), soft_wrap=True)
+        if not ok_list and not errs:
+            console.print(Text("沒有可更新的 Marketplace。", style="dim"))
+        return 1 if (errs and not ok_list) else 0
+    console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove/update）", style="yellow"))
     return 1
 
 async def _plugin_marketplace_async(console: Console, rest: str, *, home: Path | None = None) -> Result:
@@ -556,6 +695,8 @@ def run_plugin_subcommand(
     if sub_l in ("add", "install"):
         _, err = _plugins_add_core(console, rest, home=home, workdir=wd)
         return 1 if err else 0
+    if sub_l in ("update", "upgrade"):
+        return 1 if _plugins_update_sync(console, rest, home=home, workdir=wd) else 0
     if sub_l in ("remove", "rm", "uninstall"):
         _, err = _plugins_remove_core(console, rest, home=home, workdir=wd)
         return 1 if err else 0
@@ -568,14 +709,15 @@ def run_plugin_subcommand(
     if sub_l in ("-h", "--help", "help"):
         console.print(
             "用法：penna plugin|plugins [list | add|install <來源> [--scope user|project] [--force] | "
+            "update [<前綴>|--all] [--scope user|project] [--source <來源>] | "
             "remove|rm|uninstall <前綴> | enable <前綴> | disable <前綴> | trust <前綴> | untrust <前綴> | "
-            "marketplace <list|add|remove>]"
+            "marketplace <list|add|remove|update>]"
         )
         return 0
     console.print(
         Text(
             f"未知子指令 {sub!r}。用法：penna plugin|plugins [list | add|install <來源> [--force] | "
-            "remove <前綴> | enable/disable/trust/untrust | marketplace]",
+            "update [<前綴>|--all] | remove <前綴> | enable/disable/trust/untrust | marketplace]",
             style="yellow",
         )
     )
@@ -644,6 +786,7 @@ async def _plugins_add_async(
         if n.code in ("skipped:hooks", "skipped:mcpServers") or n.code.startswith("security:") or n.severity == "error":
             style = "red" if n.severity == "error" else "yellow"
             console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
+    console.print(Text(NEW_SESSION_NOTICE, style="yellow"), soft_wrap=True)
     return pack, False
 
 async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> Result | None:
@@ -679,11 +822,17 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
         return True, f"已{verb} {prefix} 的 hooks/MCP"
 
     pending_install: list[str] = []
+    pending_update: list[tuple[str, str]] = []
 
     def _on_install(spec: str) -> tuple[bool, str]:
         pending_install.append(spec)
         panel.closed = True
         return True, f"已排入非同步安裝：{spec}"
+
+    def _on_update(pack: PluginPack) -> tuple[bool, str]:
+        pending_update.append((pack.prefix, pack.scope))
+        panel.closed = True
+        return True, f"已排入非同步更新：{pack.prefix}"
 
     panel = PluginsPanel(
         fetch_discovery=lambda: _reload_plugins_live(app),
@@ -691,6 +840,7 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
         on_remove=_on_remove,
         on_trust=_on_trust,
         on_install=_on_install,
+        on_update=_on_update,
         fetch_marketplaces=lambda: list_marketplaces(home),
     )
     if not await opener(panel):
@@ -703,8 +853,16 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
             workdir=workdir,
             is_remote=is_remote_app(app),
         )
-        if not err:
-            _reload_plugins_live(app)
+        return Result(error=err)
+    if pending_update:
+        prefix, scope = pending_update[0]
+        err = await _plugins_update_async(
+            app.console,
+            f"{prefix} --scope {scope}",
+            home=home,
+            workdir=workdir,
+            is_remote=is_remote_app(app),
+        )
         return Result(error=err)
     return Result()
 
@@ -740,17 +898,15 @@ async def cmd_plugins(app: App, args: str) -> Result:
 
     if sub_l in ("add", "install"):
         _, err = await _plugins_add_async(app.console, rest, home=home, workdir=workdir, is_remote=is_remote_app(app))
-        if err:
-            return Result(error=True)
-        _reload_plugins_live(app)
-        return Result()
+        return Result(error=err)
+
+    if sub_l in ("update", "upgrade"):
+        err = await _plugins_update_async(app.console, rest, home=home, workdir=workdir, is_remote=is_remote_app(app))
+        return Result(error=err)
 
     if sub_l in ("remove", "rm", "uninstall"):
         _, err = _plugins_remove_core(app.console, rest, home=home, workdir=workdir, is_remote=is_remote_app(app))
-        if err:
-            return Result(error=True)
-        _reload_plugins_live(app)
-        return Result()
+        return Result(error=err)
 
     if sub_l in ("enable", "disable"):
         if _plugin_enable_core(app.console, sub_l, rest, home=home, usage_prefix="/plugin"):

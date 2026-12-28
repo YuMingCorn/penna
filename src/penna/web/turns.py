@@ -224,6 +224,7 @@ class ManagedSession:
     controller_lease: ControllerLease | None = None
     read_only: bool = False
     controller_holder: ControllerLease | None = None
+    trust_downgrade: dict[str, object] | None = None
     _remove_registry_listener: Callable[[], None] | None = field(default=None, repr=False)
 
     def touch(self) -> None:
@@ -579,6 +580,7 @@ async def _run_turn(
 ) -> None:
     pid = managed.project_id
     sid = managed.session_id
+    turn_id = f"turn-{uuid.uuid4().hex[:12]}"
     agent = managed.agent
     stop_reason = "end_turn"
     was_cancelled = False
@@ -594,6 +596,7 @@ async def _run_turn(
             suggestion=list(req.suggestion),
             source=req.source,
             agent_name="lead",
+            turn_id=turn_id,
         )
 
     session = agent.scope.session
@@ -636,7 +639,8 @@ async def _run_turn(
     finally:
         managed.running = False
         managed.active_task = None
-        host.approvals.cancel_session(sid)
+        cancel_reason = "Turn cancelled." if (was_cancelled or stop_reason == "interrupted") else "Turn ended."
+        host.approvals.cancel_turn(sid, agent_name="lead", turn_id=turn_id, reason=cancel_reason)
         with contextlib.suppress(OSError):
             session.flush_pending_disk()
         reason_tag = "cancelled" if stop_reason == "interrupted" else "turn_end"
@@ -1148,7 +1152,7 @@ class SessionTurnMixin:
         had_queued = bool(managed.queued_turns)
         managed.queued_turns.clear()
         managed.cancel_event.set()
-        self.approvals.cancel_session(session_id)
+        self.approvals.cancel_turn(session_id, agent_name="lead", reason="Turn stopped.")
         if managed.active_task is not None and not managed.active_task.done():
             managed.active_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

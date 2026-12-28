@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from penna.config.defaults import float_constant, int_constant
+from penna.config.defaults import CONSTANTS, float_constant, int_constant
 from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
@@ -56,14 +56,11 @@ from penna.context.compact import (
 from penna.context.precompute import (
     USER_MESSAGES_REBUILT_NOTE,
     Sidecar,
+    SidecarCircuitBreaker,
     SidecarState,
     adapt_summary_messages,
     carry_forward,
     parse_user_messages,
-    prefix_hash,
-    run_shards,
-    snapshot_boundary,
-    text_hash,
 )
 from penna.model.client import (
     MODEL_CALL_ERRORS,
@@ -73,6 +70,14 @@ from penna.model.client import (
 from penna.model.pool import NoModelConfiguredError
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
+from penna.runtime.core.compaction_sidecar import (
+    header_then_tail,
+    resolve_summary_timeout_s,
+    run_sidecar_stage,
+    shared_with_lead_ep,
+    sidecar_news,
+    start_sidecar,
+)
 from penna.runtime.core.executor import workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import spill_ephemeral_output, traced
@@ -149,6 +154,7 @@ class Tokens:
         self.refill_thrash_streak = 0
         self.last_summary_msg_count = 0
         self.compaction_thrash_stop: str | None = None
+        self.sidecar_breaker = SidecarCircuitBreaker()
         self._messages = memo if memo is not None else MessageTokenMemo()
         self._system_text = ""
         self._system_estimate = 0
@@ -288,7 +294,7 @@ def _input_spill_dir(agent: Agent) -> Path | None:
     return root / "tool_inputs"
 
 
-def _sanitize_tail(agent: Agent, tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _sanitize_tail(agent: Agent, tail: list[dict[str, object]]) -> list[dict[str, object]]:
     """Externalize failed/malformed oversized tool_calls and strip redundant dedup/denial noise from a kept tail."""
     if not tail:
         return []
@@ -355,20 +361,14 @@ def _model_window_tokens(model: object, fallback: int = 0) -> int:
     return fallback
 
 
-def _effective_summary_timeout_s(model: object) -> float:
-    """Resolve effective summary/sidecar call timeout: max(COMPACT_SUMMARY_TIMEOUT_S, model.timeout_s)."""
-    base = float_constant("COMPACT_SUMMARY_TIMEOUT_S")
-    node_timeout = getattr(model, "timeout_s", None)
-    if isinstance(node_timeout, (int, float)) and not isinstance(node_timeout, bool) and node_timeout > 0:
-        return max(base, float(node_timeout))
-    return base
-
-
-def _shared_with_lead_ep(pool: ModelPool | None, reservation: SlotReservation | None) -> bool:
-    if pool is None or reservation is None:
-        return False
-    lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-    return lead_ep is not None and reservation.endpoint is lead_ep
+def _effective_summary_timeout_s(model: object, *, input_tokens: int | None = None) -> float:
+    """Resolve effective summary/sidecar per-attempt timeout."""
+    return resolve_summary_timeout_s(
+        model,
+        configured=float_constant("COMPACT_SUMMARY_TIMEOUT_S"),
+        default_timeout=float(CONSTANTS["COMPACT_SUMMARY_TIMEOUT_S"].default),
+        input_tokens=input_tokens,
+    )
 
 
 @dataclass(frozen=True)
@@ -417,7 +417,7 @@ async def _dispatch_summary(
             shares_for_prefix=(shares_srv and window_matches),
             worker_window=worker_window,
             overflowed=decision.overflowed,
-            shared_with_lead_ep=_shared_with_lead_ep(pool, decision.reservation),
+            shared_with_lead_ep=shared_with_lead_ep(pool, decision.reservation),
         )
     model = _compact_model(agent)
     return _SummaryDispatch(
@@ -502,7 +502,7 @@ async def _compute_rehydration(
 
 def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]], tail: list[dict[str, Any]], cut: int,
                      prompt: str, cfg: CompactionConfig, *, overflow: bool, nine: bool,
-                     rehydrated: str = "") -> dict[str, Any]:
+                     rehydrated: str = "") -> dict[str, object]:
     """The first message of a compacted conversation: the Summary and what lets the model go on without the old
     messages. cut = how many of `originals` the Summary covers; `tail` is what stays after them."""
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
@@ -527,6 +527,70 @@ def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]]
                                tools_used=tool_names_used(originals[:cut]), rehydrated=rehydrated)
     return summary_message(summary, request, task_text, sources, kept, structured_state=structured,
                            rehydrated=rehydrated)
+
+
+def _check_base_inflation(
+    agent: Agent,
+    summary: str,
+    originals: list[dict[str, Any]],
+    tail: list[dict[str, Any]],
+    cut: int,
+    prompt: str,
+    cfg: CompactionConfig,
+    *,
+    before: int,
+    overflow: bool,
+    nine: bool,
+) -> bool:
+    """Return True when the summary header alone inflates >= original conversation tokens."""
+    before_msgs = estimate_tokens(agent.scope.session.messages)
+    sanitized_tail = _sanitize_tail(agent, tail)
+    base_header = _recovery_header(
+        agent, summary, originals, sanitized_tail, cut, prompt, cfg,
+        overflow=overflow, nine=nine, rehydrated="",
+    )
+    header_tokens = estimate_tokens([base_header])
+    if before_msgs > 0 and header_tokens >= before_msgs:
+        return True
+    if not overflow and before > 0:
+        sys_tokens = estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
+        if sys_tokens + header_tokens >= before:
+            return True
+    return False
+
+
+def _fallback_truncate_with_pointers(
+    agent: Agent,
+    originals: list[dict[str, Any]],
+    cfg: CompactionConfig,
+    *,
+    before: int,
+    overflow: bool,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Fall back to progressive truncation with Context Pointers when a sync summary inflates."""
+    before_msgs = estimate_tokens(originals)
+    if before_msgs <= 0:
+        return None, ""
+    min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+    target = max(1, int(before_msgs * (1.0 - min_ratio)))
+    truncated, shortened_count = progressive_hard_truncate(
+        [dict(m) for m in originals],
+        target,
+        path_for=_output_path_for(agent),
+        session_path=_session_path_str(agent),
+        spill_dir=_input_spill_dir(agent),
+        workdir=agent.scope.workdir,
+    )
+    if shortened_count <= 0:
+        return None, ""
+    trunc_msgs = estimate_tokens(truncated)
+    if trunc_msgs >= before_msgs:
+        return None, ""
+    if not overflow and before > 0:
+        sys_tokens = estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
+        if sys_tokens + trunc_msgs >= before:
+            return None, ""
+    return truncated, f"摘要膨脹，已中止換手並改用截短與 Context Pointer 備援（截短 {shortened_count} 則訊息）"
 
 
 def _build_shortened_compacted(
@@ -559,7 +623,7 @@ def _build_shortened_compacted(
                 agent, summary, originals, tail, cut, prompt, cfg,
                 overflow=overflow, nine=nine, rehydrated=render_rehydrated_files(trimmed),
             )
-            candidate = _header_then_tail(header, tail)
+            candidate = header_then_tail(header, tail)
             cand_tokens = estimate_tokens(candidate)
             if cand_tokens <= target and cand_tokens < before_msgs:
                 return candidate, ""
@@ -568,7 +632,7 @@ def _build_shortened_compacted(
         agent, summary, originals, tail, cut, prompt, cfg,
         overflow=overflow, nine=nine, rehydrated="",
     )
-    return _shorter(agent, _header_then_tail(base_header, tail))
+    return _shorter(agent, header_then_tail(base_header, tail))
 
 
 def _shorter(agent: Agent, new: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, str]:
@@ -678,97 +742,22 @@ def _nine_instruction(agent: Agent, messages: list[dict[str, Any]], extra: str, 
                                   carries_previous=parse_user_messages(messages) is not None, wrap_user_messages=True)
 
 
-def _sidecar_news(agent: Agent) -> list[ev.Event]:
-    """Tell the UI once about a Sidecar that finished in the background since the last call."""
-    sc = agent.sidecar
-    if sc is None or sc.announced is sc.state or sc.state not in (SidecarState.READY, SidecarState.FAILED):
-        return []
-    sc.announced = sc.state
-    if sc.state is SidecarState.READY:
-        return [ev.SidecarReady(snapshot=sc.snapshot, seconds=round((sc.finished_at or sc.started_at) - sc.started_at, 3))]
-    return [ev.SidecarFailed(error=sc.error)]
+_sidecar_news = sidecar_news
 
 
 async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int) -> list[ev.Event]:
     """Start writing the Summary in the background. The Agent owns the task: it outlives this request (Q16)."""
-    session, name = agent.scope.session, agent.scope.name
-    view = session.model_messages()
-    snapshot = snapshot_boundary(view)
-    if snapshot <= 0:
-        return []
-    main, schemas = agent.main_request()
-    try:
-        dispatched = await _dispatch_summary(agent, deferrable=True, background=True)
-    except NoModelConfiguredError:
-        return []
-    if dispatched is None:
-        return []
-    compact_model = dispatched.model
-    reservation = dispatched.reservation
-    shares = dispatched.shares_for_prefix
-    worker_window = dispatched.worker_window
-    previous = parse_user_messages(view[:snapshot])
-    if not shares and worker_window > 0:
-        instruction = precompute_instruction(local=_is_local_model(agent), carries_previous=previous is not None,
-                                             wrap_user_messages=True)
-        output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
-        available = worker_window - estimate_tokens([main[0]]) - estimate_text(instruction) - output_reserve
-        if adapt_summary_messages(main[1:snapshot + 1], available) is None:
-            if reservation is not None:
-                reservation.release()
-            return []
-    sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
-                      on_change=agent.sidecar_changed, model=str(getattr(compact_model, "name", "") or ""),
-                      prefix_epoch=session.prefix_epoch, prefix_refs=tuple(view[:snapshot]))
-
-    def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
-        agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
-
-    async def write() -> str:
-        async def _call() -> str:
-            text = await run_shards(compact_model, main, schemas, snapshot, cfg, on_usage, shares_server=shares,
-                                    window=worker_window, cold_budget=cfg.summarize_at - estimate_text(system),
-                                    explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
-                                    local=_is_local_model(agent), carries_previous=previous is not None,
-                                    window_matches_lead=shares, sampling=_summary_sampling(compact_model))
-            text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
-            if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
-                sidecar.user_messages_rebuilt = True
-                session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
-            return text
-
-        timeout_s = _effective_summary_timeout_s(compact_model)
-        try:
-            if reservation is not None:
-                async with reservation.hold(shared_with_lead=dispatched.shared_with_lead_ep, background=True):
-                    return await asyncio.wait_for(_call(), timeout=timeout_s)
-            return await asyncio.wait_for(_call(), timeout=timeout_s)
-        except TimeoutError as exc:
-            raise TimeoutError(f"sidecar summary timed out after {timeout_s:g}s") from exc
-        finally:
-            if reservation is not None:
-                reservation.release()
-
-    agent.sidecar = sidecar
-    agent.sidecar_changed(sidecar)
-    sidecar.start(write)
-    if reservation is not None and sidecar.task is not None:
-        sidecar.task.add_done_callback(lambda _t: reservation.release())
-    return [ev.SidecarStarted(snapshot=snapshot, tokens_before=before)]
-
-
-def _header_then_tail(header: dict[str, Any], tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if tail and tail[0].get("role") != "user":
-        return [header, *tail]   # the tail starts with an assistant turn: the header is its own user message
-    if not tail:
-        return [header]
-    # Merge the header into the first user message: two user messages in a row break strict chat templates
-    first = dict(tail[0])
-    text = header["content"].rstrip()
-    content = first.get("content")
-    first["content"] = ([{"type": "text", "text": text}, *content] if isinstance(content, list)
-                        else f"{text}\n\n{content or ''}")
-    return [first, *tail[1:]]
+    return await start_sidecar(
+        agent,
+        cfg,
+        system,
+        before,
+        dispatch_fn=lambda: _dispatch_summary(agent, deferrable=True, background=True),
+        timeout_fn=lambda model, input_tokens: _effective_summary_timeout_s(model, input_tokens=input_tokens),
+        output_path_fn=_output_path_for,
+        sampling_fn=_summary_sampling,
+        is_local_fn=_is_local_model,
+    )
 
 
 async def _swap(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig, sidecar: Sidecar, before: int,
@@ -856,9 +845,10 @@ class CompactionPipeline:
 def _clear_reclamation_floor(cfg: CompactionConfig, window: int) -> int:
     if cfg.clear_at_least > 0:
         return cfg.clear_at_least
+    base_floor = int_constant("COMPACT_CLEAR_MIN_TOKENS")
     if window > 0:
-        return min(max(4_000, window // 10), max(1, cfg.clear_at // 3))
-    return min(4_000, max(1, cfg.clear_at // 3))
+        return min(max(base_floor, window // 10), max(1, cfg.clear_at // 3))
+    return min(base_floor, max(1, cfg.clear_at // 3))
 
 
 def _record_summary_failure(
@@ -901,6 +891,13 @@ class ToolOutputClearer:
         session, usage, name = agent.scope.session, agent.scope.usage, agent.scope.name
         before = p.before
         reason = p.reason
+        is_precompute = cfg.strategy == "precompute"
+        if is_precompute:
+            sc = agent.sidecar
+            if (sc is not None and sc.state in (SidecarState.PENDING, SidecarState.READY)
+                    and not sc.is_stale_for(session.model_messages(), prefix_epoch=session.prefix_epoch)):
+                # Never clear tool outputs underneath a valid in-flight or ready Sidecar.
+                return
         window = agent.window_tokens()
         min_reclaim = _clear_reclamation_floor(cfg, window)
         high_watermark = min(cfg.summarize_at, int(window * 0.75)) if window > 0 else cfg.summarize_at
@@ -914,7 +911,11 @@ class ToolOutputClearer:
             session_path=_session_path_str(agent),
             lazy_spill=_lazy_spill_for(agent),
         )
-        if not cleared:   # 沒有可清的舊輸出：若已高於 75% 水位則直接升級摘要，否則不動作
+        if not cleared:   # 沒有可清的舊輸出：sync 模式下高於 75% 水位則升級摘要；precompute 模式交給 Sidecar
+            if is_precompute:
+                if before < cfg.precompute_at:
+                    p.done = True
+                return
             if window > 0 and before >= high_watermark:
                 p.escalate = True
                 return
@@ -924,7 +925,12 @@ class ToolOutputClearer:
         est_after_msgs = estimate_tokens(candidate)
         reclaimed = max(0, est_before_msgs - est_after_msgs)
         est_post_clear = max(0, before - reclaimed)
-        if reclaimed < min_reclaim or est_post_clear >= high_watermark:
+        if is_precompute:
+            if reclaimed < min_reclaim:
+                if before < cfg.precompute_at:
+                    p.done = True
+                return
+        elif reclaimed < min_reclaim or est_post_clear >= high_watermark:
             # 省下的 token 不足或清除後仍高於 75%／summarize_at：不破壞前綴快取，同一輪立即升級為摘要
             p.escalate = True
             return
@@ -953,6 +959,12 @@ class ToolOutputClearer:
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
         tokens.low_yield_clears = 0
+        if is_precompute:
+            if after < cfg.precompute_at:
+                p.done = True
+                return
+            p.before = after
+            return
         if after < high_watermark:
             p.done = True
             return
@@ -970,57 +982,14 @@ class SidecarSummarizer:
         return True   # every pass: a Sidecar that finished in the background is announced even when nothing else happens
 
     async def run(self, p: Pass, env: Env) -> AsyncIterator[ev.Event]:
-        agent, cfg, before = env.agent, p.cfg, p.before
-        session = agent.scope.session
-        for e in _sidecar_news(agent):
+        async for e in run_sidecar_stage(
+            p,
+            env.agent,
+            env.tokens.sidecar_breaker,
+            start_fn=_start_sidecar,
+            swap_fn=lambda sc: _swap(env.agent, env.tokens, env.prompt, p.cfg, sc, p.before, p.reason),
+        ):
             yield e
-        view: list[dict[str, object]] | None = None
-        sidecar = agent.sidecar
-        if sidecar is not None and sidecar.state in (SidecarState.PENDING, SidecarState.READY):
-            view = session.model_messages()
-            if sidecar.is_stale_for(view, prefix_epoch=session.prefix_epoch):
-                agent.discard_sidecar("conversation changed")
-                sidecar = None
-        if not p.forced and not p.escalate:
-            if before < cfg.precompute_at:
-                p.done = True
-                return
-            if before < cfg.summarize_at:
-                if agent.sidecar is None or agent.sidecar.state is SidecarState.DISCARDED:
-                    for e in await _start_sidecar(agent, cfg, p.system, before):
-                        yield e
-                p.done = True
-                return
-        reason = p.reason
-        sidecar = agent.sidecar
-        if sidecar is not None and reason == "manual" and p.extra:   # Q21: extra instructions need a request of their own
-            agent.discard_sidecar("/compact with extra instructions")
-            sidecar = None
-        if sidecar is not None and sidecar.pending:
-            if not p.forced and sidecar.task is not None:   # Q16: wait for it; Esc ends the turn, not the Sidecar
-                yield ev.SidecarWaiting(tokens_before=before)
-                await asyncio.wait([sidecar.task])
-                for e in _sidecar_news(agent):
-                    yield e
-                sidecar = sidecar if agent.sidecar is sidecar else None
-                view = None
-            else:
-                agent.discard_sidecar(f"{reason} compaction does not wait for it")
-                sidecar = None
-        if sidecar is not None and sidecar.state is SidecarState.READY:
-            if view is None:
-                view = session.model_messages()
-            current_hash = (
-                sidecar.prefix_hash
-                if not sidecar.is_stale_for(view, prefix_epoch=session.prefix_epoch)
-                else ""
-            )
-            if sidecar.usable_for(current_hash, text_hash(agent.system_prompt_without_mode())):
-                async for e in _swap(agent, env.tokens, env.prompt, cfg, sidecar, before, reason):
-                    yield e
-                p.done = True
-                return
-        agent.discard_sidecar("failed, stale or changed" if sidecar is not None else "none ready")
 
 
 @dataclass(frozen=True)
@@ -1096,8 +1065,8 @@ def _prepare_summary_inputs(
     else:
         to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
     # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
-    floor = _header_then_tail(_recovery_header(agent, "", originals, tail, cut_idx, prompt, cfg,
-                                               overflow=overflow, nine=nine, rehydrated=""), tail)
+    floor = header_then_tail(_recovery_header(agent, "", originals, tail, cut_idx, prompt, cfg,
+                                              overflow=overflow, nine=nine, rehydrated=""), tail)
     if _shorter(agent, floor)[0] is None:
         return None
     # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
@@ -1350,24 +1319,51 @@ class LLMSummarizer:
             ):
                 yield ev_item
             return
-        cached_rehydration = await _compute_rehydration(agent, originals, inputs.tail, cfg, overflow=overflow)
-        shortened, trunc_note = _build_shortened_compacted(
+        inflated = _check_base_inflation(
             agent, text, originals, inputs.tail, inputs.cut_idx, prompt, cfg,
-            overflow=overflow, nine=self.nine, rehydration=cached_rehydration,
+            before=before, overflow=overflow, nine=self.nine,
         )
-        if trunc_note:
-            detail = f"{detail}；{trunc_note}" if detail else trunc_note
-        if shortened is None:
-            # 沒變短：非手動門檻壓縮計入連續失敗斷路器，避免重複產出膨脹摘要
-            for ev_item in _record_summary_failure(
-                agent, tokens, cfg, p=p, before=before, shown_before=shown_before,
-                detail=_NOT_SHORTER["summary"],
-            ):
-                yield ev_item
-            return
-        agent.refresh_system_prompt()
-        candidate_after = estimate_tokens([{"role": "system", "content": agent.system_prompt()}]) + estimate_tokens(shortened)
-        if not overflow and candidate_after >= before:
+        shortened: list[dict[str, Any]] | None = None
+        trunc_note = ""
+        if not inflated:
+            cached_rehydration = await _compute_rehydration(agent, originals, inputs.tail, cfg, overflow=overflow)
+            shortened, trunc_note = _build_shortened_compacted(
+                agent, text, originals, inputs.tail, inputs.cut_idx, prompt, cfg,
+                overflow=overflow, nine=self.nine, rehydration=cached_rehydration,
+            )
+            if trunc_note:
+                detail = f"{detail}；{trunc_note}" if detail else trunc_note
+        if not inflated and shortened is not None:
+            agent.refresh_system_prompt()
+            candidate_after = estimate_tokens([{"role": "system", "content": agent.system_prompt()}]) + estimate_tokens(shortened)
+            if not overflow and candidate_after >= before:
+                inflated = True
+        if inflated or shortened is None:
+            # 摘要膨脹：中止換手（不寫入膨脹摘要），改退回截短 + Context Pointer 備援並計入失敗斷路器
+            fallback_msgs, fallback_note = _fallback_truncate_with_pointers(
+                agent, originals, cfg, before=before, overflow=overflow,
+            )
+            if fallback_msgs is not None:
+                tokens.low_yield_clears = 0
+                notices: list[ev.Event] = []
+                if not p.forced:
+                    tokens.summary_failures += 1
+                    if tokens.summary_failures >= MAX_CONSECUTIVE_SUMMARY_FAILURES:
+                        tokens.auto_compact_disabled = True
+                        notices.append(ev.Notice(
+                            text=f"自動摘要壓縮連續失敗 {tokens.summary_failures} 次，本次請求已暫停自動壓縮；"
+                                 "可修復摘要模型或手動執行 /compact。"
+                        ))
+                session.replace(fallback_msgs)
+                agent.refresh_system_prompt()
+                tokens.reset()
+                after = tokens.current(agent.system_prompt(), session.model_messages())
+                tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
+                usage.set_context_tokens(after)
+                for n in notices:
+                    yield n
+                yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=fallback_note)
+                return
             for ev_item in _record_summary_failure(
                 agent, tokens, cfg, p=p, before=before, shown_before=shown_before,
                 detail=_NOT_SHORTER["summary"],
@@ -1448,6 +1444,7 @@ async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
         tokens.auto_compact_disabled = False
         tokens.refill_thrash_streak = 0
         tokens.compaction_thrash_stop = None
+        tokens.sidecar_breaker.reset()
         if extra and agent.sidecar is not None:
             agent.discard_sidecar("/compact with extra instructions")
     cfg = agent.effective_compaction()

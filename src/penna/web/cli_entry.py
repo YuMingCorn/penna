@@ -12,6 +12,7 @@ from pathlib import Path
 
 import uvicorn
 
+from penna.web.projects import ProjectRegistry, is_forbidden_project_root
 from penna.web.security import is_allowed_host
 from penna.web.server import create_app
 
@@ -76,11 +77,26 @@ def run_web_cli(argv: Sequence[str] | None = None) -> int:
         return 2
 
     url = f"http://{host}:{port}"
-    sys.stdout.write(f"Penna Web UI running at {url} (project: {workdir})\n")
+    app = create_app(initial_workdir=workdir)
+    if is_forbidden_project_root(workdir):
+        raw_reg = app.state.registry
+        saved_count = len(raw_reg.list_projects()) if isinstance(raw_reg, ProjectRegistry) else 0
+        if saved_count > 0:
+            sys.stdout.write(
+                f"Penna Web UI running at {url} "
+                f"(launch directory {workdir} is a root/home directory and was not registered; "
+                f"loaded {saved_count} saved project(s))\n"
+            )
+        else:
+            sys.stdout.write(
+                f"Penna Web UI running at {url} "
+                f"(zero-project mode: launch directory {workdir} is a root/home directory and was not "
+                "auto-selected; pick a project folder in the browser)\n"
+            )
+    else:
+        sys.stdout.write(f"Penna Web UI running at {url} (project: {workdir})\n")
     sys.stdout.write("Press Ctrl+C to stop.\n")
     sys.stdout.flush()
-
-    app = create_app(initial_workdir=workdir)
     if not ns.no_browser:
         _open_browser_soon(url)
 
@@ -90,7 +106,7 @@ def run_web_cli(argv: Sequence[str] | None = None) -> int:
         port=port,
         log_level="warning",
         access_log=False,
-        ws="websockets",
+        ws="websockets-sansio",
     )
     server = uvicorn.Server(config)
     try:

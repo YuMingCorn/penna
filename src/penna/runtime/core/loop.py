@@ -1240,31 +1240,38 @@ class TurnRunner:
         if turn.executor.loop_break_stop is not None:   # 每個呼叫都已有對應的 tool 訊息，這時才停
             self.loop_break_stop = turn.executor.loop_break_stop
 
-    def _tool_message(self, c: ToolCallState) -> dict[str, Any]:
+    def _tool_message(self, c: ToolCallState) -> dict[str, object]:
         result = c.result
         if result is None:
             raise RuntimeError(f"tool call {c.id} has no result")
         if not result.images:
-            return {"role": "tool", "tool_call_id": c.id, "content": result.content}
-        # 帶圖片的結果：文字摘要在前、圖片在後；各 provider 再轉成自己的格式（OpenAI 相容端點會把圖片移到合成的 user 訊息）
-        parts: list[dict[str, Any]] = [{"type": "text", "text": result.content}]
-        if self.session.persist:
-            for image in result.images:
-                try:
-                    ref = store_image_attachment(
-                        image,
-                        session_id=self.session.id,
-                        attachments_dir=self.session.layout.attachments_dir,
-                    )
-                except OSError:
-                    ref = None
-                if ref is not None:
-                    parts.append(ref.to_block())
-                else:
-                    parts.append({"type": "image_url", "image_url": {"url": image.data_url()}})
+            msg: dict[str, object] = {"role": "tool", "tool_call_id": c.id, "content": result.content}
         else:
-            parts += [{"type": "image_url", "image_url": {"url": image.data_url()}} for image in result.images]
-        return {"role": "tool", "tool_call_id": c.id, "content": parts}
+            parts: list[dict[str, object]] = [{"type": "text", "text": result.content}]
+            if self.session.persist:
+                for image in result.images:
+                    try:
+                        ref = store_image_attachment(
+                            image,
+                            session_id=self.session.id,
+                            attachments_dir=self.session.layout.attachments_dir,
+                        )
+                    except OSError:
+                        ref = None
+                    if ref is not None:
+                        parts.append(ref.to_block())
+                    else:
+                        parts.append({"type": "image_url", "image_url": {"url": image.data_url()}})
+            else:
+                parts += [{"type": "image_url", "image_url": {"url": image.data_url()}} for image in result.images]
+            msg = {"role": "tool", "tool_call_id": c.id, "content": parts}
+        if result.is_error:
+            msg["_is_error"] = True
+        if result.exit_code is not None:
+            msg["_exit_code"] = result.exit_code
+        if result.output_path:
+            msg["_output_path"] = result.output_path
+        return msg
 
     def finalize(self, terminal: ev.Terminal) -> ev.Done:
         if isinstance(terminal, ev.TerminalError):

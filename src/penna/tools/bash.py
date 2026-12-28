@@ -538,8 +538,10 @@ class JobManager:
 
 _LONG_SLEEP = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)")
 _LONG_SLEEP_SECONDS = 30
-_BACKGROUND_HINT = ("Hint: for a command that may run long, use run_in_background=true and check the job with "
-                    "BashOutput(job_id=...) instead of waiting.")
+_BACKGROUND_HINT = (
+    "Hint: for a command that may run long, use run_in_background=true (notified on exit) "
+    "or Monitor for live stdout events instead of waiting."
+)
 _REMOTE_BG_UNSUPPORTED = (
     "Error: Background shell jobs are not supported on remote SSH targets in v1 (ADR 0011)."
 )
@@ -553,8 +555,8 @@ async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     m = _LONG_SLEEP.match(str(args.get("command", "")))
     if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background") and ctx.remote is None:
         out.content += (f"\n(Note: `sleep {m.group(1)}` blocks this call. To wait for something, start it with "
-                        "run_in_background=true and poll it with BashOutput(job_id=...); you are also notified when "
-                        "a background job finishes.)")
+                        "run_in_background=true (you will be notified when it finishes) or use Monitor for live "
+                        "stdout events; BashOutput is for one-off snapshots only.)")
     return out
 
 
@@ -702,8 +704,11 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             job = await _start_job(command, ctx, sandbox_policy=policy)
         except JobLimitError as e:
             return ToolOutput(f"Error: {e}", True)
-        return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
-                          f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
+        return ToolOutput(
+            f"Started background job {job.id}. You will be notified when it finishes. "
+            f'Use Monitor(job_id="{job.id}", description=...) for live stdout events; '
+            "BashOutput is for one-off on-demand snapshots only."
+        )
     timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
     proc, tree = await spawn_sandboxed_shell(command, ctx.workdir, env=ctx.child_env.environ_without_secrets(),
                                              policy=policy)
@@ -718,7 +723,7 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                               "before the timeout. A program that writes to a pipe may keep its output in a buffer "
                               "until it exits, or the command may still have been reading a large file or "
                               "directory tree. Limit the work (head, tail, or rg with a pattern and a path), or use "
-                              "run_in_background=true and check the job with BashOutput.", True)
+                              "run_in_background=true (notified on exit) or Monitor for live stdout events.", True)
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
                           f"Output before the timeout:\n{output}\n{_BACKGROUND_HINT}", True)
     text = output or (f"(binary output: stripped {nul_count} NUL byte(s))" if nul_count else "(no output)")
@@ -790,8 +795,9 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
                   "run_in_background": bg_schema,
                   "unsandboxed": {"type": "boolean", "description": "Run outside OS sandbox (requires approval)."}}, ["command"]),
              _bash, kind="bash", timeout_s=bash_tool_timeout),
-        Tool("BashOutput", "Read new output (stdout and stderr) from a background job started with Bash "
-                           "run_in_background, or from a Monitor.",
+        Tool("BashOutput", "Read a one-off on-demand snapshot of new output (stdout and stderr) from a background "
+                           "job started with Bash run_in_background or from a Monitor. Never call BashOutput in a "
+                           "polling loop; background jobs notify on exit and Monitor streams stdout events.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,

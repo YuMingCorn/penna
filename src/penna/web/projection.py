@@ -485,6 +485,15 @@ def project_messages_for_web(
             item["toolCallId"] = str(msg.get("tool_call_id") or "")
             if msg.get("name"):
                 item["toolName"] = str(msg.get("name"))
+            raw_is_error = msg.get("_is_error") if "_is_error" in msg else msg.get("is_error")
+            if raw_is_error is True:
+                item["isError"] = True
+            raw_exit_code = msg.get("_exit_code") if "_exit_code" in msg else msg.get("exit_code")
+            if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
+                item["exitCode"] = raw_exit_code
+            raw_output_path = msg.get("_output_path") if "_output_path" in msg else msg.get("output_path")
+            if isinstance(raw_output_path, str) and raw_output_path:
+                item["outputPath"] = raw_output_path
         projected.append(item)
     return projected
 

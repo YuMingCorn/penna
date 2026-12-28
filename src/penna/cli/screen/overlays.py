@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 
-from penna.cli.screen.controls import HINTS
+from penna.cli.screen.controls import HINTS, composer_bg_ready_hints
 from penna.cli.screen.transcript import (
     Fragments,
     ansi_fragments,
@@ -62,15 +62,32 @@ def activity_fragments(
     interruptible: bool,
     interrupt_hint: str,
 ) -> Fragments:
-    """Build spinner + activity label + elapsed/retry countdown fragments."""
+    """Build spinner + activity label + thinking progress + elapsed/retry countdown fragments."""
     head = f"{frame_at(spec, spin, encoding=encoding)} "
     raw_label = activity.label
-    if not tools and activity.retry_until is None and raw_label.rstrip("…") in ("思考中", "Thinking"):
-        verb = thinking_verb_at(spec, request_started, now)
+    is_thinking = not tools and activity.retry_until is None and raw_label.rstrip("…") in ("思考中", "Thinking")
+    thinking_origin = activity.thinking_started if activity.thinking_started is not None else request_started
+    if is_thinking:
+        verb = thinking_verb_at(spec, thinking_origin, now)
         if verb is not None:
             raw_label = verb
     label = raw_label if raw_label.endswith("…") else f"{raw_label}…"
-    started = tools[-1].started if tools and tools[-1].started is not None else request_started
+    if is_thinking:
+        if activity.thinking_omitted:
+            count_suffix = " 已省略"
+        elif activity.thinking_chars > 0:
+            count_suffix = f" {activity.thinking_chars} 字"
+        else:
+            count_suffix = ""
+    else:
+        count_suffix = ""
+
+    if tools and tools[-1].started is not None:
+        started = tools[-1].started
+    elif activity.thinking_started is not None:
+        started = activity.thinking_started
+    else:
+        started = request_started
     elapsed = fmt_elapsed(now - (started if started is not None else now))
     tail = ""
     if activity.retry_until is not None:
@@ -86,19 +103,29 @@ def activity_fragments(
             tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
         else:
             tiers = (f" ({elapsed})",)
+
+    head_w = get_cwidth(head)
+    count_w = get_cwidth(count_suffix)
     for tail in tiers:
-        if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
+        if head_w + get_cwidth(label) + count_w + get_cwidth(tail) <= width:
             break
     else:
-        room = width - get_cwidth(head) - get_cwidth(tail)
+        room = width - head_w - count_w - get_cwidth(tail)
         if room >= 4:
             label = cut_cells(label, room)
         else:
-            label, tail = cut_cells(label, width - get_cwidth(head)), ""
+            count_suffix = ""
+            room_no_count = width - head_w - get_cwidth(tail)
+            if room_no_count >= 4:
+                label = cut_cells(label, room_no_count)
+            else:
+                label, tail = cut_cells(label, max(0, width - head_w)), ""
+
     t = current_theme()
     shimmer_on = spec.shimmer and not spec.reduced_motion and spec.visual != "minimal"
+    display_label = f"{label}{count_suffix}"
     label_frags = shimmer_fragments(
-        label,
+        display_label,
         spin,
         base_style="",
         peak_style=f"bold fg:{t.accent_soft}",
@@ -317,7 +344,7 @@ def rule_fragments(
         i, n = position
         return [(f"bold fg:{t.status_warn}", f" {scrolled_rule(i, n, width, unseen_output=unseen_output, tally=tally)} ")]
     if pending_approvals > 0:
-        badge = f" ⚠ 待核准 {pending_approvals} 件（清空輸入或按 Alt+A 處理） "
+        badge = f" ⚠ 待核准 {pending_approvals} 件（按 Alt+A 處理） "
         if get_cwidth(badge) > width - 2:
             badge = f" ⚠ 待核准 {pending_approvals} (Alt+A) "
         return [(f"bold fg:{t.status_error}", badge)]
@@ -336,6 +363,7 @@ def hint_fragments(
     empty_input: bool,
     footer_visible_rows: int,
     footer_selectable_rows: int | None = None,
+    background_active_count: int = 0,
 ) -> Fragments:
     """Render the hint/notice line beneath the composer input."""
     t = current_theme()
@@ -347,14 +375,20 @@ def hint_fragments(
     if in_footer:
         hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
     else:
-        hints = HINTS[focus]
         has_selectable = (
             footer_selectable_rows > 0
             if footer_selectable_rows is not None
             else footer_visible_rows > 0
         )
-        if focus == Focus.COMPOSER and empty_input and has_selectable:
-            hints = (*hints, ("↓", " 任務列"))
+        if focus == Focus.COMPOSER and background_active_count > 0:
+            hints = composer_bg_ready_hints(
+                background_active_count,
+                include_footer_hint=empty_input and has_selectable,
+            )
+        else:
+            hints = HINTS[focus]
+            if focus == Focus.COMPOSER and empty_input and has_selectable:
+                hints = (*hints, ("↓", " 任務列"))
     for idx, (key, desc) in enumerate(hints):
         if idx:
             frags.append(("dim", " · "))
