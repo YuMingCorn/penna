@@ -212,6 +212,7 @@ def context_pointer(
     *,
     kind: str = "tool_output",
     lines: str = "",
+    pages: str = "",
     bytes_count: int = 0,
     messages: str = "",
     preview: str = "",
@@ -223,11 +224,18 @@ def context_pointer(
     attrs.append(f'kind="{kind}"')
     if lines:
         attrs.append(f'lines="{lines}"')
+    if pages:
+        attrs.append(f'pages="{pages}"')
     if bytes_count > 0:
         attrs.append(f'bytes="{bytes_count}"')
     if messages:
         attrs.append(f'messages="{messages}"')
-    hint = "Use Read(offset, limit) or Grep on path to inspect." if path else "Original content omitted from context."
+    if path and pages:
+        hint = f'Use Read(pages="{pages}", offset, limit) or Grep on path to inspect.'
+    elif path:
+        hint = "Use Read(offset, limit) or Grep on path to inspect."
+    else:
+        hint = "Original content omitted from context."
     body = f"{preview}\n{hint}" if preview else hint
     return f"<context-pointer {' '.join(attrs)}>\n{body}\n</context-pointer>"
 
@@ -353,14 +361,16 @@ def read_cleared_placeholder(
     limit = int_constant("COMPACT_READ_DIGEST_CHARS")
     bounds = read_row_bounds(content, need_first_text=not brief)
     file_path = str(args.get("file_path") or "?")
+    raw_pages = args.get("pages")
+    pages = raw_pages.strip() if isinstance(raw_pages, str) else ""
     if bounds is not None:
         first_num, last_num, first_raw = bounds
         span_nums = f"{first_num}-{last_num}"
-        span = f"lines {span_nums}"
+        span = f"pages={pages} lines {span_nums}" if pages else f"lines {span_nums}"
         first = bounded_digest(first_raw, limit) if (not brief and first_raw) else ""
     else:
         span_nums = ""
-        span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
+        span = f"pages={pages}" if pages else f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
         first = bounded_digest(content, limit) if not brief else ""
     digest = f"{file_path} {span}"
     if not brief:
@@ -373,6 +383,7 @@ def read_cleared_placeholder(
             file_path,
             kind="file_read",
             lines=span_nums,
+            pages=pages,
             bytes_count=byte_len,
             preview="" if brief else digest[:limit],
         )

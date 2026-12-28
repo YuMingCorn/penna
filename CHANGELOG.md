@@ -7,6 +7,30 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-28
+
+### Added
+
+- Plugin and marketplace update flows across CLI, TUI, and Web Studio (`/plugin update [<prefix>|--all] [--scope user|project] [--source <source>]` with alias `upgrade`, `penna plugin update`, and marketplace `update`/`refresh`), `NEW_SESSION_NOTICE` reminders on plugin mutations, and Web Studio session wiring for approved plugin hooks and MCP servers.
+- Session WAL `permission_mode` replay and Workspace Trust downgrade detection (`src/penna/context/session_mode.py`) with a TUI downgrade notice and Web `TrustDowngradeBanner`.
+- Anchored incremental compaction convergence for `SidecarSummarizer` with circuit breaker protection, slot gating, `COMPACT_CLEAR_MIN_TOKENS` (`16_000`), and tuned defaults (`COMPACT_SOFT_RATIO` `0.55`, `COMPACT_PRECOMPUTE_RATIO` `0.82`).
+- Web Studio UX upgrades: read-only tool group folding, SI token formatting, wider chat layout, structured `statusNotice` pills (`interrupted`, `error`, `crashed`) that hide raw LLM stop instructions, `MemoryPanel` search/filter with selection retention, and TUI `MemoryPanel` visible-range indicator (`第 X–Y / N 筆`).
+- Scale, model, and document resilience: `src/penna/context/memory/budgets.py` with adaptive water-filling across up to 40 topics and `omitted_topics` consolidation cooldown gating; `Endpoint` EWMA latency estimation and `ModelPool` speed-aware Tier-1 routing; strict finite and bounded model parameter validation (`parse_sampling`, `parse_limit`, `parse_timeout`, `parse_context_tokens`, `sanitize_extra_body`) with `repetition_penalty` upper bound `10.0`; `.docs` DOCX fallback, `%PDF-` binary magic detection, bounded default 20-page PDF reads with `pages=` continuation hints, oversized single-line `Read` truncation notices, and runtime HTTP 400 overflow context-limit calibration (`parse_overflow_context_limit`, `clamp_summary_budget`).
+
+### Changed
+
+- System prompt and `Bash`/`BashOutput` tool guidance direct event-driven waiting to `Bash(run_in_background=true)` and `Monitor` (`BashOutput` is a one-off snapshot only).
+- Merged TUI live thinking progress into the activity bar and deduplicated the done summary.
+- Disabled Web `FilesView` editing and saving (with a backend >2 MiB empty-SHA guard) for oversized, truncated, or binary files, and offloaded Web memory store routes via `asyncio.to_thread`.
+- Treated HTTP `422` alongside `400` for rejected-parameter drop retries, invalidated `slots_cache` on endpoint semaphore shrinks, blocked `SlotReservation.hold()` re-entry after release, and enforced `allow_nan=False` when saving `settings.json`.
+- Tightened architecture baseline ceilings in `scripts/arch_baseline.json`.
+
+### Fixed
+
+- Degraded gracefully to a zero-project state when `penna web` starts from a home or root directory.
+- Resolved Round 3 and Round 4 Web, TUI, and plugin dogfooding issues: first-message WebSocket race, background subagent eviction during live Web views (`pause_eviction=True`), 600px narrow-viewport `PluginsPanel` topbar/card wrapping and localized restart banner, deduplicated concise plugin-update toasts, sidebar chat jump, silent `/clear`, badge contrast, and preserved background approvals and composer focus across turns.
+- Fixed compaction and memory safety defects: `_check_base_inflation` on untruncated tails, `SlotReservation` cleanup on dispatch or extract cancellation, immediate propagation of non-retryable 4xx/overflow errors in sidecar shards, small-window (2K/4K/8K) cooldown clamping and proportional budget scaling, and accurate path-only memory recall tracking.
+
 ## [0.12.1] - 2026-12-28
 
 ### Added

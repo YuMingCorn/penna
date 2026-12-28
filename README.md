@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime. It includes a FIFO Turn Queue, Background Jobs and Session Tasks panels and APIs, streaming GFM rendering, slash commands, live skills hot-reload, and optional two-stage `PermissionClassifier` routing.
+`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime. It degrades gracefully to a zero-project state when launched from a home or root directory, wires approved plugin hooks and MCP servers into sessions, and includes a FIFO Turn Queue, Background Jobs and Session Tasks panels and APIs, streaming GFM rendering, read-only tool group folding, a Trust Downgrade banner, >2 MB read-only file protection, `MemoryPanel` search/filter, slash commands, live skills hot-reload, and optional two-stage `PermissionClassifier` routing.
 
 ### Headless pipes
 
@@ -134,7 +134,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 |---|---|
 | `penna setup` | Create `~/.penna/settings.json` and `~/.penna/.env`. |
 | `penna config [list\|get\|set\|reset]` | Read or edit layered settings (`user`, `project`, `local`). |
-| `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias `plugins`). |
+| `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias `plugins`; `update` alias `upgrade`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, diagnose cache misses, diff, replay, and export recorded traces. |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |

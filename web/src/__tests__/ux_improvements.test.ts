@@ -13,6 +13,7 @@ import {
 } from "../components/chat/TranscriptSteps";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { SubagentsPanel, isActiveSubagentStatus } from "../components/SubagentsPanel";
+import { pushToastItem, type ToastItem } from "../hooks/useSessionState";
 import type { SessionLedgerEntry } from "../state/ledger";
 import type { SubagentRow, WebMessage, WebToolCall } from "../types";
 import { formatTokensExact, formatTokensSI } from "../utils/format";
@@ -459,5 +460,86 @@ describe("F5: collapsed read/search exploration groups", () => {
     );
     expect(liveOkHtml).toContain("lucide-circle-check");
     expect(liveOkHtml).not.toContain("lucide-circle-x");
+  });
+});
+
+describe("TranscriptHistory statusNotice indicators", () => {
+  it("renders localized gentle indicators without leaking raw system prompt text", () => {
+    const cases: Array<{ notice: NonNullable<WebMessage["statusNotice"]>; label: string }> = [
+      { notice: "interrupted", label: "已中斷生成" },
+      { notice: "error", label: "生成因錯誤而中止" },
+      { notice: "crashed", label: "前次回應意外中斷" },
+    ];
+
+    for (const { notice, label } of cases) {
+      const messages: WebMessage[] = [
+        { slotId: "u1", role: "user", content: "hello" },
+        { slotId: `a-${notice}`, role: "assistant", content: "", statusNotice: notice },
+      ];
+      const html = renderToStaticMarkup(
+        React.createElement(TranscriptHistory, {
+          messages,
+          modelNode: "test-model",
+          onOpenLightbox: () => {},
+        })
+      );
+      expect(html).toContain(label);
+      expect(html).toContain(`turn-status-notice ${notice}`);
+      expect(html).not.toContain("Request interrupted");
+      expect(html).not.toContain("Response cut off");
+      expect(html).not.toContain("interrupted by user");
+    }
+  });
+
+  it("renders both assistant prose and statusNotice when both are present", () => {
+    const messages: WebMessage[] = [
+      { slotId: "u1", role: "user", content: "explain" },
+      {
+        slotId: "a1",
+        role: "assistant",
+        content: "partial answer",
+        statusNotice: "interrupted",
+      },
+    ];
+    const html = renderToStaticMarkup(
+      React.createElement(TranscriptHistory, {
+        messages,
+        modelNode: "test-model",
+        onOpenLightbox: () => {},
+      })
+    );
+    expect(html).toContain("partial answer");
+    expect(html).toContain("已中斷生成");
+  });
+});
+
+describe("pushToastItem deduplication and stack cap", () => {
+  it("deduplicates identical text+severity toasts and refreshes order with new id", () => {
+    const initial: ToastItem[] = [
+      { id: 1, text: "已更新 foo", isError: false },
+      { id: 2, text: "連線已恢復", isError: false },
+    ];
+    const next = pushToastItem(initial, { id: 3, text: "已更新 foo", isError: false });
+    expect(next).toEqual([
+      { id: 2, text: "連線已恢復", isError: false },
+      { id: 3, text: "已更新 foo", isError: false },
+    ]);
+  });
+
+  it("treats identical text with different severity as distinct and caps the stack", () => {
+    let stack: ToastItem[] = [];
+    stack = pushToastItem(stack, { id: 1, text: "msg", isError: false });
+    stack = pushToastItem(stack, { id: 2, text: "msg", isError: true });
+    expect(stack).toHaveLength(2);
+    expect(stack.map((t) => t.id)).toEqual([1, 2]);
+
+    stack = pushToastItem(stack, { id: 3, text: "third", isError: false });
+    expect(stack).toEqual([
+      { id: 2, text: "msg", isError: true },
+      { id: 3, text: "third", isError: false },
+    ]);
+
+    const capped3 = pushToastItem(stack, { id: 4, text: "fourth", isError: false }, 3);
+    expect(capped3.map((t) => t.id)).toEqual([2, 3, 4]);
   });
 });

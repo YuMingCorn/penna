@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -168,7 +169,7 @@ def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
                 seconds = float(value)
             except ValueError:
                 seconds = 0.0
-            if seconds <= 0:
+            if not math.isfinite(seconds) or seconds <= 0:
                 return [], {}, "--timeout 要填大於 0 的秒數（例如 120）。"
             opts[key] = seconds
     if "api_key" in opts and "api_key_env" in opts:

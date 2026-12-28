@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from penna.config.defaults import CONSTANTS, float_constant, int_constant
-from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
     OccurrencePathResolver,
     RehydrationResult,
     SummaryCut,
+    clamp_summary_budget,
     clear_old_tool_outputs,
     collect_kept,
     compute_rehydration_budget,
@@ -71,19 +71,26 @@ from penna.model.pool import NoModelConfiguredError
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
 from penna.runtime.core.compaction_sidecar import (
+    apply_window_override,
+    compute_summary_budget_limit,
+    effective_window_cap,
     header_then_tail,
+    known_secrets,
+    read_deny_filter,
     resolve_summary_timeout_s,
     run_sidecar_stage,
     shared_with_lead_ep,
+    shrink_messages_for_worker,
     sidecar_news,
     start_sidecar,
+    worker_prompt_budget,
 )
 from penna.runtime.core.executor import workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import spill_ephemeral_output, traced
 from penna.utils import events as ev
 from penna.utils.attachments import extract_text_from_content
-from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
+from penna.utils.redact import redact
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -388,11 +395,12 @@ async def _dispatch_summary(
     background: bool,
     min_context_tokens: int = 0,
     explicit: str = "",
+    effective_window: int = 0,
 ) -> _SummaryDispatch | None:
     """Resolve a summary worker via unified slot-aware dispatch (ADR 0004), with safe fallback for minimal stubs."""
     pool = agent.services.model_pool
     lead = agent.lead_model
-    lead_window = agent.window_tokens()
+    lead_window = effective_window_cap(agent.window_tokens(), effective_window)
     if pool is not None and hasattr(pool, "dispatch_auxiliary"):
         decision = await pool.dispatch_auxiliary(
             "summary",
@@ -403,21 +411,31 @@ async def _dispatch_summary(
         )
         if decision is None:
             return None
-        raw_model = decision.model
-        worker_window = _model_window_tokens(raw_model, fallback=lead_window)
-        shares_srv = pool.shares_server(raw_model, lead) if lead is not None else False
-        window_matches = (worker_window == lead_window) or (worker_window <= 0) or (lead_window <= 0)
-        failover_model = pool.failover(raw_model, role="compact")
-        traced_model = adapt_traced_model(
-            traced(failover_model, agent.scope.session, "compact", agent.scope.name), failover_model
-        )
+        reservation = decision.reservation
+        dispatched_ok = False
+        try:
+            raw_model = decision.model
+            worker_window = _model_window_tokens(raw_model, fallback=lead_window)
+            shares_srv = pool.shares_server(raw_model, lead) if lead is not None else False
+            if effective_window > 0 and shares_srv:
+                worker_window = min(worker_window, effective_window) if worker_window > 0 else effective_window
+            window_matches = (worker_window == lead_window) or (worker_window <= 0) or (lead_window <= 0)
+            failover_model = pool.failover(raw_model, role="compact")
+            traced_model = adapt_traced_model(
+                traced(failover_model, agent.scope.session, "compact", agent.scope.name), failover_model
+            )
+            shared_ep = shared_with_lead_ep(pool, reservation)
+            dispatched_ok = True
+        finally:
+            if not dispatched_ok and reservation is not None:
+                reservation.release()
         return _SummaryDispatch(
             model=traced_model,
-            reservation=decision.reservation,
+            reservation=reservation,
             shares_for_prefix=(shares_srv and window_matches),
             worker_window=worker_window,
             overflowed=decision.overflowed,
-            shared_with_lead_ep=shared_with_lead_ep(pool, decision.reservation),
+            shared_with_lead_ep=shared_ep,
         )
     model = _compact_model(agent)
     return _SummaryDispatch(
@@ -438,31 +456,6 @@ def _rebased(agent: Agent, tokens: Tokens) -> int:
     return tokens.current(agent.system_prompt(), agent.scope.session.model_messages())
 
 
-def _read_deny_filter(agent: Agent) -> Callable[[Path], bool] | None:
-    perms = getattr(agent.services, "permissions", None)
-    factory = getattr(perms, "read_deny_filter", None)
-    if not callable(factory):
-        return None
-    raw = factory(agent.check_scope())
-    if not callable(raw):
-        return None
-    return lambda path: bool(raw(path))
-
-
-def _known_secrets(agent: Agent) -> tuple[str, ...]:
-    secrets: list[str] = []
-    child_env = getattr(agent.services, "child_env", None)
-    if child_env is not None:
-        for cred in getattr(child_env, "credentials", ()) or ():
-            if isinstance(cred, str) and len(cred) >= MIN_LITERAL_SECRET_CHARS:
-                secrets.append(cred)
-    for holder in (getattr(agent, "lead_model", None), getattr(agent.scope, "model", None)):
-        key = getattr(holder, "api_key", None)
-        if isinstance(key, str) and not is_placeholder_api_key(key) and len(key.strip()) >= MIN_LITERAL_SECRET_CHARS:
-            secrets.append(key.strip())
-    return tuple(dict.fromkeys(secrets))
-
-
 async def _compute_rehydration(
     agent: Agent,
     originals: list[dict[str, Any]],
@@ -470,12 +463,14 @@ async def _compute_rehydration(
     cfg: CompactionConfig,
     *,
     overflow: bool,
+    window_override: int = 0,
 ) -> RehydrationResult:
     if getattr(agent, "is_remote", False):
         return RehydrationResult(files=(), total_tokens=0, skipped=())
     before_msgs = estimate_tokens(agent.scope.session.messages)
+    eff_window = window_override if window_override > 0 else agent.window_tokens()
     budget = compute_rehydration_budget(
-        window=agent.window_tokens(),
+        window=eff_window,
         summarize_at=cfg.summarize_at,
         before_msgs=before_msgs,
         overflow=overflow,
@@ -486,17 +481,10 @@ async def _compute_rehydration(
     modified = extract_modified_files(originals, workdir=workdir)
     if not modified:
         return RehydrationResult(files=(), total_tokens=0, skipped=())
-    exclude = extract_tail_file_paths(tail, workdir=workdir)
-    deny_filter = _read_deny_filter(agent)
-    known_secrets = _known_secrets(agent)
     return await asyncio.to_thread(
-        rehydrate_modified_files,
-        modified,
-        workdir,
-        budget_tokens=budget,
-        exclude_paths=exclude,
-        deny_filter=deny_filter,
-        known_secrets=known_secrets,
+        rehydrate_modified_files, modified, workdir,
+        budget_tokens=budget, exclude_paths=extract_tail_file_paths(tail, workdir=workdir),
+        deny_filter=read_deny_filter(agent), known_secrets=known_secrets(agent),
     )
 
 
@@ -663,7 +651,7 @@ def _unchanged(agent: Agent, tokens: Tokens, cfg: CompactionConfig, before: int,
                kind: Literal["summary", "swap"]) -> ev.CompactionDone:
     """The compaction would not make the conversation shorter, so nothing changes. No growth, no retry: the next
     attempt waits until the conversation has grown. The summary request's prompt tokens do not count as the context."""
-    tokens.next_compact_at = max(cfg.summarize_at, _cooldown(before, cfg.summarize_at))
+    tokens.next_compact_at = min(_cooldown(before, cfg.summarize_at), cfg.summarize_at)
     agent.scope.usage.set_context_tokens(shown_before)
     return ev.CompactionDone(kind=kind, tokens_before=before, tokens_after=before, detail=_NOT_SHORTER[kind])
 
@@ -696,7 +684,11 @@ async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str,
     messages, schemas = agent.main_request()
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
     instruction = _summary_request_text(agent, messages[1:], extra, first_kept, kept, nine=nine, tools_listed=True)
-    reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (agent.effective_compaction().user_messages_budget if nine else 0)
+    eff_user_budget = clamp_summary_budget(agent.effective_compaction().user_messages_budget, eff_window)
+    reserve = clamp_summary_budget(
+        int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (eff_user_budget if nine else 0),
+        eff_window,
+    )
     # used 是 Tokens.upper_bound：字元估計的部分已加餘量。伺服器回報的數字已含工具清單，這裡再算一次，偏保守。
     needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + reserve
     if needed > eff_window:
@@ -808,6 +800,7 @@ class Pass:
     extra: str = ""          # the /compact instructions
     escalate: bool = False   # an earlier stage did not bring the size down: the next stage runs whatever its point is
     done: bool = False       # a stage settled the pass: no later stage runs
+    effective_window: int = 0  # ephemeral calibrated window override (0 = use agent.window_tokens())
 
 
 @dataclass(frozen=True)
@@ -898,7 +891,7 @@ class ToolOutputClearer:
                     and not sc.is_stale_for(session.model_messages(), prefix_epoch=session.prefix_epoch)):
                 # Never clear tool outputs underneath a valid in-flight or ready Sidecar.
                 return
-        window = agent.window_tokens()
+        window = p.effective_window if p.effective_window > 0 else agent.window_tokens()
         min_reclaim = _clear_reclamation_floor(cfg, window)
         high_watermark = min(cfg.summarize_at, int(window * 0.75)) if window > 0 else cfg.summarize_at
         candidate = list(session.messages)
@@ -1016,6 +1009,7 @@ def _prepare_summary_inputs(
     nine: bool,
     spill_dir: Path | None,
     session_path: str,
+    effective_window: int = 0,
 ) -> _SummaryInputs | None:
     """Build the kept tail, shrunk summary slice, and cold instruction. Returns None when even an empty summary
     cannot shorten the conversation."""
@@ -1041,12 +1035,15 @@ def _prepare_summary_inputs(
             cut_idx = len(originals) - cut_len
             to_summarize = msgs[:-cut_len]
         tail = _sanitize_tail(agent, raw_tail)
+    # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
+    cut = bool(tail) and cut_len > 0 and cut_len < len(msgs)
+    first_kept, kept = (tail[0], len(tail)) if cut else (None, 0)
+    cold_instruction = _summary_request_text(agent, originals, extra, first_kept, kept,
+                                             nine=nine, tools_listed=False)
     # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送，小視窗依比例縮小上限
-    summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
-    summary_limit = (
-        min(max(256, summary_budget), max(256, cfg.summarize_at // 2))
-        if overflow
-        else max(min(2_000, max(256, cfg.summarize_at // 4)), summary_budget)
+    eff_win = effective_window if effective_window > 0 else agent.window_tokens()
+    summary_limit = compute_summary_budget_limit(
+        cfg, system, cold_instruction, overflow=overflow, nine=nine, eff_win=eff_win
     )
     if cfg.incremental_merge:
         # Derive incremental input from uncleared originals so older tool outputs keep real head+tail content
@@ -1054,12 +1051,12 @@ def _prepare_summary_inputs(
         inc_source = [dict(m) for m in originals[:cut_idx]]
         inc_prior, inc_delta = split_anchored_summary(inc_source)
         if inc_prior and inc_delta:
-            delta_limit = max(
-                min(256, summary_limit),
-                summary_limit - estimate_text(inc_prior),
-            )
-            shrunk_delta = shrink_for_summary(inc_delta, delta_limit, session_path=session_path)
-            to_summarize = [inc_source[0], *shrunk_delta]
+            remaining = summary_limit - estimate_text(inc_prior)
+            if remaining > 0:
+                shrunk_delta = shrink_for_summary(inc_delta, remaining, session_path=session_path)
+                to_summarize = [inc_source[0], *shrunk_delta]
+            else:
+                to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
         else:
             to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
     else:
@@ -1069,11 +1066,6 @@ def _prepare_summary_inputs(
                                               overflow=overflow, nine=nine, rehydrated=""), tail)
     if _shorter(agent, floor)[0] is None:
         return None
-    # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
-    cut = bool(tail) and cut_len > 0 and cut_len < len(msgs)
-    first_kept, kept = (tail[0], len(tail)) if cut else (None, 0)
-    cold_instruction = _summary_request_text(agent, originals, extra, first_kept, kept,
-                                             nine=nine, tools_listed=False)
     return _SummaryInputs(
         originals=originals,
         tail=tail,
@@ -1127,6 +1119,7 @@ async def _execute_summary_call(
     *,
     overflow: bool,
     nine: bool,
+    effective_window: int = 0,
 ) -> tuple[str | None, str]:
     """Run the summary model call with tier1 overflow fallback, carry-forward, and reservation cleanup.
     Returns (text, detail); text is None on a non-overflow failure and detail holds the user-facing error note."""
@@ -1142,14 +1135,11 @@ async def _execute_summary_call(
             instruction = incremental_summary_instruction(prior_summary, extra, kept_note)
     detail = ""
     try:
-        if (dispatched.overflowed or not dispatched.shares_for_prefix) and dispatched.worker_window > 0:
-            output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (cfg.user_messages_budget if nine else 0)
-            available = (
-                dispatched.worker_window
-                - estimate_tokens([{"role": "system", "content": system}])
-                - estimate_text(instruction)
-                - output_reserve
-            )
+        worker_window = dispatched.worker_window
+        eff_user_budget, overhead, available = worker_prompt_budget(
+            cfg, system, instruction, worker_window=worker_window, nine=nine
+        )
+        if (dispatched.overflowed or not dispatched.shares_for_prefix) and worker_window > 0:
             adapted = adapt_summary_messages(to_summarize, available)
             if adapted is not None:
                 to_summarize = adapted
@@ -1158,11 +1148,38 @@ async def _execute_summary_call(
                 if reservation is not None:
                     reservation.release()
                     reservation = None
-                fallback = await _dispatch_summary(agent, deferrable=False, background=False, explicit="tier1")
+                fallback = await _dispatch_summary(
+                    agent, deferrable=False, background=False, explicit="tier1",
+                    effective_window=effective_window,
+                )
                 if fallback is None:
                     raise RuntimeError("tier1 compaction dispatch returned None")
                 dispatched = fallback
                 reservation = fallback.reservation
+                worker_window = dispatched.worker_window
+                eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, worker_window)
+            else:
+                # Pinned small worker cannot fit the prompt: fall back to lead if larger, else shrink to fit.
+                lead_window = effective_window_cap(agent.window_tokens(), effective_window)
+                lead = agent.lead_model
+                if lead is not None and lead_window > worker_window:
+                    pool = agent.services.model_pool
+                    fb_model = pool.failover(lead, role="lead") if pool is not None else lead
+                    if reservation is not None:
+                        reservation.release()
+                        reservation = None
+                    dispatched = _SummaryDispatch(
+                        model=adapt_traced_model(traced(fb_model, session, "compact", name), fb_model),
+                        reservation=None, shares_for_prefix=False, worker_window=lead_window,
+                        overflowed=False, shared_with_lead_ep=False,
+                    )
+                    worker_window = lead_window
+                    eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, worker_window)
+                else:
+                    to_summarize = shrink_messages_for_worker(
+                        to_summarize, worker_window=worker_window, overhead=overhead, available=available,
+                        shrink_fn=shrink_for_summary, fallback_fn=lambda ms: [shorten_message(m, 120) for m in ms[-1:]],
+                    )
         timeout_s = _effective_summary_timeout_s(dispatched.model)
         try:
             if reservation is not None:
@@ -1184,7 +1201,7 @@ async def _execute_summary_call(
                 )
             if nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
                 previous = parse_user_messages(inputs.originals)
-                text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, inputs.originals[:inputs.cut_idx])
+                text, rebuilt = carry_forward(text, previous, eff_user_budget, inputs.originals[:inputs.cut_idx])
                 if rebuilt:   # the reply left out the tag: the code wrote section 6
                     detail = USER_MESSAGES_REBUILT_NOTE
                     session.log("carry_forward_rebuilt", agent=name, snapshot=inputs.cut_idx)
@@ -1198,7 +1215,7 @@ async def _execute_summary_call(
                 return None, f"摘要逾時（{timeout_s:g}s）；對話保持原樣，下次門檻或再執行 /compact 會重試"
             text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
             if nine:
-                text, _ = carry_forward(text, parse_user_messages(inputs.originals), cfg.user_messages_budget,
+                text, _ = carry_forward(text, parse_user_messages(inputs.originals), eff_user_budget,
                                         inputs.originals[:inputs.cut_idx])
             return text, f"摘要逾時（{timeout_s:g}s），已捨棄較早的對話（保留最近 {len(inputs.tail)} 則訊息）"
         except MODEL_CALL_ERRORS as e:
@@ -1208,7 +1225,7 @@ async def _execute_summary_call(
                 return None, f"摘要失敗：{err_name}；對話保持原樣，下次門檻或再執行 /compact 會重試"
             text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
             if nine:   # no summary, but the user's messages do not go with it: the code writes section 6 alone
-                text, _ = carry_forward(text, parse_user_messages(inputs.originals), cfg.user_messages_budget,
+                text, _ = carry_forward(text, parse_user_messages(inputs.originals), eff_user_budget,
                                         inputs.originals[:inputs.cut_idx])
             return text, f"摘要失敗，已捨棄較早的對話（保留最近 {len(inputs.tail)} 則訊息）：{err_name}"
     finally:
@@ -1282,7 +1299,9 @@ class LLMSummarizer:
             lazy_spill=_lazy_spill_for(agent),
         )
         try:
-            dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
+            dispatched = await _dispatch_summary(
+                agent, deferrable=False, background=False, effective_window=p.effective_window
+            )
             if dispatched is None:
                 raise RuntimeError("non-deferrable compaction dispatch returned None")
         except NoModelConfiguredError as e:
@@ -1297,6 +1316,7 @@ class LLMSummarizer:
             inputs = _prepare_summary_inputs(
                 agent, originals, msgs, prompt, system, extra, cfg,
                 overflow=overflow, nine=self.nine, spill_dir=spill_dir, session_path=session_path,
+                effective_window=p.effective_window,
             )
             if inputs is None:
                 for evt in _record_summary_failure(
@@ -1310,7 +1330,7 @@ class LLMSummarizer:
                 dispatched.reservation.release()
         text, detail = await _execute_summary_call(
             agent, tokens, dispatched, inputs, system, extra, cfg,
-            overflow=overflow, nine=self.nine,
+            overflow=overflow, nine=self.nine, effective_window=p.effective_window,
         )
         if text is None:
             for ev_item in _record_summary_failure(
@@ -1326,7 +1346,9 @@ class LLMSummarizer:
         shortened: list[dict[str, Any]] | None = None
         trunc_note = ""
         if not inflated:
-            cached_rehydration = await _compute_rehydration(agent, originals, inputs.tail, cfg, overflow=overflow)
+            cached_rehydration = await _compute_rehydration(
+                agent, originals, inputs.tail, cfg, overflow=overflow, window_override=p.effective_window,
+            )
             shortened, trunc_note = _build_shortened_compacted(
                 agent, text, originals, inputs.tail, inputs.cut_idx, prompt, cfg,
                 overflow=overflow, nine=self.nine, rehydration=cached_rehydration,
@@ -1358,7 +1380,7 @@ class LLMSummarizer:
                 agent.refresh_system_prompt()
                 tokens.reset()
                 after = tokens.current(agent.system_prompt(), session.model_messages())
-                tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
+                tokens.next_compact_at = min(_cooldown(after, cfg.summarize_at), cfg.summarize_at)
                 usage.set_context_tokens(after)
                 for n in notices:
                     yield n
@@ -1376,7 +1398,7 @@ class LLMSummarizer:
         tokens.auto_compact_disabled = False
         tokens.reset()
         after = tokens.current(agent.system_prompt(), session.model_messages())
-        tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
+        tokens.next_compact_at = min(_cooldown(after, cfg.summarize_at), cfg.summarize_at)
         usage.set_context_tokens(after)
         _update_refill_thrash(
             tokens, forced=p.forced, originals=originals, shortened=shortened, system=system, before=before,
@@ -1393,7 +1415,8 @@ STRATEGIES: dict[str, CompactionPipeline] = {
 
 
 async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
-                          force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
+                          force_reason: str | None = None, extra: str = "", *,
+                          effective_window_override: int | None = None) -> AsyncIterator[ev.Event]:
     """依門檻（或 force_reason="overflow" 時強制）壓縮。產生 Compaction 事件。
 
     before_compact／after_compact hook 在這裡跑，每次壓縮各一次（只有主 agent；trigger：手動 /compact 是 manual，其餘是 auto）：
@@ -1401,7 +1424,10 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
     after 在整段做完後跑，帶最前面的 tokens_before 與最後的 tokens_after。門檻沒到、什麼都沒做的那一趟不觸發。
     「沒變短」與摘要失敗但對話保持原樣也算做完（tokens_after 等於 tokens_before）；被取消的壓縮沒有 after。"""
     if not agent.scope.is_lead:
-        async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
+        async for e in _compact_pass(
+            agent, tokens, prompt, force_reason, extra,
+            effective_window_override=effective_window_override,
+        ):
             yield e
         return
     hooks = agent.services.hooks
@@ -1409,7 +1435,10 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
     trigger = "manual" if force_reason == "manual" else "auto"
     first_before: int | None = None
     last_after: int | None = None
-    async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
+    async for e in _compact_pass(
+        agent, tokens, prompt, force_reason, extra,
+        effective_window_override=effective_window_override,
+    ):
         yield e
         if isinstance(e, ev.CompactionStarted) and first_before is None:
             first_before = e.tokens_before
@@ -1434,7 +1463,8 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
 
 
 async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
-                        force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
+                        force_reason: str | None = None, extra: str = "", *,
+                        effective_window_override: int | None = None) -> AsyncIterator[ev.Event]:
     if force_reason is None and tokens.auto_compact_disabled:
         return
     if not agent.scope.session.messages and agent.sidecar is not None:
@@ -1447,11 +1477,13 @@ async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
         tokens.sidecar_breaker.reset()
         if extra and agent.sidecar is not None:
             agent.discard_sidecar("/compact with extra instructions")
-    cfg = agent.effective_compaction()
+    cfg, eff_window = apply_window_override(
+        agent.effective_compaction(), agent.window_tokens(), effective_window_override
+    )
     system = agent.system_prompt()
     p = Pass(before=tokens.current(system, agent.scope.session.model_messages()), cfg=cfg, system=system,
              reason=force_reason or "threshold", forced=bool(force_reason), cooldown=tokens.next_compact_at,
-             shown_before=agent.scope.usage.last_prompt_tokens, extra=extra)
+             shown_before=agent.scope.usage.last_prompt_tokens, extra=extra, effective_window=eff_window)
     async for e in STRATEGIES[cfg.strategy].run(p, Env(agent, tokens, prompt)):
         yield e
 

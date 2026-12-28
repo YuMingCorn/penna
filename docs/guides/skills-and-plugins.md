@@ -117,7 +117,10 @@ Run these actions inside the TUI with `/plugins` (alias `/plugin`) or from the s
 
 - `list` and `reload` list discovered packs, notices, and trust status.
 - `add <source>` and `install <source>` install a pack from a Git URL, local directory, or `<plugin>@<marketplace>`.
+- `update [<prefix>|--all] [--scope user|project] [--source <source>]` updates installed packs (alias `upgrade`).
 - `remove <name>` removes a user-installed pack.
 - `enable <name>` and `disable <name>` toggle a pack without deleting its files.
 - `trust <prefix>` and `untrust <prefix>` approve or revoke executable hooks and MCP servers for `<prefix>`.
-- `marketplace [list|add|remove|update]` manages cached plugin marketplaces.
+- `marketplace [list|add|remove|update]` manages cached plugin marketplaces (`update` alias `refresh`).
+
+Install, remove, and update actions emit a new-session notice (`NEW_SESSION_NOTICE`) reminding you to start a new session so updated assets apply. In Web Studio, `PluginsPanel` exposes the same update actions and wires approved plugin hooks and MCP servers into new sessions.

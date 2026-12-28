@@ -311,7 +311,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
           optional=True, group="model"),
     _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
-          max_value=5.0, optional=True, group="model"),
+          max_value=10.0, optional=True, group="model"),
     _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True, group="model"),
     _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True, group="model"),
     _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True, group="model"),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -17,7 +18,12 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-from penna.context.compact import estimate_text, estimate_tokens, is_context_overflow
+from penna.context.compact import (
+    estimate_text,
+    estimate_tokens,
+    is_context_overflow,
+    parse_overflow_context_limit,
+)
 from penna.context.memory.store import (
     display_path,
     render_selected_memories,
@@ -195,10 +201,11 @@ def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, lis
     def _included(m: MemoryHeader) -> bool:
         path = display_path(by_scope[m.scope], m.rel)
         escaped = path.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
-        return path in block or escaped in block
+        pattern = rf'<memory\s+scope="{re.escape(m.scope)}"[^>]*\bpath="{re.escape(escaped)}"[^>]*>'
+        return re.search(pattern, block) is not None
 
     rendered = [m for m in readable if _included(m)]
-    return block, rendered or readable
+    return block, rendered
 
 
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
@@ -236,10 +243,17 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
                 if hasattr(pool, "dispatch_auxiliary"):
                     decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=True)
                     if decision is not None:
-                        model = pool.failover(decision.model, role="classifier")
                         reservation = decision.reservation
-                        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-                        shared_ep = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
+                        wrapped_ok = False
+                        try:
+                            model = pool.failover(decision.model, role="classifier")
+                            lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
+                            shared_ep = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
+                            wrapped_ok = True
+                        finally:
+                            if not wrapped_ok and reservation is not None:
+                                reservation.release()
+                                reservation = None
                 else:
                     model = pool.failover(pool.for_role("classifier"), role="classifier")
             except NoModelConfiguredError:
@@ -272,8 +286,10 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
         return "", []
     by_scope = {s.scope: s for s in project.memory_stores}
     block, rendered = await asyncio.to_thread(_render_memories, picked, project.memory_stores)
-    if not block or not rendered:
+    if not block:
         return "", []
+    if not rendered:
+        return block, []
     for m in rendered:
         injected.add((m.scope, m.rel))
     agent.scope.usage.count("memories_selected", len(rendered))
@@ -474,6 +490,7 @@ class ModelTurn:
     started: float
     usage_at_turn_start: tuple[int, int]
     messages_sent_count: int = 0
+    sent_tokens: int = 0
     text: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
     calls: dict[int, ToolCallState] = field(default_factory=dict)
@@ -530,6 +547,7 @@ class TurnRunner:
         self.turns = 0
         self.final_text = ""
         self.overflow_retried = False
+        self.effective_window_override: int | None = None
         self.repetition_rescues = 0
         self.thinking_runaways = 0
         self.stop_continuations = 0
@@ -824,7 +842,13 @@ class TurnRunner:
         first_before = last_after = 0
         last_kind = ""
         saw_done = False
-        async for e in compact_context(self.agent, self.tokens, self.prompt, force_reason=force_reason):
+        async for e in compact_context(
+            self.agent,
+            self.tokens,
+            self.prompt,
+            force_reason=force_reason,
+            effective_window_override=self.effective_window_override,
+        ):
             yield self.out(e)
             if isinstance(e, ev.CompactionDone):
                 if not saw_done:
@@ -959,9 +983,33 @@ class TurnRunner:
                 except Exception as exc:   # 關閉失敗不影響這一輪：記下來就好
                     self.session.log("stream_close_failed", error=repr(exc))
 
+    def _calibrate_overflow_window(self, exc: BaseException, sent_tokens: int) -> None:
+        reported = parse_overflow_context_limit(exc)
+        if reported is not None:
+            calibrated = reported
+        else:
+            est_sent = sent_tokens if sent_tokens > 0 else self.tokens.current(
+                self.agent.system_prompt(), self.session.model_messages()
+            )
+            calibrated = max(1024, int(est_sent * 0.7))
+        base = self.agent.window_tokens()
+        current = self.effective_window_override
+        if current is not None and current > 0:
+            ceiling = min(base, current) if base > 0 else current
+        else:
+            ceiling = base
+        self.effective_window_override = min(ceiling, calibrated) if ceiling > 0 else calibrated
+        self.session.log(
+            "context_window_calibrated",
+            previous=ceiling,
+            calibrated=self.effective_window_override,
+            reported_limit=reported,
+        )
+
     async def stream_model_turn(self, turn: ModelTurn) -> AsyncIterator[ev.Event]:
         agent, session = self.agent, self.session
         messages, schemas = agent.main_request()
+        turn.sent_tokens = self.tokens.total_with_schemas(messages, schemas)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
         served: dict[str, Any] = {}
@@ -1000,7 +1048,10 @@ class TurnRunner:
         except Exception as exc:  # noqa: BLE001
             await turn.executor.cancel()
             base_url = str(getattr(agent.lead_model, "base_url", "") or "")
-            turn.failed = ModelFailed(explain_model_error(exc, base_url), is_context_overflow(exc), turn.got_output)
+            overflow = is_context_overflow(exc)
+            if overflow:
+                self._calibrate_overflow_window(exc, turn.sent_tokens)
+            turn.failed = ModelFailed(explain_model_error(exc, base_url), overflow, turn.got_output)
             return
         if turn.abort is not None:
             async for event in self._discard_repetition(turn, turn.abort):

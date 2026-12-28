@@ -157,6 +157,7 @@ export interface WebMessage {
   slotId: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
+  statusNotice?: "interrupted" | "error" | "crashed";
   skills?: LoadedSkillRef[];
   attachments?: WebAttachment[];
   thinking?: string;
@@ -327,6 +328,7 @@ export interface FileReadPayload {
   mtime: number;
   sha256: string;
   truncated?: boolean;
+  tooLarge?: boolean;
   isBinary?: boolean;
   previewable?: boolean;
   imagePreviewable?: boolean;

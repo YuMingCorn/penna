@@ -22,12 +22,22 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from penna.config.defaults import float_constant, int_constant
 from penna.context.compact import estimate_tokens
 from penna.context.frontmatter import strip_frontmatter
+from penna.context.memory import budgets
+from penna.context.memory.budgets import (
+    build_consolidation_messages,
+    fit_merge_prompt,
+    lead_fits_context,
+    model_context_tokens,
+    truncate_excerpt,
+)
+
+annotate_missing_disk_paths = budgets.annotate_missing_disk_paths
 from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     INDEX_NAME,
@@ -48,8 +58,6 @@ from penna.context.memory.store import (
     is_safe_memory_root,
     iter_topic_files,
     load_consolidation_state,
-    memory_age_label,
-    memory_modified_date,
     memory_target,
     patch_index_upsert,
     save_consolidation_state,
@@ -92,16 +100,6 @@ _WINDOWS_RESERVED_STEMS = frozenset({
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
     *(f"lpt{i}" for i in range(1, 10)),
-})
-
-_URL_SCHEME_RX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`)\]]+")
-_TOKEN_SPLIT_RX = re.compile(r"[\s\"'`()<>]+")
-_LINE_ANCHOR_SUFFIX_RX = re.compile(r"(?:#[^\s]*|:\d+(?:-\d+)?(?::\d+)?)$")
-_REL_FILE_PATH_RX = re.compile(
-    r"^(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.[A-Za-z][A-Za-z0-9_-]{0,9}$"
-)
-_HOST_TLDS = frozenset({
-    "com", "org", "net", "io", "dev", "ai", "app", "co", "edu", "gov", "gg", "me", "sh", "xyz", "local", "test",
 })
 
 EXTRACTION_SYSTEM_PROMPT = (
@@ -255,6 +253,7 @@ class ConsolidationResult:
     skipped_conflicts: tuple[str, ...] = ()
     skipped_unsafe: tuple[str, ...] = ()
     skipped_reason: str = ""
+    omitted_topics: tuple[str, ...] = ()
 
 
 def sanitize_topic_filename(raw: str) -> str:
@@ -428,72 +427,6 @@ def _current_date_iso(today: str | None = None) -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
-def _extract_candidate_rel_paths(body: str) -> list[str]:
-    if not body:
-        return []
-    cleaned_body = _URL_SCHEME_RX.sub(" ", body).replace("](", " ")
-    found: list[str] = []
-    seen: set[str] = set()
-    for raw_tok in _TOKEN_SPLIT_RX.split(cleaned_body):
-        if not raw_tok or "/" not in raw_tok:
-            continue
-        tok = raw_tok.strip(".,;:!?")
-        if tok.startswith("["):
-            tok = tok.lstrip("[")
-        if tok.endswith("]"):
-            tok = tok.rstrip("]")
-        tok = tok.strip(".,;:!?")
-        if not tok or "/" not in tok:
-            continue
-        if (
-            "://" in tok
-            or tok.startswith(("/", "\\", "~"))
-            or re.match(r"^[A-Za-z]:", tok)
-            or any(ch in tok for ch in "*?[]{}$%<>\\")
-        ):
-            continue
-        tok = _LINE_ANCHOR_SUFFIX_RX.sub("", tok)
-        while tok.startswith("./"):
-            tok = tok[2:]
-        if not tok or not _REL_FILE_PATH_RX.fullmatch(tok):
-            continue
-        parts = PurePosixPath(tok).parts
-        if not parts or any(p in ("", ".", "..") for p in parts):
-            continue
-        first = parts[0].lower()
-        if "." in first and not first.startswith(".") and first.rsplit(".", 1)[-1] in _HOST_TLDS:
-            continue
-        if tok not in seen:
-            seen.add(tok)
-            found.append(tok)
-    return found
-
-
-def annotate_missing_disk_paths(body: str, workspace_root: Path | None) -> list[str]:
-    """Return referenced relative repository file paths in `body` that do not exist under `workspace_root`."""
-    if workspace_root is None or not body:
-        return []
-    try:
-        root_resolved = workspace_root.resolve()
-        if not root_resolved.is_dir():
-            return []
-    except OSError:
-        return []
-    missing: list[str] = []
-    for rel in _extract_candidate_rel_paths(body):
-        try:
-            candidate = (root_resolved / rel).resolve()
-            candidate.relative_to(root_resolved)
-        except (OSError, ValueError, RuntimeError):
-            continue
-        try:
-            if not candidate.exists():
-                missing.append(rel)
-        except OSError:
-            continue
-    return missing
-
-
 def _lead_wrote_memory(
     messages: Sequence[dict[str, object]],
     store: FileMemoryStore,
@@ -570,8 +503,9 @@ def _build_merge_messages(
     candidate: MemoryCandidate,
     *,
     today: str | None = None,
+    max_existing_chars: int = MAX_EXISTING_BODY_CHARS,
 ) -> list[dict[str, Any]]:
-    existing_excerpt = existing_markdown[:MAX_EXISTING_BODY_CHARS]
+    existing_excerpt = truncate_excerpt(existing_markdown, max_existing_chars)
     update_json = json.dumps(candidate.to_dict(), ensure_ascii=False, indent=2)
     date_iso = _current_date_iso(today)
     return [
@@ -610,8 +544,16 @@ async def _merge_with_existing(
     candidate: MemoryCandidate,
     *,
     timeout_s: float,
+    context_tokens: int | None = None,
 ) -> MemoryCandidate:
-    prompt_messages = _build_merge_messages(existing_markdown, candidate)
+    effective_ctx = context_tokens if (context_tokens is not None and context_tokens > 0) else model_context_tokens(model)
+    prompt_messages = fit_merge_prompt(
+        lambda cap: _build_merge_messages(existing_markdown, candidate, max_existing_chars=cap),
+        estimate_tokens,
+        context_tokens=effective_ctx,
+        max_existing_chars=MAX_EXISTING_BODY_CHARS,
+        output_reserve=MEMORY_OUTPUT_RESERVE_TOKENS,
+    )
     try:
         reply = await asyncio.wait_for(
             ev.stream_text(model.stream(prompt_messages, [])),
@@ -711,9 +653,13 @@ async def _acquire_extraction_model(
             total_slots = int(total_fn()) if callable(total_fn) else 0
             if 0 < total_slots <= 1:
                 try:
-                    return pool.for_role("lead"), None, ""
+                    lead_model = pool.for_role("lead")
                 except NoModelConfiguredError:
-                    pass
+                    lead_model = None
+                if lead_model is not None:
+                    if lead_fits_context(pool, lead_model, min_context_tokens):
+                        return lead_model, None, ""
+                    return None, None, "context_too_small"
         return None, None, _memory_skip_reason(pool, min_context_tokens)
     model = resolve_extraction_model(pool, min_context_tokens=min_context_tokens)
     if model is None:
@@ -726,63 +672,18 @@ def _build_consolidation_prompt(
     topic_files: Sequence[tuple[str, Path]],
     workspace_root: Path | None,
     today: str | None,
-) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], str, int]:
-    """Assemble consolidation prompt with modified/age tags, missing-disk checks, and MEMORY.md diagnostics."""
-    pre_hashes: dict[str, str] = {}
-    rel_by_lower: dict[str, str] = {}
-    headers_by_lower = {h.rel.lower(): h for h in store.headers()}
-    date_iso = _current_date_iso(today)
-    blocks: list[str] = []
-    used = 0
-    for rel, path in topic_files[:MAX_CONSOLIDATION_FILES]:
-        try:
-            digest = file_sha256(path)
-            raw = path.read_text(encoding="utf-8-sig", errors="replace")
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        header = headers_by_lower.get(rel.lower()) or MemoryHeader(
-            rel=rel, name=path.stem, description="", type=None, mtime=mtime, scope="project"
-        )
-        mod_date = memory_modified_date(header)
-        age = memory_age_label(mod_date, today=date_iso)
-        meta_attrs = f'path="{rel}"'
-        if mod_date:
-            meta_attrs += f' modified="{mod_date}"'
-        if age:
-            meta_attrs += f' age="{age}"'
-        missing_paths = annotate_missing_disk_paths(raw, workspace_root)
-        missing_line = "\n[MISSING ON DISK]: " + ", ".join(missing_paths) if missing_paths else ""
-        block = f'<topic {meta_attrs}>\n{raw[:4000]}{missing_line}\n</topic>'
-        if used + len(block) > MAX_CONSOLIDATION_CHARS and blocks:
-            break
-        pre_hashes[rel.lower()] = digest
-        rel_by_lower[rel.lower()] = rel
-        blocks.append(block)
-        used += len(block) + 2
-
-    idx_lines, idx_bytes, broken_links, orphan_topics = index_diagnostics(store)
-    diag_parts = [
-        f"MEMORY.md usage: {idx_lines}/{int_constant('MEMORY_INDEX_MAX_LINES')} lines, "
-        f"{idx_bytes}/{int_constant('MEMORY_INDEX_MAX_BYTES')} bytes",
-    ]
-    if broken_links:
-        diag_parts.append("Broken relative links: " + ", ".join(broken_links))
-    if orphan_topics:
-        diag_parts.append("Orphan topic files not linked in MEMORY.md: " + ", ".join(orphan_topics))
-    diagnostics_block = "<memory-index-diagnostics>\n" + "\n".join(diag_parts) + "\n</memory-index-diagnostics>"
-    prompt_messages = [
-        {"role": "system", "content": CONSOLIDATION_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"<current-date>{date_iso}</current-date>\n\n"
-                f"{diagnostics_block}\n\n"
-                "<memory-store>\n" + "\n\n".join(blocks) + "\n</memory-store>"
-            ),
-        },
-    ]
-    return prompt_messages, pre_hashes, rel_by_lower, date_iso, len(blocks)
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], str, int, tuple[str, ...]]:
+    """Assemble consolidation prompt with adaptive per-file budgets, modified/age tags, and omission notices."""
+    msgs, pre_hashes, rel_by_lower, date_iso, count, omitted = build_consolidation_messages(
+        store,
+        topic_files,
+        workspace_root,
+        date_iso=_current_date_iso(today),
+        system_prompt=CONSOLIDATION_SYSTEM_PROMPT,
+        max_files=MAX_CONSOLIDATION_FILES,
+        max_chars=MAX_CONSOLIDATION_CHARS,
+    )
+    return list(msgs), pre_hashes, rel_by_lower, date_iso, count, omitted
 
 
 def _format_rich_notice(written: Sequence[MemoryCandidate]) -> str:
@@ -1042,6 +943,10 @@ class MemoryExtractor:
         self._generation += 1
         self.watermark = max(0, int(message_count))
         self._notices.clear()
+        task = self._in_flight
+        self._in_flight = None
+        if task is not None and not task.done():
+            task.cancel()
 
     def take_notices(self) -> list[str]:
         out, self._notices = list(self._notices), []
@@ -1106,24 +1011,41 @@ class MemoryExtractor:
             return None, "no_model"
         return project_store, ""
 
-    def _register_extract_activity(self, model: object, boundary: ExtractionBoundary) -> str:
+    def _register_extract_activity(
+        self,
+        model: object,
+        boundary: ExtractionBoundary,
+        *,
+        cancel_fn: Callable[[], None] | None = None,
+    ) -> str:
         act_reg = self.activity_registry
         if act_reg is None or not hasattr(act_reg, "register_activity"):
             return ""
         act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
-        cur_task = asyncio.current_task()
-        in_flight = self._in_flight
+        resolved_cancel = cancel_fn
+        if resolved_cancel is None:
+            cur_task = asyncio.current_task()
+            in_flight = self._in_flight
+            if (
+                cur_task is not None
+                and in_flight is not None
+                and in_flight is cur_task
+                and not in_flight.done()
+            ):
+                owned_bg = in_flight
 
-        def _cancel_memory(t: asyncio.Task[object] | None = in_flight or cur_task) -> None:
-            if t is not None and not t.done():
-                t.cancel()
+                def _cancel_bg(t: asyncio.Task[ExtractionResult] = owned_bg) -> None:
+                    if not t.done():
+                        t.cancel()
+
+                resolved_cancel = _cancel_bg
 
         act_reg.register_activity(
             act_id,
             kind="memory",
             model=str(getattr(model, "name", "") or ""),
             summary=f"記憶萃取 ({boundary})",
-            cancel_fn=_cancel_memory,
+            cancel_fn=resolved_cancel,
         )
         return act_id
 
@@ -1236,38 +1158,80 @@ class MemoryExtractor:
                 model_override=model_override,
             )
             if acq_err or model is None:
+                if reservation is not None:
+                    reservation.release()
                 self._record_outcome(boundary, acq_err)
                 return ExtractionResult(boundary, start, start, skipped_reason=acq_err)
 
-            pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
-            timeout_s = self._effective_timeout_s(model)
-            shared = _shared_with_lead(pool, reservation)
             act_reg = self.activity_registry
-            act_id = self._register_extract_activity(model, boundary)
+            act_id = ""
+            cancel_event = asyncio.Event()
+            active_llm_task: list[asyncio.Task[tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]] | None] = [None]
+            cur_task = asyncio.current_task()
+            in_flight = self._in_flight
+            is_owned_bg = (
+                cur_task is not None
+                and in_flight is not None
+                and in_flight is cur_task
+                and not in_flight.done()
+            )
 
-            async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
-                try:
-                    # Zero tool access: tools=[] is mandatory (ADR 0005 + ADR 0002).
-                    reply = await asyncio.wait_for(
-                        ev.stream_text(model.stream(prompt_messages, [])),
-                        timeout=timeout_s,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001
-                    return "model_error", [], [], [], []
-                candidates, non_project = _parse_extraction_ops_detailed(reply)
-                written_cands, conflicts, unsafe = await self._apply_extraction_candidates(
-                    model, project_store, candidates, pre_hashes, existing_texts, timeout_s
-                )
-                return None, written_cands, conflicts, unsafe, non_project
+            def _cancel_inline() -> None:
+                cancel_event.set()
+                child = active_llm_task[0]
+                if child is not None and not child.done():
+                    child.cancel()
 
             try:
+                pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
+                timeout_s = self._effective_timeout_s(model)
+                shared = _shared_with_lead(pool, reservation)
+                act_id = self._register_extract_activity(
+                    model,
+                    boundary,
+                    cancel_fn=None if is_owned_bg else _cancel_inline,
+                )
+
+                async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
+                    try:
+                        # Zero tool access: tools=[] is mandatory (ADR 0005 + ADR 0002).
+                        reply = await asyncio.wait_for(
+                            ev.stream_text(model.stream(prompt_messages, [])),
+                            timeout=timeout_s,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        return "model_error", [], [], [], []
+                    if self._generation != gen_before:
+                        return "reset", [], [], [], []
+                    candidates, non_project = _parse_extraction_ops_detailed(reply)
+                    written_cands, conflicts, unsafe = await self._apply_extraction_candidates(
+                        model, project_store, candidates, pre_hashes, existing_texts, timeout_s
+                    )
+                    return None, written_cands, conflicts, unsafe, non_project
+
+                async def _invoke_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
+                    if cancel_event.is_set():
+                        return "cancelled", [], [], [], []
+                    if is_owned_bg:
+                        return await _run_llm()
+                    child = asyncio.create_task(_run_llm())
+                    active_llm_task[0] = child
+                    try:
+                        return await child
+                    except asyncio.CancelledError:
+                        if cancel_event.is_set():
+                            return "cancelled", [], [], [], []
+                        raise
+                    finally:
+                        active_llm_task[0] = None
+
                 if reservation is not None:
                     async with reservation.hold(shared_with_lead=shared, background=True):
-                        err_reason, written_cands, conflicts, unsafe, non_project = await _run_llm()
+                        err_reason, written_cands, conflicts, unsafe, non_project = await _invoke_llm()
                 else:
-                    err_reason, written_cands, conflicts, unsafe, non_project = await _run_llm()
+                    err_reason, written_cands, conflicts, unsafe, non_project = await _invoke_llm()
             except asyncio.CancelledError:
                 self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已取消")
                 raise
@@ -1275,6 +1239,14 @@ class MemoryExtractor:
                 if reservation is not None:
                     reservation.release()
 
+            if err_reason == "cancelled":
+                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已取消")
+                self._record_outcome(boundary, err_reason)
+                return ExtractionResult(boundary, start, start, skipped_reason=err_reason)
+            if err_reason == "reset" or self._generation != gen_before:
+                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已重設")
+                self._record_outcome(boundary, "reset")
+                return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="reset")
             if err_reason is not None:
                 self._finish_extract_activity(act_reg, act_id, status="failed", summary=err_reason)
                 self._record_outcome(boundary, err_reason)
@@ -1365,11 +1337,11 @@ async def consolidate_project_store(
     if len(topic_files) < 2:
         return ConsolidationResult(skipped_reason="too_few_topics")
 
-    prompt_messages, pre_hashes, rel_by_lower, date_iso, block_count = await asyncio.to_thread(
+    prompt_messages, pre_hashes, rel_by_lower, date_iso, block_count, omitted_topics = await asyncio.to_thread(
         _build_consolidation_prompt, store, topic_files, workspace_root, today
     )
     if block_count < 2:
-        return ConsolidationResult(skipped_reason="too_few_topics")
+        return ConsolidationResult(skipped_reason="too_few_topics", omitted_topics=omitted_topics)
     reservation: SlotReservation | None = None
     if model is None:
         min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
@@ -1381,11 +1353,14 @@ async def consolidate_project_store(
                 background=True,
             )
             if decision is None:
-                return ConsolidationResult(skipped_reason=_memory_skip_reason(pool, min_context_tokens))
+                return ConsolidationResult(
+                    skipped_reason=_memory_skip_reason(pool, min_context_tokens),
+                    omitted_topics=omitted_topics,
+                )
             model = decision.model
             reservation = decision.reservation
         else:
-            return ConsolidationResult(skipped_reason="no_model")
+            return ConsolidationResult(skipped_reason="no_model", omitted_topics=omitted_topics)
 
     effective_timeout = _resolve_memory_timeout_s(model, timeout_s)
     shared = _shared_with_lead(pool, reservation)
@@ -1396,18 +1371,28 @@ async def consolidate_project_store(
         else:
             reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
     except Exception:  # noqa: BLE001
-        return ConsolidationResult(skipped_reason="model_error")
+        return ConsolidationResult(skipped_reason="model_error", omitted_topics=omitted_topics)
     finally:
         if reservation is not None:
             reservation.release()
 
     data = _extract_json(reply)
     if data is None:
-        return ConsolidationResult(skipped_reason="invalid_response")
+        return ConsolidationResult(skipped_reason="invalid_response", omitted_topics=omitted_topics)
 
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _apply_consolidation_ops, store, data, pre_hashes, rel_by_lower, date_iso
     )
+    if omitted_topics:
+        return ConsolidationResult(
+            updated=result.updated,
+            deleted=result.deleted,
+            skipped_conflicts=result.skipped_conflicts,
+            skipped_unsafe=result.skipped_unsafe,
+            skipped_reason=result.skipped_reason,
+            omitted_topics=omitted_topics,
+        )
+    return result
 
 
 def should_consolidate(
@@ -1498,7 +1483,7 @@ async def maybe_consolidate_project_store(
             workspace_root=workspace_root,
             today=today,
         )
-        if not result.skipped_reason:
+        if not result.skipped_reason and not result.omitted_topics:
             save_state_ts = now_ts
         return result
     finally:

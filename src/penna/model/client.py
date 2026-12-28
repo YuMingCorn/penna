@@ -1071,7 +1071,7 @@ class OpenAIModel:
             if self._drop_rejected_structured_param(body, message, status=status):
                 self._inject_fallback_instruction(body, fallback_instruction)
                 continue
-            if status == 400 and self._drop_rejected_400_param(body, message):
+            if status in (400, 422) and self._drop_rejected_400_param(body, message):
                 continue
             aux_mode = _AUXILIARY_RETRY_MODE.get()
             rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
@@ -1124,15 +1124,20 @@ class OpenAIModel:
                 body["tools"] = tools
             if self._stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            t0 = time.monotonic()
+            completed = False
             resp = await self._open_stream(body, fallback_instruction=fallback_instruction)
             try:
                 async for event in self._read(resp):
                     yield event
+                completed = True
             finally:
                 try:
                     await resp.aclose()
                 except (httpx.HTTPError, OSError, RuntimeError):
                     pass
+                if completed:
+                    self.endpoint.record_latency(time.monotonic() - t0)
         if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀；在背景讀，不拖慢這一回合
             self._start_reprobe()
 

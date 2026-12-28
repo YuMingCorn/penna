@@ -65,7 +65,7 @@ Run `/help` inside an interactive session to print the command list. Type `/` to
 | `/hooks` | None | None | Lists loaded lifecycle hooks and configuration errors. |
 | `/mcp` | None | None | Inspects MCP servers, runs `/mcp reload` to reconnect all servers, or runs `/mcp reconnect <server>`. |
 | `/skills` | None | `[name\|add\|remove]` | Lists skill sources, availability, and usage counts, prints a skill body, or installs and removes skills. |
-| `/plugins` | `/plugin` | None | Opens the plugins panel or runs `list`, `reload`, `add`, `install`, `remove`, `enable`, `disable`, `trust`, `untrust`, or `marketplace`. |
+| `/plugins` | `/plugin` | None | Opens the plugins panel or runs `list`, `reload`, `add`, `install`, `update` (alias `upgrade`), `remove`, `enable`, `disable`, `trust`, `untrust`, or `marketplace`. |
 | `/memory` | None | None | Opens the memory panel or runs `status`, `list`, `show`, `delete`, `verify`, `rehash`, or `consolidate`. |
 | `/agents` | None | None | Lists built-in, user, project, and plugin named agent definitions. |
 | `/tasks` | None | None | Displays the full planned task list for the session. |
@@ -124,15 +124,15 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 
 | Tool | Deferred | Purpose |
 |---|---|---|
-| `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte verified base64 attachments). |
+| `Read` | No | Reads text files, line ranges, Office (including `.docs` fallback) and PDF documents (`%PDF-` magic detection, default 20-page reads with `pages="21-40"` continuation hints), Jupyter notebooks, and images (magic-byte verified base64 attachments). Oversized single lines emit a `[TRUNCATED: ...]` notice. |
 | `Write` | No | Creates, overwrites, or deletes workspace files and memory topic files inside configured memory directories. |
 | `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, optional reindent tolerance, and warm post-edit LSP error diagnostics. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
 | `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
 | `Bash` | No | Executes shell commands inside the active OS sandbox, or over the SSH remote pipe when `--ssh` is set. |
-| `BashOutput` | Yes | Reads output from a detached background shell job. |
-| `Monitor` | No | Streams new stdout lines from a command or background shell job into the active turn. |
+| `BashOutput` | Yes | Takes a one-off snapshot of output from a detached background shell job. Do not poll it in a loop with `sleep`; use `Bash(run_in_background=true)` or `Monitor` for event-driven waiting. |
+| `Monitor` | No | Streams new stdout lines from a command or background shell job into the active turn (preferred over `sleep` polling loops). |
 | `KillShell` | No | Terminates a running background shell job. |
 | `WebFetch` | No | Fetches HTTP or HTTPS content within `WEB_FETCH_MAX_BYTES`. |
 | `AskUser` | No | Prompts the user with structured questions or choice pickers. |

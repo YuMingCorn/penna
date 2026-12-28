@@ -53,9 +53,13 @@ from penna.context.compact_clearing import (
 from penna.context.compact_incremental import (
     FOCUS_HINT_SLOT,
     INCREMENTAL_SUMMARY_PROMPT,
+    OVERFLOW_MARKERS,
     SUMMARY_PROMPT,
+    clamp_summary_budget,
     incremental_summary_instruction,
+    is_context_overflow,
     kept_tail_note,
+    parse_overflow_context_limit,
     sanitize_summary_tags,
     split_anchored_summary,
     summary_instruction,
@@ -200,11 +204,6 @@ def precompute_instruction(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *
 
 def shard_instruction(shard: str, *, local: bool = False, carries_previous: bool = False) -> str:
     return precompute_prompt(SHARD_SECTIONS[shard], local=local, carries_previous=carries_previous)
-
-
-OVERFLOW_MARKERS = ("context length", "context_length", "maximum context", "context size", "context window",
-                    "prompt is too long", "too many tokens", "exceeds the", "n_ctx", "reduce the length",
-                    "input is too long")
 
 
 def _valid_ratio(value: float, fallback: float) -> float:
@@ -485,13 +484,6 @@ class MessageTokenMemo:
 
 
 MAX_TAIL_TOOL_ROUNDS = 6
-
-
-def is_context_overflow(exc: BaseException) -> bool:
-    if getattr(exc, "status_code", None) == 413:
-        return True
-    msg = str(exc).lower()
-    return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
 
 
 def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -1597,6 +1589,7 @@ __all__ = [
     "SummaryCut",
     "SummarySection",
     "WindowPolicy",
+    "clamp_summary_budget",
     "clear_old_tool_outputs",
     "cleared_placeholder",
     "collect_kept",
@@ -1622,6 +1615,7 @@ __all__ = [
     "merge_kept",
     "normalize_modified_path",
     "parse_kept",
+    "parse_overflow_context_limit",
     "precompute_instruction",
     "precompute_prompt",
     "progressive_hard_truncate",

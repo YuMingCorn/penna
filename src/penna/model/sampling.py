@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from penna.config.specs import SAMPLING_SPECS
@@ -20,11 +21,38 @@ RESERVED_BODY_KEYS: frozenset[str] = frozenset({
 })
 
 
-def sanitize_extra_body(extra_body: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return a copy of extra_body with reserved core control keys removed."""
+def _is_finite_json(value: object) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, Mapping):
+        return all(_is_finite_json(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_is_finite_json(item) for item in value)
+    return True
+
+
+def sanitize_extra_body(extra_body: Mapping[str, object] | None) -> dict[str, object]:
+    """Return a copy of extra_body with reserved, non-finite, or out-of-range sampling keys removed."""
     if not extra_body:
         return {}
-    return {k: v for k, v in extra_body.items() if k not in RESERVED_BODY_KEYS}
+    cleaned: dict[str, object] = {}
+    for k, v in extra_body.items():
+        if k in RESERVED_BODY_KEYS:
+            continue
+        if not _is_finite_json(v):
+            continue
+        spec = SAMPLING_SPECS.get(k)
+        if spec is not None:
+            try:
+                coerced = spec.coerce(v)
+            except ValueError:
+                continue
+            if coerced is None:
+                continue
+            cleaned[k] = coerced
+        else:
+            cleaned[k] = v
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -99,3 +127,102 @@ def _opt_str(v: object) -> str | None:
 
 def _opt_mapping(v: object) -> Mapping[str, Any] | None:
     return v if isinstance(v, Mapping) else None
+
+
+def parse_sampling(where: str, raw: Mapping[str, object], errors: list[str]) -> Sampling:
+    """Parse sampling fields from a node dict, collecting per-field validation errors without dropping siblings."""
+    valid: dict[str, object] = {}
+    for key in SAMPLING_KEYS:
+        if key not in raw:
+            continue
+        try:
+            valid[key] = SAMPLING_SPECS[key].coerce(raw[key])
+        except ValueError as e:
+            msg = f"{where}：{e}"
+            if msg not in errors:
+                errors.append(msg)
+    return replace(Sampling.from_mapping(valid), temperature=None)
+
+
+def parse_limit(where: str, raw: object, errors: list[str]) -> int | None:
+    """Parse a positive integer concurrency limit, rejecting booleans and non-finite values."""
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
+
+
+def parse_timeout(where: str, raw: object, errors: list[str]) -> float | None:
+    """Parse a strictly positive finite timeout in seconds."""
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, bool):
+        errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
+        return None
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
+        value = 0.0
+    else:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        errors.append(f"{where}：timeout_s 需要大於 0 的有限秒數，收到 {raw!r}")
+        return None
+    return value
+
+
+def parse_context_tokens(where: str, raw: object, errors: list[str]) -> int:
+    """Parse a node context window size (`0` = unset, otherwise integer >= 1024)."""
+    if raw in (None, ""):
+        return 0
+    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
+        return 0
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
+        return 0
+    if val == 0:
+        return 0
+    if val < 1024:
+        errors.append(f"{where}：context_tokens 不可小於 1024，收到 {raw!r}；視為未設定")
+        return 0
+    return val
+
+
+def node_temperature(raw: object, default: float, *, where: str = "", errors: list[str] | None = None) -> float:
+    """節點的 temperature；非有限數字或超出 [0, 2] 範圍就記錄錯誤並退回預設值。"""
+    spec = SAMPLING_SPECS["temperature"]
+    safe_default = (
+        float(default)
+        if isinstance(default, (int, float))
+        and not isinstance(default, bool)
+        and math.isfinite(default)
+        and 0.0 <= default <= 2.0
+        else 0.0
+    )
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return safe_default
+    try:
+        coerced = spec.coerce(raw)
+    except ValueError as e:
+        if errors is not None:
+            msg = f"{where}：{e}" if where else str(e)
+            if msg not in errors:
+                errors.append(msg)
+        return safe_default
+    return float(coerced) if isinstance(coerced, (int, float)) and not isinstance(coerced, bool) else safe_default

@@ -148,12 +148,69 @@ def split_anchored_summary(messages: Sequence[Mapping[str, object]]) -> tuple[st
     return prior, delta
 
 
+OVERFLOW_MARKERS = (
+    "context length", "context_length", "maximum context", "context size", "context window",
+    "prompt is too long", "too many tokens", "exceeds the", "exceeds context", "model limit",
+    "n_ctx", "max_model_len", "reduce the length", "input is too long", "prompt exceeds",
+)
+
+_OVERFLOW_LIMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"available\s+context\s+size\s*[:=(]?\s*(\d[\d,]*)", re.I),
+    re.compile(r"maximum\s+context\s+(?:length|size|window)\s*(?:is|of|:|=|\()\s*(\d[\d,]*)", re.I),
+    re.compile(r"context[_\s](?:length|size|window)\s*(?:is|of|:|=|\()\s*(\d[\d,]*)", re.I),
+    re.compile(r"(?:model|context)\s+limit\s*(?:is|of|:|=|\()\s*(\d[\d,]*)", re.I),
+    re.compile(r"\bn_ctx\s*(?:is|:|=|\()\s*(\d[\d,]*)", re.I),
+    re.compile(r"\bmax_(?:model_len|context_length|context_tokens)\s*(?:is|:|=|\()\s*(\d[\d,]*)", re.I),
+)
+
+
+def clamp_summary_budget(configured: int, window: int) -> int:
+    """Scale a summary output or user-message budget proportionally on small context windows."""
+    if window <= 0:
+        return configured
+    return min(configured, max(256, window // 4))
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """Return True when an exception represents a server-side context-window overflow."""
+    if getattr(exc, "status_code", None) == 413:
+        return True
+    msg = str(exc).lower()
+    if "n_ctx" in msg or "max_model_len" in msg:
+        return True
+    return any(k in msg for k in OVERFLOW_MARKERS) and (
+        "token" in msg or "context" in msg or "length" in msg or "limit" in msg
+    )
+
+
+def parse_overflow_context_limit(exc: BaseException) -> int | None:
+    """Extract a server-reported context limit (in tokens, >= 512) from an overflow error message."""
+    msg = str(exc)
+    if not msg:
+        return None
+    for rx in _OVERFLOW_LIMIT_PATTERNS:
+        hit = rx.search(msg)
+        if hit is None:
+            continue
+        try:
+            limit = int(hit.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        if limit >= 512:
+            return limit
+    return None
+
+
 __all__ = [
     "FOCUS_HINT_SLOT",
     "INCREMENTAL_SUMMARY_PROMPT",
+    "OVERFLOW_MARKERS",
     "SUMMARY_PROMPT",
+    "clamp_summary_budget",
     "incremental_summary_instruction",
+    "is_context_overflow",
     "kept_tail_note",
+    "parse_overflow_context_limit",
     "sanitize_summary_tags",
     "split_anchored_summary",
     "summary_instruction",

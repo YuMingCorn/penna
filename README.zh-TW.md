@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。內建 FIFO 回合佇列（Turn Queue）、背景工作與工作階段任務面板與 API、串流 GFM 渲染、斜線指令、Skills 熱重載，以及選用兩階段 `PermissionClassifier`。
+`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。從家目錄或根目錄啟動時會優雅退回零專案狀態，並為工作階段接上已核准的 plugin hooks 與 MCP 伺服器。內建 FIFO 回合佇列（Turn Queue）、背景工作與工作階段任務面板與 API、串流 GFM 渲染、唯讀工具群組折疊、信任降級橫幅、>2 MB 唯讀檔案保護、`MemoryPanel` 搜尋篩選、斜線指令、Skills 熱重載，以及選用兩階段 `PermissionClassifier`。
 
 ### 非互動管線
 
@@ -134,7 +134,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 |---|---|
 | `penna setup` | 建立 `~/.penna/settings.json` 與 `~/.penna/.env`。 |
 | `penna config [list\|get\|set\|reset]` | 讀寫分層設定（`user`、`project`、`local`）。 |
-| `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名 `plugins`）。 |
+| `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名 `plugins`；`update` 別名 `upgrade`）。 |
 | `penna skills [name\|add\|remove]` | 列出、檢視、安裝或移除 Skills。 |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、分析快取失效、比較、重播與匯出執行軌跡。 |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | 啟動本機迴路 Web Studio 介面（預設監聽 `127.0.0.1:8765`）。 |

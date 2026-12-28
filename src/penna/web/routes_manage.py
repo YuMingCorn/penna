@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 from pathlib import Path
 
 from starlette.requests import Request
@@ -11,7 +13,7 @@ from starlette.routing import Route
 
 from penna.config.defaults import CONSTANTS, GROUPS, constant, set_constant_overrides
 from penna.config.primitives import PROVIDER_NAMES, mask_url_password, penna_home
-from penna.config.specs import CONFIG_GROUPS, CONFIG_SPECS
+from penna.config.specs import CONFIG_GROUPS, CONFIG_SPECS, SAMPLING_SPECS
 from penna.context.config import (
     activate_user_env_var,
     node_key_env_name,
@@ -167,7 +169,69 @@ def _serialize_node(
     }
 
 
-def _build_node_dict(body: dict[str, object], name: str) -> dict[str, object]:
+_PRESERVED_DECODING_KEYS: tuple[tuple[str, str], ...] = (
+    ("top_p", "topP"),
+    ("top_k", "topK"),
+    ("min_p", "minP"),
+    ("presence_penalty", "presencePenalty"),
+    ("repetition_penalty", "repetitionPenalty"),
+    ("max_tokens", "maxTokens"),
+    ("seed", "seed"),
+    ("extra_body", "extraBody"),
+    ("effort", "effort"),
+)
+
+
+def _parse_strict_int(key: str, raw: object, *, min_value: int) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be an integer >= {min_value}.")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"{key} must be an integer >= {min_value}.")
+        val = int(raw)
+    else:
+        try:
+            val = int(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer >= {min_value}.") from exc
+    if val < min_value:
+        raise ValueError(f"{key} must be >= {min_value}.")
+    return val
+
+
+def _parse_strict_positive_float(key: str, raw: object) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a finite number > 0.")
+    try:
+        val = float(raw) if isinstance(raw, (int, float)) else float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be a finite number > 0.") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{key} must be a finite number > 0.")
+    return val
+
+
+def _load_existing_node_dict(path: Path, node_name: str) -> dict[str, object] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    models = parsed.get("models")
+    nodes = models.get("nodes") if isinstance(models, dict) else None
+    entry = nodes.get(node_name) if isinstance(nodes, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _build_node_dict(
+    body: dict[str, object],
+    name: str,
+    *,
+    existing: dict[str, object] | None = None,
+) -> dict[str, object]:
     provider = str(body.get("provider") or "openai").strip().lower()
     if provider == "local":
         provider = "openai"
@@ -188,19 +252,32 @@ def _build_node_dict(body: dict[str, object], name: str) -> dict[str, object]:
     tier = str(body.get("tier") or "").strip()
     if tier:
         node["tier"] = tier
-    for src_key, dst_key in (
-        ("contextTokens", "context_tokens"),
-        ("maxConcurrency", "max_concurrency"),
+    for src_key, dst_key, min_val in (
+        ("contextTokens", "context_tokens", 1024),
+        ("maxConcurrency", "max_concurrency", 1),
     ):
         raw_num = body.get(src_key)
         if raw_num is not None and raw_num != "":
-            val = int(str(raw_num))
-            if val > 0:
-                node[dst_key] = val
-    for src_key, dst_key in (("timeoutS", "timeout_s"), ("temperature", "temperature")):
-        raw_flt = body.get(src_key)
-        if raw_flt is not None and raw_flt != "":
-            node[dst_key] = float(str(raw_flt))
+            node[dst_key] = _parse_strict_int(src_key, raw_num, min_value=min_val)
+    raw_timeout = body.get("timeoutS")
+    if raw_timeout is not None and raw_timeout != "":
+        node["timeout_s"] = _parse_strict_positive_float("timeoutS", raw_timeout)
+    raw_temp = body.get("temperature")
+    if raw_temp is not None and raw_temp != "":
+        coerced_temp = SAMPLING_SPECS["temperature"].coerce(raw_temp)
+        if isinstance(coerced_temp, (int, float)) and not isinstance(coerced_temp, bool):
+            node["temperature"] = float(coerced_temp)
+    for snake_key, camel_key in _PRESERVED_DECODING_KEYS:
+        present = snake_key in body or camel_key in body
+        if present:
+            raw_val = body[snake_key] if snake_key in body else body[camel_key]
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                continue
+            coerced = SAMPLING_SPECS[snake_key].coerce(raw_val)
+            if coerced is not None:
+                node[snake_key] = coerced
+        elif existing is not None and snake_key in existing:
+            node[snake_key] = existing[snake_key]
     api_key_literal = str(body.get("apiKey") or "").strip()
     api_key_env = str(body.get("apiKeyEnv") or "").strip()
     if api_key_literal:
@@ -542,18 +619,22 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             rejected = _reject_non_user_scope_without_project(scope, workdir)
             if rejected is not None:
                 return rejected
-            node_dict = _build_node_dict(body, name)
+            lookup_name = old_name if (old_name and old_name != name) else name
             if workdir is not None:
+                path = settings_path_for_scope(scope, workdir)
+                existing_node = _load_existing_node_dict(path, lookup_name)
+                node_dict = _build_node_dict(body, name, existing=existing_node)
                 if old_name and old_name != name:
                     ok, err = rename_node_across_scopes(old_name, name, node_dict, scope, workdir)
                     if not ok:
                         return JSONResponse({"error": err or "Rename failed."}, status_code=400)
                 else:
-                    path = settings_path_for_scope(scope, workdir)
                     if not save_local_node(path, name, node_dict):
                         return JSONResponse({"error": f"Failed to write node {name!r}."}, status_code=500)
             else:
                 user_dir, user_path, scope_paths = _user_scope_args()
+                existing_node = _load_existing_node_dict(user_path, lookup_name)
+                node_dict = _build_node_dict(body, name, existing=existing_node)
                 if old_name and old_name != name:
                     ok, err = rename_node_across_scopes(
                         old_name, name, node_dict, "user", user_dir, scope_paths=scope_paths
@@ -668,6 +749,51 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         payload = await asyncio.to_thread(_list_memory_sync, workdir)
         return JSONResponse(payload)
 
+    def _read_memory_sync(workdir: Path, rel: str) -> dict[str, object] | None:
+        store = _project_memory_store(workdir)
+        if rel == INDEX_NAME:
+            idx = store.root / INDEX_NAME
+            content = idx.read_text(encoding="utf-8-sig", errors="replace") if idx.is_file() else ""
+            sha = file_sha256(idx) if idx.is_file() else ""
+            return {"rel": INDEX_NAME, "content": content, "sha256": sha}
+        entry_content = store.read(rel)
+        if entry_content is None:
+            return None
+        path = store.root / rel
+        sha = file_sha256(path) if path.is_file() else ""
+        return {"rel": rel, "content": entry_content, "sha256": sha}
+
+    def _write_memory_sync(workdir: Path, rel: str, content: str, expected_sha: str | None) -> str:
+        store = _project_memory_store(workdir)
+        if rel == INDEX_NAME:
+            return write_memory_index_checked(store, content, expected_sha256=expected_sha)
+        return write_memory_checked(
+            store,
+            rel,
+            content,
+            expected_sha256=expected_sha,
+            patch_index=True,
+        )
+
+    def _delete_memory_sync(workdir: Path, rel: str) -> None:
+        store = _project_memory_store(workdir)
+        delete_memory(store, rel)
+
+    def _verify_memory_sync(workdir: Path) -> dict[str, object]:
+        store = _project_memory_store(workdir)
+        report = verify_memory_hashes(store)
+        return {
+            "ok": not (report.modified or report.missing),
+            "modified": list(report.modified),
+            "untracked": list(report.untracked),
+            "missing": list(report.missing),
+        }
+
+    def _rehash_memory_sync(workdir: Path) -> dict[str, object]:
+        store = _project_memory_store(workdir)
+        files = rehash_store(store)
+        return {"ok": True, "count": len(files), "files": files}
+
     async def read_memory_entry(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         rel = request.query_params.get("rel", "").strip()
@@ -677,18 +803,10 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        store = _project_memory_store(workdir)
-        content = store.read(rel) if rel != INDEX_NAME else None
-        if rel == INDEX_NAME:
-            idx = store.root / INDEX_NAME
-            content = idx.read_text(encoding="utf-8-sig", errors="replace") if idx.is_file() else ""
-            sha = file_sha256(idx) if idx.is_file() else ""
-            return JSONResponse({"rel": INDEX_NAME, "content": content, "sha256": sha})
-        if content is None:
+        payload = await asyncio.to_thread(_read_memory_sync, workdir, rel)
+        if payload is None:
             return JSONResponse({"error": f"Memory entry not found: {rel}"}, status_code=404)
-        path = store.root / rel
-        sha = file_sha256(path) if path.is_file() else ""
-        return JSONResponse({"rel": rel, "content": content, "sha256": sha})
+        return JSONResponse(payload)
 
     async def write_memory_entry(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
@@ -700,17 +818,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             if not rel or not isinstance(content, str):
                 return JSONResponse({"error": "rel and content strings are required."}, status_code=400)
             expected_sha = str(body.get("expectedSha256") or "").strip() or None
-            store = _project_memory_store(workdir)
-            if rel == INDEX_NAME:
-                digest = write_memory_index_checked(store, content, expected_sha256=expected_sha)
-            else:
-                digest = write_memory_checked(
-                    store,
-                    rel,
-                    content,
-                    expected_sha256=expected_sha,
-                    patch_index=True,
-                )
+            digest = await asyncio.to_thread(_write_memory_sync, workdir, rel, content, expected_sha)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except MemoryConflictError as exc:
@@ -726,8 +834,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": "Query parameter 'rel' is required."}, status_code=400)
         try:
             workdir = _require_project_workdir(manager, project_id)
-            store = _project_memory_store(workdir)
-            delete_memory(store, rel)
+            await asyncio.to_thread(_delete_memory_sync, workdir, rel)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except FileNotFoundError as exc:
@@ -742,28 +849,19 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        store = _project_memory_store(workdir)
-        report = verify_memory_hashes(store)
-        return JSONResponse(
-            {
-                "ok": not (report.modified or report.missing),
-                "modified": list(report.modified),
-                "untracked": list(report.untracked),
-                "missing": list(report.missing),
-            }
-        )
+        payload = await asyncio.to_thread(_verify_memory_sync, workdir)
+        return JSONResponse(payload)
 
     async def rehash_memory_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
             workdir = _require_project_workdir(manager, project_id)
-            store = _project_memory_store(workdir)
-            files = rehash_store(store)
+            payload = await asyncio.to_thread(_rehash_memory_sync, workdir)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse({"ok": True, "count": len(files), "files": files})
+        return JSONResponse(payload)
 
     async def consolidate_memory_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]

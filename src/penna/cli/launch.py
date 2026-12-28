@@ -15,6 +15,7 @@ from penna.config.primitives import (
 if TYPE_CHECKING:
     import argparse
     import asyncio
+    import threading
     from pathlib import Path
     from types import ModuleType
 
@@ -226,6 +227,12 @@ def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_re
 
 
 def _exit_interrupted(*, force: bool = False) -> None:
+    import signal
+
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
     from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
 
     if force or has_blocking_non_daemon_threads():
@@ -356,23 +363,39 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
     run_app(argv, boot=boot, args=args, decision=decision)
 
 
+_IMPORT_LOCK: threading.Lock | None = None
+
+
+def _ensure_import_lock() -> threading.Lock:
+    """Return the shared lock serializing background startup imports to prevent _ModuleLock deadlocks."""
+    global _IMPORT_LOCK
+    if _IMPORT_LOCK is None:
+        import threading
+
+        _IMPORT_LOCK = threading.Lock()
+    return _IMPORT_LOCK
+
+
 def _import_app():
-    import penna.cli.app as app_mod
+    with _ensure_import_lock():
+        import penna.cli.app as app_mod
     return app_mod
 
 
 def _preload_module(name: str) -> None:
     import importlib
 
-    mod = importlib.import_module(name)
-    if name == "penna.cli.commands":
-        loader = getattr(mod, "_ensure_commands_loaded", None)
-        if callable(loader):
-            loader()
+    with _ensure_import_lock():
+        mod = importlib.import_module(name)
+        if name == "penna.cli.commands":
+            loader = getattr(mod, "_ensure_commands_loaded", None)
+            if callable(loader):
+                loader()
 
 
 def _load_commands_list() -> list[tuple[str, str]]:
-    from penna.cli.commands import COMMANDS
+    with _ensure_import_lock():
+        from penna.cli.commands import COMMANDS
 
     return [(c.name, c.desc) for c in COMMANDS]
 
@@ -505,6 +528,7 @@ async def run_fullscreen(
                 loaded_env = load_startup_env(args.restricted)
                 args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
                 boot.mark("env_loaded")
+            _ensure_import_lock()
             app_task = asyncio.create_task(asyncio.to_thread(_import_app))
             preload_tasks = [
                 asyncio.create_task(asyncio.to_thread(_preload_module, mod_name))
@@ -512,6 +536,9 @@ async def run_fullscreen(
             ]
             app = await app_task
             boot.mark("app_imported")
+            if preload_tasks:
+                await asyncio.gather(*preload_tasks, return_exceptions=True)
+                preload_tasks = []
             threading.Thread(
                 target=_run_background_temp_sweep,
                 args=(app,),

@@ -89,6 +89,7 @@ Lifecycle Hooks 在模型迴圈之外的 13 個固定事件點執行。所有事
 ### 信任閘門
 
 - 專案層 `.penna/settings.json` 的 Hooks 會保持略過，直到你以 `/trust` 或 `--trust` 信任工作區。
+- 在未信任工作區接續工作階段時，Penna 會從 Session WAL 重播記錄的 `permission_mode`（`src/penna/context/session_mode.py`），自動將免詢問模式降級限制，並在 TUI 顯示信任降級通知、在 Web Studio 顯示 `TrustDowngradeBanner`，引導你透過 `/trust` 管理。
 - `prompt` Hook 預設停用，須於使用者層 `~/.penna/settings.json` 設定 `llm_judges_enabled: true`。停用或無可用模型時，`before_tool` 與 `user_prompt_submit` 採 fail-closed 阻斷。
 - 執行 `/hooks` 檢視已啟用的 Hooks 與載入錯誤。
 

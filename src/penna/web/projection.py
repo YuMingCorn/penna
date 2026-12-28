@@ -9,8 +9,9 @@ import re
 from collections.abc import Mapping, Sequence
 from urllib.parse import quote
 
-from penna.context.session import ControllerLease
+from penna.context.session import CUT_OFF_NOTE, ControllerLease
 from penna.permission.checkpoint import Checkpoint
+from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import AgentRow
 from penna.runtime.subagent.transcript import (
     NestedAgentItem,
@@ -66,6 +67,11 @@ _SYNTHETIC_USER_BLOCK_RE = re.compile(
 _STEERING_BLOCK_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+_ASSISTANT_STATUS_NOTES: dict[str, str] = {
+    INTERRUPTED_NOTE: "interrupted",
+    ERROR_NOTE: "error",
+    CUT_OFF_NOTE: "crashed",
+}
 
 
 def _collapse_blank_lines(text: str) -> str:
@@ -439,6 +445,7 @@ def project_messages_for_web(
         role = raw_role if type(raw_role) is str else str(raw_role or "")
         if role == "system":
             continue
+        status_notice: str | None = None
         if role == "user":
             raw_text, attachments = _project_user_content_and_store_images(
                 session_id,
@@ -456,6 +463,11 @@ def project_messages_for_web(
             raw_text = _extract_text_content(msg.get("content"))
             attachments = []
             loaded_skills = []
+            if role == "assistant" and not msg.get("tool_calls"):
+                matched_notice = _ASSISTANT_STATUS_NOTES.get(raw_text.strip())
+                if matched_notice is not None:
+                    status_notice = matched_notice
+                    raw_text = ""
         text, truncated = cap_payload_text(raw_text)
         item: dict[str, object] = {
             "slotId": f"{session_id}:{idx}",
@@ -465,6 +477,8 @@ def project_messages_for_web(
             "truncated": truncated,
             "fullLength": len(raw_text),
         }
+        if status_notice is not None:
+            item["statusNotice"] = status_notice
         if attachments:
             item["attachments"] = attachments
         if loaded_skills:

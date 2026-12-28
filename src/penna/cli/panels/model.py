@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from prompt_toolkit.utils import get_cwidth
 
@@ -526,9 +526,7 @@ def _parse_optional_int(raw: str, *, min_value: int | None = None) -> tuple[bool
         n = int(text)
     except ValueError:
         return False, None
-    if min_value is not None and n < min_value:
-        return False, None
-    return True, n
+    return (False, None) if (min_value is not None and n < min_value) else (True, n)
 
 
 def _parse_optional_float(
@@ -548,15 +546,15 @@ def _parse_optional_float(
         val = float(text)
     except ValueError:
         return False, None
-    if not math.isfinite(val):
+    if not math.isfinite(val) or (positive_only and val <= 0):
         return False, None
-    if positive_only and val <= 0:
-        return False, None
-    if min_value is not None and val < min_value:
-        return False, None
-    if max_value is not None and val > max_value:
+    if (min_value is not None and val < min_value) or (max_value is not None and val > max_value):
         return False, None
     return True, val
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"JSON 不可包含非有限常數 {token!r}")
 
 
 def _parse_extra_body(raw: str) -> tuple[bool, dict[str, Any] | None]:
@@ -564,12 +562,10 @@ def _parse_extra_body(raw: str) -> tuple[bool, dict[str, Any] | None]:
     if not text:
         return True, None
     try:
-        parsed = json.loads(text)
+        coerced = SAMPLING_SPECS["extra_body"].coerce(json.loads(text, parse_constant=_reject_json_constant))
     except ValueError:
         return False, None
-    if not isinstance(parsed, dict):
-        return False, None
-    return True, parsed
+    return (True, coerced) if isinstance(coerced, dict) else (False, None)
 
 
 def _format_tokens_short(n: int) -> str:

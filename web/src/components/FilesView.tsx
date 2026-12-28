@@ -116,7 +116,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   };
 
   const saveFile = useCallback(async () => {
-    if (!fileData || !selectedPath || saving || fileData.isBinary) return;
+    if (!fileData || !selectedPath || saving || fileData.isBinary || fileData.tooLarge || fileData.truncated) return;
     setSaving(true);
     try {
       const res = await api.writeFile(projectId, selectedPath, editorText, fileData.sha256);
@@ -141,7 +141,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-        if (rightTab === "editor" && selectedPath && dirty) {
+        if (rightTab === "editor" && selectedPath && dirty && fileData && !fileData.isBinary && !fileData.tooLarge && !fileData.truncated) {
           e.preventDefault();
           void saveFile();
         }
@@ -149,7 +149,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rightTab, selectedPath, dirty, saveFile]);
+  }, [rightTab, selectedPath, dirty, fileData, saveFile]);
 
   const toggleDir = (relPath: string) => {
     const next = !expanded[relPath];
@@ -369,7 +369,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!dirty || saving}
+              disabled={!dirty || saving || fileData.tooLarge || fileData.truncated}
               onClick={() => void saveFile()}
             >
               <Save size={14} /> {saving ? "儲存中..." : "儲存 (Ctrl+S)"}
@@ -455,13 +455,16 @@ export const FilesView: React.FC<FilesViewProps> = ({
                     此檔案大小為 {(fileData.size / 1024).toFixed(1)} KB，不提供純文字編輯。
                   </div>
                 </div>
+              ) : fileData.tooLarge || fileData.truncated ? (
+                <div className="empty-pane-state">
+                  <FileCode2 size={24} />
+                  <div className="empty-pane-title">檔案過大（唯讀）</div>
+                  <div className="empty-pane-sub">
+                    此檔案大小為 {formatByteSize(fileData.size)}，超過 2 MB 網頁編輯器直接編輯上限，已停用編輯與儲存以避免覆寫遺失資料。
+                  </div>
+                </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 8 }}>
-                  {fileData.truncated && (
-                    <div className="badge badge-warn">
-                      檔案超過 2 MB，僅顯示前段內容（唯讀保護建議不要直接覆寫）。
-                    </div>
-                  )}
                   <textarea
                     className="code-editor"
                     value={editorText}

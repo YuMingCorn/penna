@@ -44,7 +44,11 @@ from penna.utils.path_safety import (
 from penna.utils.remote import normalize_remote_posix, validate_remote_posix_input
 
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
-_CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
+_CLEARED_PREFIXES = (
+    "[Previous tool output cleared to save context",
+    "[舊的工具輸出已清除",
+    "<context-pointer",
+)
 _STALE_HASH_MAX_BYTES = 16 * 1024 * 1024
 _READ_LEDGER_MAX_ENTRIES = 64
 _READ_LEDGER_BODY_PROBE_CHARS = 256
@@ -66,23 +70,42 @@ def _decode_read_text(raw_bytes: bytes) -> tuple[str, str, int]:
     return text, encoding, nul_count
 
 
-def _cut_oversized_first_line(row: str, budget: int) -> str:
-    return f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]"
+def _cut_oversized_first_line(row: str, char_budget: int, token_budget: int = 0) -> str:
+    suffix = f" ... [line cut: it has {len(row)} chars; the rest is not shown]"
+    limit = max(char_budget - len(suffix), 0)
+    if token_budget > 0 and limit > 0 and estimate_text(f"{row[:limit]}{suffix}") > token_budget:
+        lo, hi = 0, limit
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if estimate_text(f"{row[:mid]}{suffix}") <= token_budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        limit = lo
+    return f"{row[:limit]}{suffix}"
 
 
-def _whole_lines(rows: Iterable[str], budget: int, token_budget: int = 0) -> list[str]:
+def _whole_lines_with_cut(rows: Iterable[str], budget: int, token_budget: int = 0) -> tuple[list[str], bool]:
     out: list[str] = []
     used = tokens = 0
+    line_cut = False
     for row in rows:
         cost = estimate_text(row) + 1 if token_budget > 0 else 0
         if used + len(row) + 1 > budget or (token_budget > 0 and tokens + cost > token_budget):
             if not out:
-                out.append(_cut_oversized_first_line(row, min(budget, token_budget) if token_budget > 0 else budget))
+                char_budget = min(budget, token_budget * 4) if token_budget > 0 else budget
+                out.append(_cut_oversized_first_line(row, char_budget, token_budget))
+                line_cut = True
             break
         out.append(row)
         used += len(row) + 1
         tokens += cost
-    return out
+    return out, line_cut
+
+
+def _whole_lines(rows: Iterable[str], budget: int, token_budget: int = 0) -> list[str]:
+    shown, _ = _whole_lines_with_cut(rows, budget, token_budget)
+    return shown
 
 
 def read_token_budget(window: int) -> int:
@@ -100,7 +123,7 @@ def _window_of(ctx: ToolContext) -> int:
 
 
 def _page(rows: Iterable[str], total: int, start: int, note: str = "", token_budget: int = 0) -> str:
-    shown = _whole_lines(rows, int_constant("READ_MAX_OUTPUT") - READ_FOOTER_RESERVE, token_budget)
+    shown, line_cut = _whole_lines_with_cut(rows, int_constant("READ_MAX_OUTPUT") - READ_FOOTER_RESERVE, token_budget)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
     if rest > 0:
@@ -108,6 +131,11 @@ def _page(rows: Iterable[str], total: int, start: int, note: str = "", token_bud
         if token_budget > 0:
             body += f"\n[TRUNCATED: showing lines {start + 1}-{start + len(shown)} of {total} total lines; NOT end of file]"
         body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1}{more})"
+    elif line_cut:
+        body += (
+            f"\n[TRUNCATED: line {start + 1} of {total} exceeded the single-read budget and was cut; "
+            "NOT complete line content]"
+        )
     return body
 
 

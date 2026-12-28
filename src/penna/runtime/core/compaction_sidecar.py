@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from penna.config.defaults import int_constant
+from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
+    clamp_summary_budget,
+    compute_compaction_thresholds,
     estimate_text,
     estimate_tokens,
     incremental_summary_instruction,
@@ -34,7 +39,7 @@ from penna.context.precompute import (
 from penna.model.pool import NoModelConfiguredError
 from penna.model.sampling import Sampling
 from penna.utils import events as ev
-from penna.utils.redact import redact
+from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -60,6 +65,124 @@ class SidecarDispatchLike(Protocol):
 
     @property
     def shared_with_lead_ep(self) -> bool: ...
+
+
+def effective_window_cap(base_window: int, override: int) -> int:
+    """Clamp `base_window` down to a positive `override`, or return whichever side is positive."""
+    if base_window > 0 and override > 0:
+        return min(base_window, override)
+    return override if override > 0 else base_window
+
+
+def apply_window_override(
+    cfg: CompactionConfig,
+    base_win: int,
+    override: int | None,
+) -> tuple[CompactionConfig, int]:
+    """Return `(effective_cfg, effective_window)` when an ephemeral overflow calibration override is active."""
+    if override is None or override <= 0:
+        return cfg, 0
+    eff_window = effective_window_cap(base_win, override)
+    if cfg.policy is not None:
+        return cfg.at_window(eff_window), eff_window
+    clear_at, summarize_at = compute_compaction_thresholds(eff_window)
+    return replace(cfg, clear_at=min(cfg.clear_at, clear_at), summarize_at=min(cfg.summarize_at, summarize_at)), eff_window
+
+
+def compute_summary_budget_limit(
+    cfg: CompactionConfig,
+    system: str,
+    instruction: str,
+    *,
+    overflow: bool,
+    nine: bool,
+    eff_win: int,
+) -> int:
+    """Compute the input-token cap for a summary call, scaled proportionally for small context windows."""
+    sys_tokens = estimate_tokens([{"role": "system", "content": system}])
+    inst_tokens = estimate_text(instruction)
+    eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, eff_win)
+    output_reserve = clamp_summary_budget(
+        int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (eff_user_budget if nine else 0),
+        eff_win,
+    )
+    summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - sys_tokens
+    summary_limit = (
+        min(max(256, summary_budget), max(256, cfg.summarize_at // 2))
+        if overflow
+        else max(min(2_000, max(256, cfg.summarize_at // 4)), summary_budget)
+    )
+    if eff_win <= 0:
+        return summary_limit
+    hard_room = max(1, eff_win - sys_tokens - inst_tokens)
+    reserved_room = eff_win - sys_tokens - inst_tokens - output_reserve
+    return min(summary_limit, reserved_room if reserved_room >= 256 else hard_room)
+
+
+def read_deny_filter(agent: Agent) -> Callable[[Path], bool] | None:
+    """Return the agent's read-deny path predicate when permissions support it."""
+    perms = getattr(agent.services, "permissions", None)
+    factory = getattr(perms, "read_deny_filter", None)
+    if not callable(factory):
+        return None
+    raw = factory(agent.check_scope())
+    if not callable(raw):
+        return None
+    return lambda path: bool(raw(path))
+
+
+def known_secrets(agent: Agent) -> tuple[str, ...]:
+    """Collect deduplicated credential strings from child env and active model API keys."""
+    secrets: list[str] = []
+    child_env = getattr(agent.services, "child_env", None)
+    if child_env is not None:
+        for cred in getattr(child_env, "credentials", ()) or ():
+            if isinstance(cred, str) and len(cred) >= MIN_LITERAL_SECRET_CHARS:
+                secrets.append(cred)
+    for holder in (getattr(agent, "lead_model", None), getattr(agent.scope, "model", None)):
+        key = getattr(holder, "api_key", None)
+        if isinstance(key, str) and not is_placeholder_api_key(key) and len(key.strip()) >= MIN_LITERAL_SECRET_CHARS:
+            secrets.append(key.strip())
+    return tuple(dict.fromkeys(secrets))
+
+
+def worker_prompt_budget(
+    cfg: CompactionConfig,
+    system: str,
+    instruction: str,
+    *,
+    worker_window: int,
+    nine: bool,
+) -> tuple[int, int, int]:
+    """Return `(eff_user_budget, overhead, available)` tokens for a summary worker window."""
+    eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, worker_window)
+    output_reserve = clamp_summary_budget(
+        int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (eff_user_budget if nine else 0),
+        worker_window,
+    )
+    overhead = estimate_tokens([{"role": "system", "content": system}]) + estimate_text(instruction)
+    return eff_user_budget, overhead, worker_window - overhead - output_reserve
+
+
+_MsgList = TypeVar("_MsgList")
+
+
+def shrink_messages_for_worker(
+    messages: _MsgList,
+    *,
+    worker_window: int,
+    overhead: int,
+    available: int,
+    shrink_fn: Callable[[_MsgList, int], _MsgList],
+    fallback_fn: Callable[[_MsgList], _MsgList],
+) -> _MsgList:
+    """Shrink summary input messages to fit a pinned small worker when lead fallback is unavailable."""
+    if available > 0:
+        return shrink_fn(messages, available)
+    hard_available = worker_window - overhead
+    if hard_available > 0:
+        return shrink_fn(messages, hard_available)
+    return fallback_fn(messages)
 
 
 def resolve_summary_timeout_s(
@@ -239,99 +362,105 @@ async def start_sidecar(
         return []
     if dispatched is None:
         return []
-    compact_model = dispatched.model
     reservation = dispatched.reservation
-    if not can_run_concurrent_sidecar(agent, dispatched):
-        if reservation is not None:
-            reservation.release()
-        return []
-    shares = dispatched.shares_for_prefix
-    worker_window = dispatched.worker_window
-    previous = parse_user_messages(view[:snapshot])
-    if not shares and worker_window > 0:
-        prior_summary, delta_messages = split_anchored_summary(main[1 : snapshot + 1])
-        instruction = (
-            incremental_summary_instruction(prior_summary)
-            if prior_summary is not None
-            else precompute_instruction(
-                local=is_local_fn(agent),
-                carries_previous=previous is not None,
-                wrap_user_messages=True,
-            )
-        )
-        output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
-        overhead = estimate_tokens([main[0]]) + estimate_text(instruction)
-        available = min(
-            max(256, SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS - overhead),
-            worker_window - overhead - output_reserve,
-        )
-        if adapt_summary_messages(delta_messages, available) is None:
-            if reservation is not None:
-                reservation.release()
+    started = False
+    try:
+        compact_model = dispatched.model
+        if not can_run_concurrent_sidecar(agent, dispatched):
             return []
-    sys_hash = text_hash(agent.system_prompt_without_mode())
-    sidecar = Sidecar(
-        snapshot,
-        prefix_hash(view, snapshot),
-        sys_hash,
-        on_change=agent.sidecar_changed,
-        model=str(getattr(compact_model, "name", "") or ""),
-        prefix_epoch=session.prefix_epoch,
-        prefix_refs=tuple(view[:snapshot]),
-    )
-
-    def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
-        agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
-
-    def timeout_for_tokens(input_tokens: int) -> float:
-        return timeout_fn(compact_model, input_tokens)
-
-    path_for = output_path_fn(agent)
-
-    async def write() -> str:
-        async def _call() -> str:
-            text = await run_shards(
-                compact_model,
-                main,
-                schemas,
-                snapshot,
-                cfg,
-                on_usage,
-                shares_server=shares,
-                window=worker_window,
-                cold_budget=cfg.summarize_at - estimate_text(system),
-                explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
-                local=is_local_fn(agent),
-                carries_previous=previous is not None,
-                window_matches_lead=shares,
-                sampling=sampling_fn(compact_model),
-                timeout_for_tokens=timeout_for_tokens,
-                path_for=path_for,
+        shares = dispatched.shares_for_prefix
+        worker_window = dispatched.worker_window
+        eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, worker_window)
+        previous = parse_user_messages(view[:snapshot])
+        if not shares and worker_window > 0:
+            prior_summary, delta_messages = split_anchored_summary(main[1 : snapshot + 1])
+            instruction = (
+                incremental_summary_instruction(prior_summary)
+                if prior_summary is not None
+                else precompute_instruction(
+                    local=is_local_fn(agent),
+                    carries_previous=previous is not None,
+                    wrap_user_messages=True,
+                )
             )
-            text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
-            if rebuilt:
-                sidecar.user_messages_rebuilt = True
-                session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
-            return text
+            output_reserve = clamp_summary_budget(
+                int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + eff_user_budget,
+                worker_window,
+            )
+            overhead = estimate_tokens([main[0]]) + estimate_text(instruction)
+            available = min(
+                max(256, SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS - overhead),
+                worker_window - overhead - output_reserve,
+            )
+            if adapt_summary_messages(delta_messages, available) is None:
+                return []
+        sys_hash = text_hash(agent.system_prompt_without_mode())
+        sidecar = Sidecar(
+            snapshot,
+            prefix_hash(view, snapshot),
+            sys_hash,
+            on_change=agent.sidecar_changed,
+            model=str(getattr(compact_model, "name", "") or ""),
+            prefix_epoch=session.prefix_epoch,
+            prefix_refs=tuple(view[:snapshot]),
+        )
 
-        try:
-            if reservation is not None:
-                async with reservation.hold(
-                    shared_with_lead=dispatched.shared_with_lead_ep,
-                    background=True,
-                ):
-                    return await _call()
-            return await _call()
-        finally:
-            if reservation is not None:
-                reservation.release()
+        def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
+            agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
 
-    agent.sidecar = sidecar
-    agent.sidecar_changed(sidecar)
-    sidecar.start(write)
-    if reservation is not None and sidecar.task is not None:
-        sidecar.task.add_done_callback(lambda _t: reservation.release())
-    return [ev.SidecarStarted(snapshot=snapshot, tokens_before=before)]
+        def timeout_for_tokens(input_tokens: int) -> float:
+            return timeout_fn(compact_model, input_tokens)
+
+        path_for = output_path_fn(agent)
+
+        async def write() -> str:
+            async def _call() -> str:
+                text = await run_shards(
+                    compact_model,
+                    main,
+                    schemas,
+                    snapshot,
+                    cfg,
+                    on_usage,
+                    shares_server=shares,
+                    window=worker_window,
+                    cold_budget=cfg.summarize_at - estimate_text(system),
+                    explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
+                    local=is_local_fn(agent),
+                    carries_previous=previous is not None,
+                    window_matches_lead=shares,
+                    sampling=sampling_fn(compact_model),
+                    timeout_for_tokens=timeout_for_tokens,
+                    path_for=path_for,
+                )
+                text, rebuilt = carry_forward(text, previous, eff_user_budget, view[:snapshot])
+                if rebuilt:
+                    sidecar.user_messages_rebuilt = True
+                    session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
+                return text
+
+            try:
+                if reservation is not None:
+                    async with reservation.hold(
+                        shared_with_lead=dispatched.shared_with_lead_ep,
+                        background=True,
+                    ):
+                        return await _call()
+                return await _call()
+            finally:
+                if reservation is not None:
+                    reservation.release()
+
+        agent.sidecar = sidecar
+        agent.sidecar_changed(sidecar)
+        sidecar.start(write)
+        started = True
+        if reservation is not None and sidecar.task is not None:
+            sidecar.task.add_done_callback(lambda _t: reservation.release())
+        return [ev.SidecarStarted(snapshot=snapshot, tokens_before=before)]
+    finally:
+        if not started and reservation is not None:
+            reservation.release()
 
 
 class SidecarPassLike(Protocol):

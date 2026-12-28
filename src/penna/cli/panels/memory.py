@@ -692,13 +692,12 @@ class MemoryPanel:
         badge_w = 10
         title_w = max(8, width - 2 - badge_w)
         rows_h = max(1, height - 1)
-        header: Fragments = [(
-            DIM,
-            "  " + fit("主題 / 檔案", title_w) + fit("SHA-256", badge_w),
-        )]
-        out: list[Fragments] = [clip(header, width)]
         if not self.entries:
-            out.append([(MUTED, "  （尚無記憶主題）")])
+            header: Fragments = [(
+                DIM,
+                "  " + fit("主題 / 檔案", title_w) + fit("SHA-256", badge_w),
+            )]
+            out: list[Fragments] = [clip(header, width), [(MUTED, "  （尚無記憶主題）")]]
             out += [[] for _ in range(max(0, height - len(out)))]
             return out[:height]
 
@@ -713,15 +712,27 @@ class MemoryPanel:
             top += 1
         self._list_top = top
 
+        body_rows: list[Fragments] = []
         used = 0
+        visible_end = top
         for i in range(top, len(row_blocks)):
             block = row_blocks[i]
             if used and used + len(block) > rows_h:
                 break
-            out.extend(block[: max(0, rows_h - used)])
+            body_rows.extend(block[: max(0, rows_h - used)])
             used += len(block)
+            visible_end = i + 1
             if used >= rows_h:
                 break
+
+        visible_count = max(1, visible_end - top)
+        total = len(self.entries)
+        col_title = f"主題 / 檔案 (第 {top + 1}–{visible_end} / {total} 筆)" if visible_count < total else "主題 / 檔案"
+        header = [(
+            DIM,
+            "  " + fit(col_title, title_w) + fit("SHA-256", badge_w),
+        )]
+        out = [clip(header, width), *body_rows]
         out += [[] for _ in range(max(0, height - len(out)))]
         return out[:height]
 

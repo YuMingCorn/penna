@@ -35,13 +35,13 @@ Penna 將長期留存的專案筆記保存在單一儲存庫範圍目錄中，�
 
 背景萃取預設每 `3` 個回合批次觸發一次（`DEFAULT_TURN_BATCH_TURNS`），逾時上限為 `120.0` 秒（`MEMORY_EXTRACTION_TIMEOUT_S`）。在單槽位端點上，系統會自動禮讓對話中的批次，並保留壓縮前與正常結束時的萃取。壓縮前萃取最長等待 `15.0` 秒（`PRE_COMPACT_EXTRACTION_TIMEOUT_S`）。
 
-整理（Consolidation）為手動或達門檻觸發的無工具維護流程，用來合併重疊筆記並清除過期條目。`src/penna/context/memory/extract.py` 的預設門檻為 `CONSOLIDATION_MIN_TOPICS = 2`、`CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`、`CONSOLIDATION_COOLDOWN_SECONDS = 86400` 與 `CONSOLIDATION_MIN_SESSIONS = 5`。
+整理（Consolidation）為手動或達門檻觸發的無工具維護流程，用來合併重疊筆記並清除過期條目。`src/penna/context/memory/extract.py` 的預設門檻為 `CONSOLIDATION_MIN_TOPICS = 2`、`CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`、`CONSOLIDATION_COOLDOWN_SECONDS = 86400` 與 `CONSOLIDATION_MIN_SESSIONS = 5`。`src/penna/context/memory/budgets.py` 會針對最多 40 個主題套用自適應摘錄注水預算（water-filling），並追蹤 `omitted_topics` 以正確控制整理冷卻閘門。
 
 ### 寫入邊界與 `/memory`
 
 子代理、未信任工作區與單次 `-p` 執行對記憶庫皆為唯讀。僅在確實需要於受信任工作區非互動寫入記憶時，才對 `-p` 傳入 `--allow-memory-write`。
 
-執行 `/memory` 開啟互動式記憶面板，或使用下列子指令：
+執行 `/memory` 開啟互動式記憶面板（TUI 會顯示可見範圍指標 `第 X–Y / N 筆`；Web Studio `MemoryPanel` 支援搜尋篩選並保留選取狀態），或使用下列子指令：
 
 - `/memory status` 顯示記憶庫路徑、上限與雜湊清單狀態。
 - `/memory list` 列出已索引的主題筆記。

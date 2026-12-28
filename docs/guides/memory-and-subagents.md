@@ -35,13 +35,13 @@ Configure memory behavior with these settings keys.
 
 Background extraction batches every `3` turns (`DEFAULT_TURN_BATCH_TURNS`) with a `120.0` second timeout (`MEMORY_EXTRACTION_TIMEOUT_S`). It yields mid-conversation batches on single-slot endpoints. Pre-compaction extraction waits up to `15.0` seconds (`PRE_COMPACT_EXTRACTION_TIMEOUT_S`).
 
-Consolidation is a manual or threshold-gated zero-tool pass that merges overlapping notes and prunes stale entries. Default thresholds in `src/penna/context/memory/extract.py` are `CONSOLIDATION_MIN_TOPICS = 2`, `CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`, `CONSOLIDATION_COOLDOWN_SECONDS = 86400`, and `CONSOLIDATION_MIN_SESSIONS = 5`.
+Consolidation is a manual or threshold-gated zero-tool pass that merges overlapping notes and prunes stale entries. Default thresholds in `src/penna/context/memory/extract.py` are `CONSOLIDATION_MIN_TOPICS = 2`, `CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`, `CONSOLIDATION_COOLDOWN_SECONDS = 86400`, and `CONSOLIDATION_MIN_SESSIONS = 5`. Prompt budgeting in `src/penna/context/memory/budgets.py` applies adaptive excerpt water-filling across up to 40 topics and tracks `omitted_topics` to gate consolidation cooldowns accurately.
 
 ### Write boundaries and `/memory`
 
 Memory is read-only for subagents, untrusted workspaces, and single-shot `-p` runs. Pass `--allow-memory-write` with `-p` only when you want non-interactive memory writes in a trusted workspace.
 
-Run `/memory` to open the interactive memory panel, or run one of these subcommands:
+Run `/memory` to open the interactive memory panel (which shows the visible range indicator `第 X–Y / N 筆` in the TUI; Web Studio `MemoryPanel` adds search/filter and selection retention), or run one of these subcommands:
 
 - `/memory status` shows the store path, limits, and manifest state.
 - `/memory list` lists indexed topic notes.
