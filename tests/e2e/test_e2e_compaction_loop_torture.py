@@ -1669,4 +1669,4 @@ def test_e2e_m10c_pdf_respects_package_size_and_line_limits(tmp_path: Path) -> N
 
     capped = read_pdf(small_pdf, max_lines=4)
     assert len(capped) == 5
-    assert capped[-1] == "... (stopped after 4 lines)"
+    assert capped[-1] == '... (stopped after 4 lines; pass pages="2-4" (of 4) to continue)'
