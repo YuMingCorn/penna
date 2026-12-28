@@ -12,7 +12,7 @@ from typing import Literal
 
 from penna.config.defaults import set_constant_overrides
 from penna.config.modes import normalize_mode
-from penna.config.primitives import ChildEnv
+from penna.config.primitives import ChildEnv, user_config_dir
 from penna.context.config import (
     Config,
     apply_model_profile,
@@ -88,7 +88,12 @@ from penna.web.projection import (
     serialize_controller,
     serialize_stored_attachment,
 )
-from penna.web.projects import ProjectEntry, ProjectRegistry, scan_session_summaries
+from penna.web.projects import (
+    ProjectEntry,
+    ProjectRegistry,
+    is_forbidden_project_root,
+    scan_session_summaries,
+)
 from penna.web.turns import (
     ManagedSession,
     SessionTurnMixin,
@@ -132,7 +137,7 @@ class SessionManager(SessionTurnMixin):
 
     def __init__(
         self,
-        initial_workdir: Path,
+        initial_workdir: Path | None,
         *,
         hub: WsHub,
         approvals: ApprovalBroker,
@@ -141,7 +146,12 @@ class SessionManager(SessionTurnMixin):
         attachments_dir: Path | None = None,
         model_pool_override: ModelPool | None = None,
     ) -> None:
-        self.initial_workdir = initial_workdir.resolve()
+        resolved_initial = initial_workdir.resolve() if initial_workdir is not None else None
+        self.initial_workdir: Path | None = (
+            None
+            if resolved_initial is None or is_forbidden_project_root(resolved_initial)
+            else resolved_initial
+        )
         self.hub = hub
         self.approvals = approvals
         self._config_dir = config_dir
@@ -341,29 +351,49 @@ class SessionManager(SessionTurnMixin):
                 managed.agent.scope.session.release_controller()
         managed.controller_lease = None
 
-    def load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
-        """Load resolved workspace Config, Settings, ChildEnv, and project dotenv names."""
-        restricted = self.is_workspace_restricted(workdir)
+    def default_workdir(self) -> Path | None:
+        """Return the launch workspace or most recently opened valid project, else None."""
+        if self.initial_workdir is not None:
+            return self.initial_workdir
+        for entry in self.registry.list_projects():
+            candidate = Path(entry.path).resolve()
+            if candidate.is_dir() and not is_forbidden_project_root(candidate):
+                return candidate
+        return None
+
+    def _load_env_and_settings(self, workdir: Path | None) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
+        if workdir is None or is_forbidden_project_root(workdir):
+            safe_dir = (self._config_dir if self._config_dir is not None else user_config_dir()).resolve()
+            restricted = True
+            settings = load_settings(safe_dir, include_project=False)
+            cfg_workdir = safe_dir
+        else:
+            restricted = self.is_workspace_restricted(workdir)
+            settings = load_settings(workdir, restrict_project=restricted)
+            cfg_workdir = workdir
         loaded = load_env()
         child_env = ChildEnv()
         child_env.dotenv_names |= loaded.names
-        settings = load_settings(workdir, restrict_project=restricted)
         set_constant_overrides(settings.constants)
         inputs = collect_sources(loaded, child_env.dotenv_names, {})
         resolved = resolve_config_settings(inputs, settings.layers, settings.generated_settings())
         cfg = Config.from_resolved(resolved)
-        cfg.workdir = workdir
+        cfg.workdir = cfg_workdir
         cfg.restrict_project = restricted
         cfg.source_inputs = inputs
         apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
         return cfg, settings, child_env, loaded.project_dotenv_names
 
+    def load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
+        """Load resolved workspace Config, Settings, ChildEnv, and project dotenv names."""
+        return self._load_env_and_settings(workdir)
+
     def get_shared_pool(self, workdir: Path | None = None) -> ModelPool:
         """Return the process-wide shared ModelPool, building it lazily if needed."""
         if self._shared_pool is not None:
             return self._shared_pool
-        target = workdir if workdir is not None else self.initial_workdir
-        cfg, settings, child_env, _ = self.load_workspace_env_and_settings(target)
+        target = workdir if workdir is not None else self.default_workdir()
+        cfg, settings, child_env, _ = self._load_env_and_settings(target)
         node_errors: list[str] = []
         node_warnings: list[str] = []
         default_node = default_node_config(settings, cfg, node_errors, node_warnings)
@@ -382,8 +412,8 @@ class SessionManager(SessionTurnMixin):
         async with self._pool_lock:
             if self._model_pool_override is not None:
                 return self._model_pool_override
-            target = workdir if workdir is not None else self.initial_workdir
-            cfg, settings, child_env, _ = self.load_workspace_env_and_settings(target)
+            target = workdir if workdir is not None else self.default_workdir()
+            cfg, settings, child_env, _ = self._load_env_and_settings(target)
             node_errors: list[str] = []
             node_warnings: list[str] = []
             default_node = default_node_config(settings, cfg, node_errors, node_warnings)

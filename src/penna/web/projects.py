@@ -27,6 +27,7 @@ __all__ = [
     "ProjectEntry",
     "ProjectRegistry",
     "SessionSummary",
+    "is_forbidden_project_root",
     "make_project_id",
     "scan_session_summaries",
 ]
@@ -268,11 +269,13 @@ def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) 
     return summaries
 
 
-def _is_forbidden_project_root(candidate: Path) -> bool:
-    if candidate.parent == candidate:
+def is_forbidden_project_root(candidate: Path) -> bool:
+    """Return True when ``candidate`` resolves to a filesystem root or the user's home directory."""
+    resolved = candidate.expanduser().resolve()
+    if resolved.parent == resolved:
         return True
     try:
-        if candidate == Path.home().resolve():
+        if resolved == Path.home().resolve():
             return True
     except RuntimeError:
         pass
@@ -282,12 +285,15 @@ def _is_forbidden_project_root(candidate: Path) -> bool:
 class ProjectRegistry:
     """File-backed registry of local workspaces exposed in the Web sidebar."""
 
-    def __init__(self, initial_workdir: Path, *, config_dir: Path | None = None) -> None:
+    def __init__(self, initial_workdir: Path | None = None, *, config_dir: Path | None = None) -> None:
         self._config_dir = config_dir if config_dir is not None else user_config_dir()
         self._registry_path = self._config_dir / _REGISTRY_FILENAME
         self._projects: dict[str, ProjectEntry] = {}
         self._load()
-        self.ensure_project(initial_workdir)
+        if initial_workdir is not None:
+            candidate = Path(initial_workdir).expanduser().resolve()
+            if not is_forbidden_project_root(candidate):
+                self.ensure_project(candidate)
 
     def _load(self) -> None:
         if not self._registry_path.is_file():
@@ -344,7 +350,7 @@ class ProjectRegistry:
         candidate = Path(path_input).expanduser().resolve()
         if not candidate.is_dir():
             raise ValueError(f"Directory does not exist: {candidate}")
-        if _is_forbidden_project_root(candidate):
+        if is_forbidden_project_root(candidate):
             raise ValueError(f"Cannot register root or home directory as a project: {candidate}")
         now = time.time()
         pid = make_project_id(candidate)

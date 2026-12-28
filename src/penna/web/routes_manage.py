@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from penna.config.defaults import CONSTANTS, GROUPS, constant, set_constant_overrides
-from penna.config.primitives import PROVIDER_NAMES, mask_url_password
+from penna.config.primitives import PROVIDER_NAMES, mask_url_password, penna_home
 from penna.config.specs import CONFIG_GROUPS, CONFIG_SPECS
 from penna.context.config import (
     activate_user_env_var,
@@ -81,13 +81,35 @@ def _as_scope(raw: object, default: Scope = "user") -> Scope:
     raise ValueError(f"Unsupported settings scope: {raw!r}")
 
 
-def _resolve_workdir(manager: SessionManager, project_id: str | None) -> Path:
+def _resolve_workdir(manager: SessionManager, project_id: str | None) -> Path | None:
     if project_id:
         entry = manager.registry.get(project_id)
         if entry is None:
             raise KeyError(f"Unknown project: {project_id}")
         return Path(entry.path)
-    return manager.initial_workdir
+    return manager.default_workdir()
+
+
+def _require_project_workdir(manager: SessionManager, project_id: str) -> Path:
+    entry = manager.registry.get(project_id)
+    if entry is None:
+        raise KeyError(f"Unknown project: {project_id}")
+    return Path(entry.path)
+
+
+def _user_scope_args() -> tuple[Path, Path, dict[str, Path]]:
+    user_dir = penna_home()
+    user_path = user_dir / "settings.json"
+    return user_dir, user_path, {"user": user_path}
+
+
+def _reject_non_user_scope_without_project(scope: Scope, workdir: Path | None) -> JSONResponse | None:
+    if workdir is None and scope != "user":
+        return JSONResponse(
+            {"error": "No active project selected; only 'user' scope is available."},
+            status_code=400,
+        )
+    return None
 
 
 def _serialize_probe(probe: object | None) -> dict[str, object] | None:
@@ -108,12 +130,16 @@ def _serialize_node(
     pool: ModelPool,
     name: str,
     cfg: ModelNodeConfig,
-    workdir: Path,
+    workdir: Path | None,
 ) -> dict[str, object]:
     slots, slot_source = pool.node_slot_info(name)
     model_obj = pool.models.get(name)
     last_probe = getattr(model_obj, "last_probe", None) if model_obj is not None else None
-    owner = node_owning_scope(name, workdir)
+    if workdir is not None:
+        owner = node_owning_scope(name, workdir)
+    else:
+        user_dir, _, scope_paths = _user_scope_args()
+        owner = node_owning_scope(name, user_dir, scope_paths=scope_paths)
     return {
         "name": name,
         "provider": cfg.provider,
@@ -189,8 +215,12 @@ def _project_memory_store(workdir: Path) -> FileMemoryStore:
     return stores[0]
 
 
-def _build_settings_view_sync(manager: SessionManager, workdir: Path) -> dict[str, object]:
-    settings = load_settings(workdir)
+def _build_settings_view_sync(manager: SessionManager, workdir: Path | None) -> dict[str, object]:
+    settings = (
+        load_settings(workdir)
+        if workdir is not None
+        else load_settings(penna_home(), include_project=False)
+    )
     set_constant_overrides(settings.constants)
     pool = manager.get_shared_pool(workdir)
 
@@ -244,7 +274,7 @@ def _build_settings_view_sync(manager: SessionManager, workdir: Path) -> dict[st
         for role in VALID_ROLES
     }
     return {
-        "workdir": str(workdir),
+        "workdir": str(workdir) if workdir is not None else "",
         "providers": list(PROVIDER_NAMES),
         "roles": list(VALID_ROLES),
         "configGroups": [{"id": g.id, "title": g.title, "description": g.description} for g in CONFIG_GROUPS],
@@ -385,7 +415,14 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _resolve_workdir(manager, project_id)
             if not key or key not in CONFIG_SPECS:
                 return JSONResponse({"error": f"Unknown config key: {key!r}"}, status_code=400)
-            ok = save_setting(key, body.get("value"), scope=scope, workdir=workdir)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
+            if workdir is not None:
+                ok = save_setting(key, body.get("value"), scope=scope, workdir=workdir)
+            else:
+                user_dir, user_path, _ = _user_scope_args()
+                ok = save_setting(key, body.get("value"), scope="user", workdir=user_dir, path=user_path)
             if not ok:
                 return JSONResponse({"error": f"Failed to persist setting {key!r}."}, status_code=500)
         except KeyError as exc:
@@ -404,7 +441,14 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         try:
             scope = _as_scope(scope_raw, default="user")
             workdir = _resolve_workdir(manager, project_id)
-            changed = reset_setting(key, scope=scope, workdir=workdir)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
+            if workdir is not None:
+                changed = reset_setting(key, scope=scope, workdir=workdir)
+            else:
+                user_dir, _, _ = _user_scope_args()
+                changed = reset_setting(key, scope="user", workdir=user_dir)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except ValueError as exc:
@@ -421,10 +465,20 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
-            ok = save_constant(name, body.get("value"), scope=scope, workdir=workdir)
-            if not ok:
-                return JSONResponse({"error": f"Failed to persist constant {name!r}."}, status_code=500)
-            settings = load_settings(workdir)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
+            if workdir is not None:
+                ok = save_constant(name, body.get("value"), scope=scope, workdir=workdir)
+                if not ok:
+                    return JSONResponse({"error": f"Failed to persist constant {name!r}."}, status_code=500)
+                settings = load_settings(workdir)
+            else:
+                user_dir, user_path, _ = _user_scope_args()
+                ok = save_constant(name, body.get("value"), scope="user", workdir=user_dir, path=user_path)
+                if not ok:
+                    return JSONResponse({"error": f"Failed to persist constant {name!r}."}, status_code=500)
+                settings = load_settings(user_dir, include_project=False)
             set_constant_overrides(settings.constants)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -439,8 +493,16 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         try:
             scope = _as_scope(scope_raw, default="user")
             workdir = _resolve_workdir(manager, project_id)
-            changed = reset_constant(name, scope=scope, workdir=workdir)
-            settings = load_settings(workdir)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
+            if workdir is not None:
+                changed = reset_constant(name, scope=scope, workdir=workdir)
+                settings = load_settings(workdir)
+            else:
+                user_dir, user_path, _ = _user_scope_args()
+                changed = reset_constant(name, scope="user", workdir=user_dir, path=user_path)
+                settings = load_settings(user_dir, include_project=False)
             set_constant_overrides(settings.constants)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -458,14 +520,28 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
             node_dict = _build_node_dict(body, name)
-            if old_name and old_name != name:
-                ok, err = rename_node_across_scopes(old_name, name, node_dict, scope, workdir)
-                if not ok:
-                    return JSONResponse({"error": err or "Rename failed."}, status_code=400)
+            if workdir is not None:
+                if old_name and old_name != name:
+                    ok, err = rename_node_across_scopes(old_name, name, node_dict, scope, workdir)
+                    if not ok:
+                        return JSONResponse({"error": err or "Rename failed."}, status_code=400)
+                else:
+                    path = settings_path_for_scope(scope, workdir)
+                    if not save_local_node(path, name, node_dict):
+                        return JSONResponse({"error": f"Failed to write node {name!r}."}, status_code=500)
             else:
-                path = settings_path_for_scope(scope, workdir)
-                if not save_local_node(path, name, node_dict):
+                user_dir, user_path, scope_paths = _user_scope_args()
+                if old_name and old_name != name:
+                    ok, err = rename_node_across_scopes(
+                        old_name, name, node_dict, "user", user_dir, scope_paths=scope_paths
+                    )
+                    if not ok:
+                        return JSONResponse({"error": err or "Rename failed."}, status_code=400)
+                elif not save_local_node(user_path, name, node_dict):
                     return JSONResponse({"error": f"Failed to write node {name!r}."}, status_code=500)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -486,7 +562,16 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        res = delete_node_across_scopes(name, workdir, target_scope=target_scope)
+        if workdir is not None:
+            res = delete_node_across_scopes(name, workdir, target_scope=target_scope)
+        else:
+            if target_scope is not None and target_scope != "user":
+                return JSONResponse(
+                    {"error": "No active project selected; only 'user' scope is available."},
+                    status_code=400,
+                )
+            user_dir, _, scope_paths = _user_scope_args()
+            res = delete_node_across_scopes(name, user_dir, target_scope="user", scope_paths=scope_paths)
         if not res.ok:
             return JSONResponse({"error": res.error or f"Failed to delete node {name!r}."}, status_code=400)
         await manager.reload_shared_pool(workdir)
@@ -509,7 +594,13 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             if role not in VALID_ROLES:
                 return JSONResponse({"error": f"Invalid role {role!r}; valid: {', '.join(VALID_ROLES)}"}, status_code=400)
             workdir = _resolve_workdir(manager, project_id)
-            path = settings_path_for_scope(scope, workdir)
+            rejected = _reject_non_user_scope_without_project(scope, workdir)
+            if rejected is not None:
+                return rejected
+            if workdir is not None:
+                path = settings_path_for_scope(scope, workdir)
+            else:
+                _, path, _ = _user_scope_args()
             if not save_local_routing(path, role, node_name):
                 return JSONResponse({"error": f"Failed to update route for {role!r}."}, status_code=500)
         except KeyError as exc:
@@ -552,7 +643,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def list_memory(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         payload = await asyncio.to_thread(_list_memory_sync, workdir)
@@ -564,7 +655,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         if not rel:
             return JSONResponse({"error": "Query parameter 'rel' is required."}, status_code=400)
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         store = _project_memory_store(workdir)
@@ -583,7 +674,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def write_memory_entry(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
             body = await read_json_body(request)
             rel = str(body.get("rel") or "").strip()
             content = body.get("content")
@@ -615,7 +706,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         if not rel:
             return JSONResponse({"error": "Query parameter 'rel' is required."}, status_code=400)
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
             store = _project_memory_store(workdir)
             delete_memory(store, rel)
         except KeyError as exc:
@@ -629,7 +720,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def verify_memory_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         store = _project_memory_store(workdir)
@@ -646,7 +737,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def rehash_memory_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
             store = _project_memory_store(workdir)
             files = rehash_store(store)
         except KeyError as exc:
@@ -658,7 +749,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def consolidate_memory_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         store = _project_memory_store(workdir)
@@ -678,7 +769,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def list_plugins_route(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
         try:
-            workdir = _resolve_workdir(manager, project_id)
+            workdir = _require_project_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         payload = await asyncio.to_thread(_list_plugins_sync, workdir)

@@ -28,6 +28,7 @@ from penna.utils.attachments import (
 )
 from penna.web.approvals import ApprovalAction
 from penna.web.manager import RASTER_IMAGE_MEDIA_TYPES, SessionManager
+from penna.web.projects import is_forbidden_project_root
 
 __all__ = ["core_routes", "read_json_body", "require_manager"]
 
@@ -230,15 +231,17 @@ def _windows_drives() -> list[dict[str, object]]:
     return drives
 
 
-def _quick_access_dirs(initial_workdir: Path) -> list[dict[str, str]]:
+def _quick_access_dirs(initial_workdir: Path | None) -> list[dict[str, str]]:
     home = Path.home()
-    candidates: list[tuple[str, Path]] = [
-        ("目前工作區", initial_workdir),
+    candidates: list[tuple[str, Path]] = []
+    if initial_workdir is not None and not is_forbidden_project_root(initial_workdir):
+        candidates.append(("目前工作區", initial_workdir))
+    candidates.extend([
         ("使用者家目錄", home),
         ("桌面", home / "Desktop"),
         ("文件", home / "Documents"),
         ("下載", home / "Downloads"),
-    ]
+    ])
     seen: set[str] = set()
     items: list[dict[str, str]] = []
     for label, path in candidates:
@@ -262,7 +265,7 @@ def _breadcrumbs_for(target: Path) -> list[dict[str, str]]:
     return crumbs
 
 
-def _browse_system_dirs_sync(initial_workdir: Path, raw_path: str) -> tuple[int, dict[str, object]]:
+def _browse_system_dirs_sync(initial_workdir: Path | None, raw_path: str) -> tuple[int, dict[str, object]]:
     quick = _quick_access_dirs(initial_workdir)
     if not raw_path:
         if sys.platform == "win32":
