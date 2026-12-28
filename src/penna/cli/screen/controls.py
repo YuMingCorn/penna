@@ -20,7 +20,7 @@ from penna.cli.screen.transcript import (
     output_encoding,
     waiting_rows,
 )
-from penna.cli.theme import no_color_enabled
+from penna.cli.theme import current_theme, no_color_enabled
 from penna.cli.tui_state import AppStateStore, Focus
 
 
@@ -56,9 +56,45 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.SEARCH: (("Ctrl+R", " 上一筆"), ("Enter", " 選用"), ("Ctrl+C / Ctrl+G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
-    Focus.RUNNING: (("Enter", " 排隊待注入"), ("Esc", " 中斷")),
+    Focus.RUNNING: (("Enter", " 排隊待注入（主回合執行中）"), ("Esc", " 中斷")),
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("?", " 快捷鍵")),
 }
+
+
+def composer_bg_ready_hints(
+    bg_count: int,
+    *,
+    include_footer_hint: bool = False,
+) -> tuple[tuple[str, str], ...]:
+    """Return composer hint tuples when lead is idle while background work runs."""
+    hints: tuple[tuple[str, str], ...] = (
+        (f"背景執行中 ({bg_count})", " 可直接輸入"),
+        ("Enter", " 送出"),
+        ("Alt+Enter", " 換行"),
+        _SCROLL,
+        ("?", " 快捷鍵"),
+    )
+    if include_footer_hint:
+        return (*hints, ("↓", " 任務列"))
+    return hints
+
+
+def format_bg_ready_hints(
+    bg_count: int,
+    *,
+    include_footer_hint: bool = False,
+) -> Fragments:
+    """Render light-terminal-safe hint fragments for lead-idle + background-running state."""
+    t = current_theme()
+    frags: Fragments = [("", "  ")]
+    for idx, (key, desc) in enumerate(
+        composer_bg_ready_hints(bg_count, include_footer_hint=include_footer_hint)
+    ):
+        if idx:
+            frags.append(("dim", " · "))
+        frags.append((f"fg:{t.highlight_fg}", key))
+        frags.append(("dim", desc))
+    return frags
 
 
 class OutputControl(UIControl):

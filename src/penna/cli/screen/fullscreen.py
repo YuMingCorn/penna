@@ -516,7 +516,7 @@ class FullScreen:
             self._complete_draft()
 
     def has_draft(self) -> bool:
-        return bool(self.input_area.buffer.text.strip()) or bool(self._attachments)
+        return self._saved_draft_nonempty or bool(self.input_area.buffer.text.strip()) or bool(self._attachments)
 
     def take_pending(self) -> list[str | PromptInput | DeferredEchoPrompt | None]:
         pending, self._pending = self._pending, []
@@ -1135,18 +1135,8 @@ class FullScreen:
         clean, _ = extract_attachments_from_text(buf.text, self._attachments)
         return not clean.strip()
 
-    def _has_composer_draft(self) -> bool:
-        if self._saved_draft_nonempty:
-            return True
-        if self.question is not None:
-            return False
-        return bool(self.input_area.text.strip()) or bool(self._attachments)
-
     def _on_draft_changed(self, _buf: Buffer) -> None:
-        if self._swapping_draft:
-            return
-        if self._deferred_approvals > 0 and not self._has_composer_draft():
-            self._wake_deferred_approvals()
+        return
 
     def _wake_deferred_approvals(self) -> None:
         if self._approval_ready is not None:
@@ -1155,11 +1145,11 @@ class FullScreen:
     def _should_defer_approval(self, *, defer_when_drafting: bool) -> bool:
         if self.panel is not None or self._footer_sel is not None:
             return True
-        return bool(defer_when_drafting and self._has_composer_draft())
+        return bool(defer_when_drafting)
 
     async def wait_for_approval_slot(self, *, defer_when_drafting: bool = False) -> None:
-        """模態面板開啟中、底部面板選取中或輸入框有草稿時暫緩權限請求，避免搶佔焦點或與 _ask_lock 死結；
-        面板關閉、退出底部選取、草稿清空、按 Alt+A 或畫面關閉時放行。"""
+        """模態面板開啟中、底部面板選取中或屬於背景子代理權限請求時暫緩，避免搶佔焦點或與 _ask_lock 死結；
+        前景請求在面板關閉／退出底部選取後放行，背景請求不論輸入框是否空白都須由 Alt+A / /approve 主動展開。"""
         if self.closed or self._exit_requested or not self._should_defer_approval(defer_when_drafting=defer_when_drafting):
             return
         if self._approval_ready is None:
@@ -1245,21 +1235,14 @@ class FullScreen:
         )
 
     def _hint_fragments(self) -> Fragments:
-        """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
+        """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵與執行狀態。"""
         focus = self.focus()
         empty_input = not self.input_area.text
         in_footer = self._footer_sel is not None
         has_status = self._status_fn is not None
-        selectable_count: int | None = None
-        if (
-            self.footer_selectable_fn is not None
-            and not self.notice
-            and not (self.starting_up and not has_status and not in_footer)
-            and not in_footer
-            and focus == Focus.COMPOSER
-            and empty_input
-        ):
-            selectable_count = len(self._footer_selectable())
+        active = focus == Focus.COMPOSER and not self.notice and not in_footer and not (self.starting_up and not has_status)
+        bg_count = max(0, int(self.live_background_count())) if active and self.live_background_count is not None else 0
+        selectable_count = len(self._footer_selectable()) if active and empty_input and self.footer_selectable_fn is not None else None
         return hint_fragments(
             notice=self.notice,
             starting_up=self.starting_up,
@@ -1269,6 +1252,7 @@ class FullScreen:
             empty_input=empty_input,
             footer_visible_rows=self._footer_visible_rows,
             footer_selectable_rows=selectable_count,
+            background_active_count=bg_count,
         )
 
     def _choice_fragments(self) -> Fragments:
@@ -1505,7 +1489,7 @@ class FullScreen:
             buf = self.input_area.buffer
             draft = buf.document
             notice = self.notice                     # 換掉草稿不是使用者打字，通知留著
-            self._saved_draft_nonempty = bool(draft.text.strip())
+            self._saved_draft_nonempty = bool(draft.text.strip()) or bool(self._attachments)
             self._swapping_draft = True
             try:
                 buf.set_document(Document(), bypass_readonly=True)

@@ -47,10 +47,24 @@ export interface ChatComposerHandle {
   openModelMenu: () => void;
 }
 
+export function getComposerPlaceholder(
+  running: boolean,
+  backgroundActiveCount = 0
+): string {
+  if (running) {
+    return "主回合執行中，輸入後按 Enter 加入排隊佇列（回合結束後送出）";
+  }
+  if (backgroundActiveCount > 0) {
+    return `背景工作執行中（${backgroundActiveCount}），主對話可直接輸入並按 Enter 送出`;
+  }
+  return "輸入問題，或用 / 執行指令與載入 Skill、@ 引用檔案（Ctrl+K 指令面板）";
+}
+
 export interface ChatComposerProps {
   project: ProjectEntry | undefined;
   sessionId: string;
   running: boolean;
+  backgroundActiveCount?: number;
   stopping: boolean;
   modalOpen: boolean;
   lightboxOpen: boolean;
@@ -84,6 +98,7 @@ export const ChatComposer = React.memo(
         project,
         sessionId,
         running,
+        backgroundActiveCount = 0,
         stopping,
         modalOpen,
         lightboxOpen,
@@ -651,7 +666,7 @@ export const ChatComposer = React.memo(
                 onBlur={flushDraftPersist}
                 onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
-                placeholder="輸入問題，或用 / 執行指令與載入 Skill、@ 引用檔案（Ctrl+K 指令面板）"
+                placeholder={getComposerPlaceholder(running, backgroundActiveCount)}
                 rows={1}
               />
 

@@ -312,6 +312,133 @@ async def test_approval_broker_sibling_resolution_destructive_guard_and_question
 
 
 @pytest.mark.asyncio
+async def test_approval_broker_cancel_turn_scopes_to_agent_and_turn_id() -> None:
+    hub = WsHub()
+    broker = ApprovalBroker(hub)
+
+    # 1. Lead approval in turn-1 (must be cancelled).
+    t_lead_1 = asyncio.create_task(
+        broker.request_approval(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="tc-lead-1",
+            tool="Bash",
+            args={"command": "echo 1"},
+            reason="lead t1",
+            agent_name="lead",
+            turn_id="turn-1",
+        )
+    )
+    # 2. Lead approval with no turn_id (legacy untagged lead request; must be cancelled).
+    t_lead_untagged = asyncio.create_task(
+        broker.request_approval(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="tc-lead-u",
+            tool="Bash",
+            args={"command": "echo u"},
+            reason="lead untagged",
+            agent_name="lead",
+        )
+    )
+    # 3. Lead approval in turn-2 (must survive cancel_turn(turn_id="turn-1")).
+    t_lead_2 = asyncio.create_task(
+        broker.request_approval(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="tc-lead-2",
+            tool="Bash",
+            args={"command": "echo 2"},
+            reason="lead t2",
+            agent_name="lead",
+            turn_id="turn-2",
+        )
+    )
+    # 4. Background subagent approval in same session (must survive even with matching turn_id).
+    t_bg = asyncio.create_task(
+        broker.request_approval(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="tc-bg-1",
+            tool="Bash",
+            args={"command": "echo bg"},
+            reason="bg subagent",
+            agent_name="researcher-1",
+            turn_id="turn-1",
+        )
+    )
+    # 5. Lead question in turn-1 (must be cancelled) and turn-2 (must survive).
+    t_q1 = asyncio.create_task(
+        broker.request_question(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="q-1",
+            questions=[ev.Question(header="H1", question="Q1?")],
+            agent_name="lead",
+            turn_id="turn-1",
+        )
+    )
+    t_q2 = asyncio.create_task(
+        broker.request_question(
+            project_id="p1",
+            session_id="s1",
+            tool_call_id="q-2",
+            questions=[ev.Question(header="H2", question="Q2?")],
+            agent_name="lead",
+            turn_id="turn-2",
+        )
+    )
+    # 6. Lead approval in another session (must survive).
+    t_other_session = asyncio.create_task(
+        broker.request_approval(
+            project_id="p1",
+            session_id="s2",
+            tool_call_id="tc-s2",
+            tool="Bash",
+            args={"command": "echo s2"},
+            reason="other session",
+            agent_name="lead",
+            turn_id="turn-1",
+        )
+    )
+    await asyncio.sleep(0.01)
+
+    cancelled = broker.cancel_turn("s1", agent_name="lead", turn_id="turn-1", reason="Lead turn ended.")
+    assert cancelled == 3
+
+    r_lead_1 = await t_lead_1
+    r_lead_untagged = await t_lead_untagged
+    r_q1 = await t_q1
+    assert r_lead_1.allow is False and r_lead_1.message == "Lead turn ended."
+    assert r_lead_untagged.allow is False and r_lead_untagged.message == "Lead turn ended."
+    assert r_q1[0].skipped is True
+
+    # Remaining s1 items: t_lead_2, t_bg, t_q2. s2 item: t_other_session.
+    remaining_s1 = broker.list_approvals("s1")
+    assert {str(item["toolCallId"]) for item in remaining_s1} == {"tc-lead-2", "tc-bg-1"}
+    assert [str(item["toolCallId"]) for item in broker.list_questions("s1")] == ["q-2"]
+    assert broker.pending_count_for_session("s2") == 1
+    assert broker.user_wait_seconds("s1") >= 0.0
+
+    # Unscoped turn_id=None for lead cancels t_lead_2 and t_q2 while STILL preserving t_bg.
+    cancelled_lead_all = broker.cancel_turn("s1", agent_name="lead", reason="Lead stopped.")
+    assert cancelled_lead_all == 2
+    assert (await t_lead_2).allow is False
+    assert (await t_q2)[0].skipped is True
+    assert [str(item["toolCallId"]) for item in broker.list_approvals("s1")] == ["tc-bg-1"]
+
+    # True session teardown (cancel_session) clears the surviving background subagent approval.
+    broker.cancel_session("s1")
+    assert (await t_bg).allow is False
+    assert broker.pending_count_for_session("s1") == 0
+    assert broker.pending_count_for_session("s2") == 1
+    broker.cancel_session("s2")
+    assert (await t_other_session).allow is False
+
+    await hub.close_all()
+
+
+@pytest.mark.asyncio
 async def test_ws_client_close_and_write_loop_suppress_websocket_disconnect() -> None:
     class _DisconnectSocket:
         def __init__(self) -> None:

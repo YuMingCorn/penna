@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 
-from penna.cli.screen.controls import HINTS
+from penna.cli.screen.controls import HINTS, composer_bg_ready_hints
 from penna.cli.screen.transcript import (
     Fragments,
     ansi_fragments,
@@ -317,7 +317,7 @@ def rule_fragments(
         i, n = position
         return [(f"bold fg:{t.status_warn}", f" {scrolled_rule(i, n, width, unseen_output=unseen_output, tally=tally)} ")]
     if pending_approvals > 0:
-        badge = f" ⚠ 待核准 {pending_approvals} 件（清空輸入或按 Alt+A 處理） "
+        badge = f" ⚠ 待核准 {pending_approvals} 件（按 Alt+A 處理） "
         if get_cwidth(badge) > width - 2:
             badge = f" ⚠ 待核准 {pending_approvals} (Alt+A) "
         return [(f"bold fg:{t.status_error}", badge)]
@@ -336,6 +336,7 @@ def hint_fragments(
     empty_input: bool,
     footer_visible_rows: int,
     footer_selectable_rows: int | None = None,
+    background_active_count: int = 0,
 ) -> Fragments:
     """Render the hint/notice line beneath the composer input."""
     t = current_theme()
@@ -347,14 +348,20 @@ def hint_fragments(
     if in_footer:
         hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
     else:
-        hints = HINTS[focus]
         has_selectable = (
             footer_selectable_rows > 0
             if footer_selectable_rows is not None
             else footer_visible_rows > 0
         )
-        if focus == Focus.COMPOSER and empty_input and has_selectable:
-            hints = (*hints, ("↓", " 任務列"))
+        if focus == Focus.COMPOSER and background_active_count > 0:
+            hints = composer_bg_ready_hints(
+                background_active_count,
+                include_footer_hint=empty_input and has_selectable,
+            )
+        else:
+            hints = HINTS[focus]
+            if focus == Focus.COMPOSER and empty_input and has_selectable:
+                hints = (*hints, ("↓", " 任務列"))
     for idx, (key, desc) in enumerate(hints):
         if idx:
             frags.append(("dim", " · "))

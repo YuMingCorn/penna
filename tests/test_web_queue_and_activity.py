@@ -352,3 +352,97 @@ def test_web_jobs_tasks_rest_and_ws_events(
             assert frame["sessionId"] == sid
             assert frame["taskId"] == task.id
             assert any(t["id"] == task.id for t in frame["tasks"])
+
+
+def test_web_lead_turn_end_and_stop_preserve_background_subagent_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, cfg_dir = _setup_app(tmp_path / "bg_approval", llm_judges_enabled=False, with_model=True)
+    monkeypatch.setenv("PENNA_HOME", str(cfg_dir))
+    app = create_app(initial_workdir=repo, config_dir=cfg_dir)
+
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        mgr: SessionManager = app.state.manager
+        pid = client.get("/api/projects").json()["projects"][0]["id"]
+        sid = client.post(f"/api/projects/{pid}/sessions").json()["sessionId"]
+        managed = mgr.get_or_load_session(pid, sid)
+
+        # Register a live background subagent approval inside the ASGI event loop.
+        bg_future_holder: dict[str, asyncio.Task[object]] = {}
+
+        async def _spawn_bg_approval() -> None:
+            bg_future_holder["task"] = asyncio.create_task(
+                mgr.approvals.request_approval(
+                    project_id=pid,
+                    session_id=sid,
+                    tool_call_id="bg-tc-1",
+                    tool="Bash",
+                    args={"command": "echo hi"},
+                    reason="bg subagent",
+                    suggestion=["Bash(echo *)"],
+                    agent_name="worker-1",
+                )
+            )
+            await asyncio.sleep(0.01)
+
+        # Start first turn so managed.active_task lets us grab the server event loop,
+        # OR start a gated turn first to schedule bg approval on the same loop as the server.
+        gate = asyncio.Event()
+        fake_gated = _GateModel(gate=gate)
+        managed.agent.scope.model = fake_gated
+        r1 = client.post(
+            f"/api/projects/{pid}/sessions/{sid}/messages",
+            json={"text": "lead-one", "optimisticId": "opt-bg-1"},
+        )
+        assert r1.status_code == 202
+        deadline = time.time() + 5.0
+        while not (managed.running and fake_gated.calls >= 1):
+            assert time.time() < deadline
+            time.sleep(0.02)
+
+        assert managed.active_task is not None
+        server_loop = managed.active_task.get_loop()
+        asyncio.run_coroutine_threadsafe(_spawn_bg_approval(), server_loop).result(timeout=5.0)
+        bg_list = mgr.approvals.list_approvals(sid)
+        assert len(bg_list) == 1
+        assert bg_list[0]["agentName"] == "worker-1"
+        req_id = str(bg_list[0]["requestId"])
+
+        # Lead turn 1 finishes normally -> background subagent approval survives!
+        server_loop.call_soon_threadsafe(gate.set)
+        deadline = time.time() + 5.0
+        while managed.running:
+            assert time.time() < deadline
+            time.sleep(0.02)
+        surviving = mgr.approvals.list_approvals(sid)
+        assert [str(item["requestId"]) for item in surviving] == [req_id]
+
+        # Lead turn 2 is explicitly stopped via /stop -> background subagent approval still survives!
+        gate2 = asyncio.Event()
+        fake_gated2 = _GateModel(gate=gate2)
+        managed.agent.scope.model = fake_gated2
+        r2 = client.post(
+            f"/api/projects/{pid}/sessions/{sid}/messages",
+            json={"text": "lead-two", "optimisticId": "opt-bg-2"},
+        )
+        assert r2.status_code == 202
+        deadline = time.time() + 5.0
+        while not (managed.running and fake_gated2.calls >= 1):
+            assert time.time() < deadline
+            time.sleep(0.02)
+
+        stop_res = client.post(f"/api/projects/{pid}/sessions/{sid}/stop")
+        assert stop_res.status_code == 200
+        assert stop_res.json()["stopped"] is True
+        surviving_after_stop = mgr.approvals.list_approvals(sid)
+        assert [str(item["requestId"]) for item in surviving_after_stop] == [req_id]
+
+        # Resolve the surviving background approval cleanly.
+        ok, resolved_ids = mgr.approvals.resolve_approval(req_id, action="allow_once")
+        assert ok is True
+        assert resolved_ids == [req_id]
+        bg_result = asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(bg_future_holder["task"], timeout=2.0), server_loop
+        ).result(timeout=5.0)
+        assert getattr(bg_result, "allow", False) is True
+

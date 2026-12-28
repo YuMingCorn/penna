@@ -10,6 +10,7 @@ import type {
   ProjectEntry,
   SlashCatalogPayload,
   SlashResultCardData,
+  SubagentRow,
   ViewTab,
   WebAttachment,
 } from "../types";
@@ -97,6 +98,20 @@ export interface ChatViewProps {
     requestId: string,
     answers: { selected: string[]; text?: string; skipped?: boolean }[]
   ) => Promise<void>;
+}
+
+export function countActiveBackground(subagents: readonly SubagentRow[]): number {
+  let count = 0;
+  for (const row of subagents) {
+    if (
+      row.background &&
+      row.longLived &&
+      (row.status === "running" || row.status === "queued" || row.status === "waiting")
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 const STARTER_PROMPTS = [
@@ -585,6 +600,7 @@ export const ChatView = React.memo(
                 project={project}
                 sessionId={entry.sessionId}
                 running={entry.running}
+                backgroundActiveCount={countActiveBackground(entry.subagents)}
                 stopping={stopping}
                 modalOpen={modalOpen}
                 lightboxOpen={Boolean(lightboxItem)}

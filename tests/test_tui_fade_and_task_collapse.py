@@ -344,3 +344,167 @@ async def test_mark_tasks_turn_boundary_signals_dirty_and_collapses_immediately(
     mark_turn_boundary()
     after = screen._task_fragments()
     assert after == []
+
+
+@pytest.mark.asyncio
+async def test_background_approval_never_hijacks_empty_composer_or_modal_close() -> None:
+    screen = _screen()
+    assert screen.input_area.text == ""
+    assert screen.focus() == Focus.COMPOSER
+
+    acquired_1 = asyncio.Event()
+    acquired_2 = asyncio.Event()
+
+    async def _bg_wait(done: asyncio.Event) -> None:
+        await screen.wait_for_approval_slot(defer_when_drafting=True)
+        done.set()
+
+    t1 = asyncio.create_task(_bg_wait(acquired_1))
+    t2 = asyncio.create_task(_bg_wait(acquired_2))
+    await asyncio.sleep(0.02)
+
+    # Empty composer must NOT auto-switch background approvals into Focus.APPROVAL.
+    assert not acquired_1.is_set()
+    assert not acquired_2.is_set()
+    assert screen.focus() == Focus.COMPOSER
+    assert screen.question is None
+    assert screen.ui.store.get().pending_approvals == 2
+    assert "⚠ 待核准 2" in _flat(screen._rule_fragments())
+
+    # Typing and clearing composer back to empty must NOT wake parked background approvals.
+    screen.input_area.text = "draft message"
+    screen._on_draft_changed(screen.input_area.buffer)
+    screen.input_area.text = ""
+    screen._on_draft_changed(screen.input_area.buffer)
+    await asyncio.sleep(0.02)
+    assert not acquired_1.is_set()
+    assert not acquired_2.is_set()
+    assert screen.ui.store.get().pending_approvals == 2
+
+    # Opening and closing a modal must NOT wake background approvals (only foreground ones).
+    fg_acquired = asyncio.Event()
+
+    async def _fg_wait() -> None:
+        await screen.wait_for_approval_slot(defer_when_drafting=False)
+        fg_acquired.set()
+
+    screen.panel = SimpleNamespace(editing=False, render=lambda w, h: [])
+    tfg = asyncio.create_task(_fg_wait())
+    await asyncio.sleep(0.02)
+    assert not fg_acquired.is_set()
+    screen.panel = None
+    screen._wake_deferred_approvals()
+    await asyncio.wait_for(fg_acquired.wait(), timeout=1.0)
+    await asyncio.wait_for(tfg, timeout=1.0)
+    assert not acquired_1.is_set()
+    assert not acquired_2.is_set()
+
+    # Explicit Alt+A / open_deferred_approval grants exactly one parked background approval at a time.
+    assert screen.open_deferred_approval() is True
+    await asyncio.wait_for(acquired_1.wait(), timeout=1.0)
+    await asyncio.wait_for(t1, timeout=1.0)
+    await asyncio.sleep(0.02)
+    assert not acquired_2.is_set()
+    assert screen.ui.store.get().pending_approvals == 1
+
+    assert screen.open_deferred_approval() is True
+    await asyncio.wait_for(acquired_2.wait(), timeout=1.0)
+    await asyncio.wait_for(t2, timeout=1.0)
+    assert screen.ui.store.get().pending_approvals == 0
+    assert screen.open_deferred_approval() is False
+
+
+@pytest.mark.asyncio
+async def test_composer_draft_and_attachments_survive_approval_focus_transitions() -> None:
+    from prompt_toolkit.document import Document
+
+    from penna.utils.attachments import FileAttachment
+
+    screen = _screen()
+    draft_text = "please refactor auth helper"
+    screen.input_area.buffer.set_document(Document(draft_text, cursor_position=7), bypass_readonly=True)
+    screen._attachments["[附件 #1]"] = FileAttachment(
+        name="note.txt",
+        path="note.txt",
+        media_type="text/plain",
+        byte_size=4,
+        kind="text",
+        inline_text="note",
+    )
+
+    # 1. Answering an approval preserves exact draft text, cursor position, and attachments.
+    ask_task = asyncio.create_task(
+        screen.ask_choice("Allow Bash?", [Choice("y", "Yes"), Choice("n", "No")])
+    )
+    await asyncio.sleep(0.02)
+    assert screen.focus() == Focus.APPROVAL
+    assert screen.has_draft() is True
+    screen._answer("y", "[y] Yes")
+    assert await asyncio.wait_for(ask_task, timeout=1.0) == "y"
+    assert screen.focus() == Focus.COMPOSER
+    assert screen.input_area.buffer.text == draft_text
+    assert screen.input_area.buffer.cursor_position == 7
+    assert "[附件 #1]" in screen._attachments
+
+    # 2. Cancelling an approval (Esc / EOFError) also preserves exact draft text and cursor position.
+    ask_cancel = asyncio.create_task(
+        screen.ask_choice("Allow Edit?", [Choice("y", "Yes"), Choice("n", "No")])
+    )
+    await asyncio.sleep(0.02)
+    assert screen.focus() == Focus.APPROVAL
+    screen._fail_question()
+    with pytest.raises(EOFError):
+        await asyncio.wait_for(ask_cancel, timeout=1.0)
+    assert screen.input_area.buffer.text == draft_text
+    assert screen.input_area.buffer.cursor_position == 7
+    assert "[附件 #1]" in screen._attachments
+
+    # 3. Attachment-only draft keeps has_draft() True across approval transitions.
+    screen.input_area.buffer.set_document(Document("[附件 #1] ", cursor_position=8), bypass_readonly=True)
+    ask_att = asyncio.create_task(screen.ask_text("Note?"))
+    await asyncio.sleep(0.02)
+    assert screen.has_draft() is True
+    screen._answer("ok", "ok")
+    assert await asyncio.wait_for(ask_att, timeout=1.0) == "ok"
+    assert screen.input_area.buffer.text == "[附件 #1] "
+    assert "[附件 #1]" in screen._attachments
+
+
+def test_composer_hints_distinguish_idle_bg_running_and_lead_busy() -> None:
+    screen = _screen()
+    screen._footer_visible_rows = 0
+
+    # 1. Normal idle (no lead turn, no background work).
+    screen.is_idle = lambda: True
+    screen.live_background_count = lambda: 0
+    idle_hint = _flat(screen._hint_fragments())
+    assert "Enter 送出" in idle_hint
+    assert "背景執行中" not in idle_hint
+    assert "排隊待注入" not in idle_hint
+
+    # 2. Lead idle, background subagent/work running (ready to type).
+    screen.live_background_count = lambda: 2
+    bg_frags = screen._hint_fragments()
+    bg_hint = _flat(bg_frags)
+    assert "背景執行中 (2)" in bg_hint
+    assert "可直接輸入" in bg_hint
+    assert "Enter 送出" in bg_hint
+    assert "排隊待注入" not in bg_hint
+    for style, _ in bg_frags:
+        for bad in ("#475569", "#64748b", "#94a3b8", "bg:"):
+            assert bad not in style
+
+    # Dynamic Live Task Dock hint still appends on empty input when footer rows exist.
+    screen._footer_visible_rows = 2
+    assert "↓ 任務列" in _flat(screen._hint_fragments())
+    screen.input_area.text = "typing"
+    assert "任務列" not in _flat(screen._hint_fragments())
+    screen.input_area.text = ""
+
+    # 3. Lead turn busy (Enter queues).
+    screen.is_idle = lambda: False
+    busy_hint = _flat(screen._hint_fragments())
+    assert "排隊待注入" in busy_hint
+    assert "主回合執行中" in busy_hint
+    assert "Esc 中斷" in busy_hint
+
