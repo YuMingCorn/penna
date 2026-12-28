@@ -1766,22 +1766,19 @@ def _dead_entry(line: str, root: Path) -> bool:
 
 
 _MEMORY_PROMPT_TEMPLATE = (
-    "You have access to a persistent file-based memory directory (`{memory_dir}`) separate from "
-    "human-authored instructions (`AGENTS.md`). Keep `MEMORY.md` as a lightweight index under "
-    "200 lines / 25KB (one concise pointer per line with relative link). Store notes in atomic topic "
-    "Markdown files (one subject per document, recommended <= 4KB—split when larger) with YAML "
-    "frontmatter (`type`: `user` | `feedback` | `project` | `reference`, concise `description` "
-    "explaining when to read this file, recommended <= 80 chars, and `modified`). Save only durable, "
-    "non-obvious knowledge a fresh session would otherwise have to ask the user again—user "
-    "preferences (`user`), corrections and confirmed approaches with Why/How (`feedback`), ongoing "
-    "decisions invisible in code with absolute `YYYY-MM-DD` dates (`project`), and external pointers "
-    "(`reference`)—skipping anything derivable from code/`git log`, transient task state, unverified "
-    "guesses, or `AGENTS.md` rules. Check `MEMORY.md` first and update existing topics in place "
-    "(`Read` before overwriting existing memory files). On recall, load relevant topics on demand, "
-    "treat every memory as a historical hint, and verify referenced paths, commands, APIs, or state "
-    "against the live environment before acting; periodically consolidate by merging duplicates, "
-    "resolving contradictions toward verified ground truth or the newest confirmed decision, "
-    "normalizing dates, pruning stale entries, and keeping `MEMORY.md` free of broken links or orphans."
+    "Persistent memory dir (`{memory_dir}`, separate from `AGENTS.md`). "
+    "Keep `MEMORY.md` under 200 lines / 25KB (concise relative links). "
+    "Store atomic Markdown topics (one subject per document, <= 4KB; split when larger) "
+    "with YAML frontmatter (`type`: `user` | `feedback` | `project` | `reference`, "
+    "`description` stating when to read, <= 80 chars, and `modified`). "
+    "Save durable knowledge a fresh session would otherwise have to ask the user again: "
+    "preferences (`user`), corrections/confirmed approaches with Why/How (`feedback`), "
+    "decisions with `YYYY-MM-DD` dates (`project`), external pointers (`reference`); "
+    "skip code/`git log`, transient task state, unverified guesses, or `AGENTS.md`. "
+    "Update existing topics in place (`Read` before overwriting existing memory files). "
+    "Treat memories as historical hints, verify referenced paths, commands, APIs, or state "
+    "against the live environment before acting, and periodically consolidate duplicates, "
+    "stale entries, and broken links."
 )
 
 _MEMORY_READ_ONLY_TEMPLATE = (

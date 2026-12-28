@@ -69,6 +69,15 @@ def test_memory_prompt_section_includes_hygiene_rules_within_budget(tmp_path: Pa
     section = memory_prompt_section([store], verify_hashes=False)
 
     assert estimate_text(section) <= 500
+    # Also stay well within the 500-token budget under long macOS-length temp paths
+    long_root = (
+        tmp_path
+        / "private_var_folders_td_609dj45d7gl546wl1mn7dsbh0000gn_T_pytest_of_runner"
+        / "popen_gw2_test_memory_prompt_section_long_path_budget"
+        / "mem"
+    )
+    long_section = memory_prompt_section([_make_store(long_root)], verify_hashes=False)
+    assert estimate_text(long_section) <= 500
     # Save bar: fresh session would otherwise have to ask the user again + exclusions preserved
     assert "fresh session would otherwise have to ask the user again" in section
     assert "git log" in section
