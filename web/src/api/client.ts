@@ -439,15 +439,45 @@ export const api = {
     }),
 
   installPlugin: (source: string, force = false) =>
-    requestJson<{ ok: boolean; prefix: string }>("/api/plugins/install", {
+    requestJson<{ ok: boolean; prefix: string; requiresNewSession?: boolean; notice?: string }>(
+      "/api/plugins/install",
+      {
+        method: "POST",
+        body: JSON.stringify({ source, force }),
+      }
+    ),
+
+  updatePlugin: (prefix?: string, source?: string) =>
+    requestJson<{
+      ok: boolean;
+      outcomes: {
+        prefix: string;
+        status: "updated" | "unchanged" | "skipped" | "error";
+        message: string;
+        previousVersion: string;
+        newVersion: string;
+        source: string;
+        hooksChanged: boolean;
+        mcpChanged: boolean;
+        execApprovalRevoked: boolean;
+        requiresNewSession: boolean;
+      }[];
+      updatedCount: number;
+      errorCount: number;
+      requiresNewSession: boolean;
+      notice: string;
+    }>("/api/plugins/update", {
       method: "POST",
-      body: JSON.stringify({ source, force }),
+      body: JSON.stringify(prefix ? { prefix, source } : { all: true }),
     }),
 
   removePlugin: (prefix: string) =>
-    requestJson<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(prefix)}`, {
-      method: "DELETE",
-    }),
+    requestJson<{ ok: boolean; requiresNewSession?: boolean; notice?: string }>(
+      `/api/plugins/${encodeURIComponent(prefix)}`,
+      {
+        method: "DELETE",
+      }
+    ),
 
   addMarketplace: (source: string, force = false) =>
     requestJson<{ ok: boolean; name: string; entries: number }>("/api/plugins/marketplaces", {

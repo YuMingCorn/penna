@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from penna.config.defaults import set_constant_overrides
 from penna.config.modes import normalize_mode
@@ -61,7 +61,6 @@ from penna.runtime.agent.wiring import (
     attach_tasks,
     attach_worktrees,
 )
-from penna.runtime.core.hooks import HookDispatcher
 from penna.sandbox.sandbox import SandboxPolicy, detect_sandbox_status
 from penna.task.store import TaskStore
 from penna.task.worktree import WorktreeManager
@@ -75,6 +74,9 @@ from penna.utils.attachments import (
     StoredAttachment,
 )
 from penna.utils.gitroot import project_trust_root
+
+if TYPE_CHECKING:
+    from penna.tools.remote.backend import RemoteWorkspace
 from penna.web.approvals import ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.projection import (
@@ -93,6 +95,10 @@ from penna.web.projects import (
     ProjectRegistry,
     is_forbidden_project_root,
     scan_session_summaries,
+)
+from penna.web.session_wiring import (
+    build_session_hooks_and_mcp,
+    wire_session_hooks_and_mcp,
 )
 from penna.web.turns import (
     ManagedSession,
@@ -344,6 +350,10 @@ class SessionManager(SessionTurnMixin):
         if managed._remove_registry_listener is not None:
             with contextlib.suppress(RuntimeError):
                 managed._remove_registry_listener()
+        mcp = managed.agent.services.mcp
+        if mcp is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                await mcp.close_all()
         with contextlib.suppress(OSError, RuntimeError):
             managed.agent.scope.session.flush_pending_disk()
         with contextlib.suppress(OSError, RuntimeError):
@@ -504,6 +514,7 @@ class SessionManager(SessionTurnMixin):
         session_id: str | None,
         *,
         existing_session: Session | None = None,
+        remote: RemoteWorkspace | None = None,
     ) -> ManagedSession:
         project = self.require_project(project_id)
         workdir = Path(project.path)
@@ -556,15 +567,25 @@ class SessionManager(SessionTurnMixin):
             default_subagent_background=True,
             token_budget=cfg.max_query_tokens or "auto",
         )
+        hooks, mcp_mgr, is_remote = build_session_hooks_and_mcp(
+            workdir,
+            settings,
+            child_env=child_env,
+            sandbox_policy=sandbox_policy,
+            project_path=project.path,
+            remote=remote,
+        )
         services = RuntimeServices(
             permissions=perms,
-            hooks=HookDispatcher(workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+            hooks=hooks,
             model_pool=pool,
             jobs=JobManager(sandbox_policy=sandbox_policy),
             checkpoints=checkpoints,
+            mcp=mcp_mgr,
             child_env=child_env,
             sandbox_policy=sandbox_policy,
             sandbox_status=sandbox_status,
+            remote=remote,
         )
         agent = Agent.create(
             workdir,
@@ -592,6 +613,7 @@ class SessionManager(SessionTurnMixin):
             memory_read_only=bool(cfg.restrict_project),
         )
         attach_project(agent, proj_ctx)
+        wire_session_hooks_and_mcp(services, settings, proj_ctx, is_remote=is_remote)
         agent_defs = load_agent_defs(workdir, plugin_discovery=proj_ctx.plugin_discovery)
         attach_subagents(agent, max_turns=cfg.max_turns, defs=agent_defs)
         attach_tasks(agent, TaskStore.for_workdir(workdir, session.id))

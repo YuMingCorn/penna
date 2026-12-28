@@ -342,6 +342,21 @@ def remove_marketplace(name: str, *, home: Path | None = None) -> bool:
     return True
 
 
+def refresh_marketplaces(home: Path | None = None) -> tuple[list[str], list[str]]:
+    """Synchronously refresh all installed marketplaces from their recorded sources."""
+    refreshed: list[str] = []
+    errors: list[str] = []
+    for mkt in list_marketplaces(home):
+        if not mkt.source:
+            continue
+        try:
+            add_marketplace(mkt.source, home=home, force=True)
+            refreshed.append(mkt.name)
+        except (PluginInstallError, OSError) as exc:
+            errors.append(f"{mkt.name}: {exc}")
+    return refreshed, errors
+
+
 async def async_refresh_marketplaces(home: Path | None = None, *, timeout: float = 60.0) -> tuple[list[str], list[str]]:
     """Refresh all installed marketplaces in background without blocking the TUI."""
     refreshed: list[str] = []

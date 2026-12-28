@@ -38,10 +38,14 @@ from penna.context.memory.store import (
     write_memory_index_checked,
 )
 from penna.context.plugins import (
+    NEW_SESSION_NOTICE,
     PluginInstallError,
+    PluginUpdateOutcome,
     async_add_marketplace,
     async_install_plugin_pack,
     async_refresh_marketplaces,
+    async_update_all_plugins,
+    async_update_plugin,
     default_plugins_dir,
     discover_plugins,
     list_marketplaces,
@@ -342,6 +346,21 @@ def _list_memory_sync(workdir: Path) -> dict[str, object]:
             "missing": list(integrity.missing),
         },
         "topics": topics,
+    }
+
+
+def _serialize_update_outcome(outcome: PluginUpdateOutcome) -> dict[str, object]:
+    return {
+        "prefix": outcome.prefix,
+        "status": outcome.status,
+        "message": outcome.message,
+        "previousVersion": outcome.previous_version,
+        "newVersion": outcome.new_version,
+        "source": outcome.source,
+        "hooksChanged": outcome.hooks_changed,
+        "mcpChanged": outcome.mcp_changed,
+        "execApprovalRevoked": outcome.exec_approval_revoked,
+        "requiresNewSession": outcome.requires_new_session,
     }
 
 
@@ -810,7 +829,45 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         except (PluginInstallError, ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
-        return JSONResponse({"ok": True, "prefix": pack.prefix, "name": pack.name, "version": pack.version})
+        return JSONResponse(
+            {
+                "ok": True,
+                "prefix": pack.prefix,
+                "name": pack.name,
+                "version": pack.version,
+                "requiresNewSession": True,
+                "notice": NEW_SESSION_NOTICE,
+            }
+        )
+
+    async def update_plugin_route(request: Request) -> JSONResponse:
+        try:
+            body = await read_json_body(request)
+            prefix = str(body.get("prefix") or "").strip()
+            raw_source = body.get("source")
+            source = str(raw_source).strip() if isinstance(raw_source, str) and raw_source.strip() else None
+            outcomes: tuple[PluginUpdateOutcome, ...]
+            if prefix:
+                outcome = await async_update_plugin(prefix, default_plugins_dir(), source=source)
+                outcomes = (outcome,)
+            else:
+                result = await async_update_all_plugins(default_plugins_dir())
+                outcomes = result.outcomes
+        except (PluginInstallError, ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        requires_new = any(o.requires_new_session for o in outcomes)
+        error_count = sum(1 for o in outcomes if o.status == "error")
+        updated_count = sum(1 for o in outcomes if o.status == "updated")
+        return JSONResponse(
+            {
+                "ok": error_count == 0,
+                "outcomes": [_serialize_update_outcome(o) for o in outcomes],
+                "updatedCount": updated_count,
+                "errorCount": error_count,
+                "requiresNewSession": requires_new,
+                "notice": NEW_SESSION_NOTICE if requires_new else "",
+            }
+        )
 
     async def remove_plugin_route(request: Request) -> JSONResponse:
         prefix = request.path_params["prefix"]
@@ -821,7 +878,14 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         if not removed:
             return JSONResponse({"error": f"Plugin pack {prefix!r} not found in user plugins directory."}, status_code=404)
         await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
-        return JSONResponse({"ok": True, "prefix": prefix})
+        return JSONResponse(
+            {
+                "ok": True,
+                "prefix": prefix,
+                "requiresNewSession": True,
+                "notice": NEW_SESSION_NOTICE,
+            }
+        )
 
     async def add_marketplace_route(request: Request) -> JSONResponse:
         try:
@@ -1047,6 +1111,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         Route("/api/plugins/{prefix}/toggle", toggle_plugin_route, methods=["POST"]),
         Route("/api/plugins/{prefix}/approve-exec", approve_plugin_exec_route, methods=["POST"]),
         Route("/api/plugins/install", install_plugin_route, methods=["POST"]),
+        Route("/api/plugins/update", update_plugin_route, methods=["POST"]),
         Route("/api/plugins/{prefix}", remove_plugin_route, methods=["DELETE"]),
         Route("/api/plugins/marketplaces", add_marketplace_route, methods=["POST"]),
         Route("/api/plugins/marketplaces/{name}", remove_marketplace_route, methods=["DELETE"]),

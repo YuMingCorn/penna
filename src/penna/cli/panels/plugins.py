@@ -94,6 +94,7 @@ class PluginsPanel:
         on_remove: Callable[[PluginPack], bool | tuple[bool, str]] | None = None,
         on_trust: Callable[[PluginPack, bool], bool | tuple[bool, str]] | None = None,
         on_install: Callable[[str], bool | tuple[bool, str]] | None = None,
+        on_update: Callable[[PluginPack], bool | tuple[bool, str]] | None = None,
         fetch_marketplaces: Callable[[], Sequence[Any]] | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
@@ -103,6 +104,7 @@ class PluginsPanel:
         self._on_remove = on_remove
         self._on_trust = on_trust
         self._on_install = on_install
+        self._on_update = on_update
         self._fetch_marketplaces = fetch_marketplaces
         self.field = Buffer(multiline=False)
         self.editing = False
@@ -190,6 +192,8 @@ class PluginsPanel:
         if (pack.has_hooks or pack.has_mcp) and self._on_trust is not None:
             approved_now = pack.hooks_approved or pack.mcp_approved
             buttons.append(ActionButton("trust", "撤銷" if approved_now else "授權", warn=True))
+        if pack.removable and self._on_update is not None:
+            buttons.append(ActionButton("update", "更新"))
         if pack.removable and self._on_remove is not None:
             buttons.append(ActionButton("remove", "移除", warn=True))
         return tuple(buttons)
@@ -343,6 +347,8 @@ class PluginsPanel:
                 self._execute_toggle(pack)
             elif action_id == "trust":
                 self._ask_trust(pack)
+            elif action_id == "update":
+                self._execute_update(pack)
             elif action_id == "remove":
                 self._ask_remove(pack)
         elif key == "up":
@@ -505,6 +511,17 @@ class PluginsPanel:
         out = [n for p in self.packs for n in p.notices if n.severity in ("warning", "error")]
         out.extend(n for n in self.global_notices if n.severity in ("warning", "error"))
         return out
+
+    def _execute_update(self, pack: PluginPack) -> None:
+        if self._on_update is None:
+            return
+        self._run_action(
+            self._on_update,
+            (pack,),
+            error_prefix=f"更新 {pack.prefix}",
+            ok_msg=f"已更新 Plugin Pack {pack.prefix}",
+            fail_msg=f"無法更新 Plugin Pack {pack.prefix}",
+        )
 
     def _execute_remove(self, pack: PluginPack) -> None:
         if self._on_remove is not None:
