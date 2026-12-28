@@ -269,7 +269,7 @@ A store-local SHA-256 manifest that records expected digests for every topic fil
 _Avoid_: Content cache
 
 **Memory Recall**:
-The harness-driven mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification—adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix** or adding a model tool—and displays a compact inline status when entries are selected.
+The harness-driven mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification, adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix** or adding a model tool, and displaying a compact inline status when entries are selected.
 _Avoid_: Memory tool, auto memory, memory summary, context dump
 
 **Memory Extraction**:

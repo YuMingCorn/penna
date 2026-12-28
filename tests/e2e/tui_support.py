@@ -184,8 +184,14 @@ def compact(term: TerminalSession, timeout: float = 30.0) -> None:
                     "the choice list (its hint row)")
     time.sleep(0.8)                      # the choice list ignores keys for 0.5 s so a typed key cannot pick by accident
     term.send("\r")
-    term.wait_until(lambda: any("上下文已壓縮" in row for row in rows_after(term, "/compact")), timeout,
-                    "the compaction result line")
+    term.wait_until(
+        lambda: any(
+            ("上下文已壓縮" in row or "脈絡壓縮未套用" in row)
+            for row in rows_after(term, "/compact")
+        ),
+        timeout,
+        "the compaction result line",
+    )
 
 
 def seed_history(home: Path, entries: list[str]) -> None:

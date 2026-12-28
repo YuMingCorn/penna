@@ -37,6 +37,12 @@ Penna 將長期留存的專案筆記保存在單一儲存庫範圍目錄中，�
 
 整理（Consolidation）為手動或達門檻觸發的無工具維護流程，用來合併重疊筆記並清除過期條目。`src/penna/context/memory/extract.py` 的預設門檻為 `CONSOLIDATION_MIN_TOPICS = 2`、`CONSOLIDATION_INDEX_BUDGET_RATIO = 0.80`、`CONSOLIDATION_COOLDOWN_SECONDS = 86400` 與 `CONSOLIDATION_MIN_SESSIONS = 5`。`src/penna/context/memory/budgets.py` 會針對最多 40 個主題套用自適應摘錄注水預算（water-filling），並追蹤 `omitted_topics` 以正確控制整理冷卻閘門。
 
+### 生命週期可見度、品質檢查與覆寫防呆
+
+- **生命週期可見度。** 記憶召回、萃取與整理會發出 `MemorySelected`、`MemoryExtracted` 與 `MemoryConsolidated` 事件（無異動時保持安靜），並同步寫入 `Trace` 與 headless `stream-json` 輸出。在 TUI 主對話串內會直接顯示單行暗色標記（`MemoryRecall(...)`、`MemoryExtract(...)`、`MemoryConsolidate(...)`），僅在執行中於輸入框上方顯示短暫暗色活動提示；在 Web Studio 主對話串內同樣直接顯示可展開的 `MemoryRecall` / `MemoryExtract` / `MemoryConsolidate` 膠囊（`MemoryEventPill`）與細線 `CompactionBoundaryDivider`（執行中另以 `LiveHarnessActivityStrip` 提示），且重新整理頁面後仍可由 WAL 投影還原。
+- **主題檔品質檢查（Lint）。** `lint_memory_topic()` 會在主題描述超過 80 字元或檔案大小超過 4 KB UTF-8 時附加非阻斷式 `[memory-lint]` 提示。
+- **先讀後寫覆寫防護。** 若對已存在且本工作階段尚未讀取的記憶檔直接呼叫 `Write`，系統會拒絕覆寫以避免無意間蓋掉既有筆記（新建全新記憶檔不受影響）。
+
 ### 寫入邊界與 `/memory`
 
 子代理、未信任工作區與單次 `-p` 執行對記憶庫皆為唯讀。僅在確實需要於受信任工作區非互動寫入記憶時，才對 `-p` 傳入 `--allow-memory-write`。
