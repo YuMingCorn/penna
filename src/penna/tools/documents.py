@@ -532,15 +532,21 @@ def read_pdf_bytes(
         total_pages = len(reader.pages)
         pages_spec = pages.strip() if pages is not None else ""
         page_numbers: list[int] | range
+        default_capped = False
         if pages_spec:
             page_numbers = parse_pdf_pages(pages_spec, total_pages)
+        elif total_pages > MAX_PDF_PAGES_PER_CALL:
+            page_numbers = range(1, MAX_PDF_PAGES_PER_CALL + 1)
+            default_capped = True
         else:
             page_numbers = range(1, total_pages + 1)
         lines: list[str] = []
         found_text = False
         truncated = False
+        stopped_page = 0
         for n in page_numbers:
             if len(lines) >= max_lines:
+                stopped_page = n
                 truncated = True
                 break
             text = reader.pages[n - 1].extract_text() or ""
@@ -550,11 +556,24 @@ def read_pdf_bytes(
             remaining = max_lines - len(lines)
             if len(page_lines) > remaining:
                 lines.extend(page_lines[:remaining])
+                stopped_page = n
                 truncated = True
                 break
             lines.extend(page_lines)
         if truncated:
-            lines.append(f"... (stopped after {max_lines} lines)")
+            if stopped_page >= 1:
+                next_end = min(total_pages, stopped_page + MAX_PDF_PAGES_PER_CALL - 1)
+                page_hint = f'; pass pages="{stopped_page}-{next_end}" (of {total_pages}) to continue'
+            else:
+                page_hint = ""
+            lines.append(f"... (stopped after {max_lines} lines{page_hint})")
+        elif default_capped:
+            next_start = MAX_PDF_PAGES_PER_CALL + 1
+            next_end = min(total_pages, next_start + MAX_PDF_PAGES_PER_CALL - 1)
+            lines.append(
+                f"... (showing pages 1-{MAX_PDF_PAGES_PER_CALL} of {total_pages}; "
+                f'pass pages="{next_start}-{next_end}" to read more)'
+            )
     except DocumentError:
         raise
     except Exception as e:   # pypdf 對壞檔會丟各種例外（PdfReadError、DependencyError、KeyError…）
@@ -714,7 +733,22 @@ READERS: dict[str, Callable[[Path], list[str]]] = {
 _XLSX_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"})
 _DOCX_SUFFIXES = frozenset({".docx", ".docm", ".dotx"})
 _PPTX_SUFFIXES = frozenset({".pptx", ".pptm"})
-_PACKAGE_SUFFIXES = _XLSX_SUFFIXES | _DOCX_SUFFIXES | _PPTX_SUFFIXES | frozenset({".pdf"})
+_NONSTANDARD_DOCX_SUFFIXES = frozenset({".docs"})
+_PACKAGE_SUFFIXES = _XLSX_SUFFIXES | _DOCX_SUFFIXES | _PPTX_SUFFIXES | _NONSTANDARD_DOCX_SUFFIXES | frozenset({".pdf"})
+
+
+def _read_nonstandard_docs_bytes(data: bytes, *, max_lines: int = MAX_LINES) -> list[str]:
+    if data.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                has_word_xml = "word/document.xml" in zf.namelist()
+        except zipfile.BadZipFile:
+            has_word_xml = False
+        if has_word_xml:
+            return read_docx_bytes(data, max_lines=max_lines)
+    raise DocumentError(
+        ".docs is a non-standard extension; if this is a Word document, rename or save it as .docx"
+    )
 
 
 def document_lines_from_bytes(
@@ -743,6 +777,8 @@ def document_lines_from_bytes(
             return read_pdf_bytes(data, pages=pages_spec or None, max_lines=max_lines)
         if ext in _XLSX_SUFFIXES:
             return read_xlsx_bytes(data, max_lines=max_lines)
+        if ext in _NONSTANDARD_DOCX_SUFFIXES:
+            return _read_nonstandard_docs_bytes(data, max_lines=max_lines)
         if ext in _DOCX_SUFFIXES:
             return read_docx_bytes(data, max_lines=max_lines)
         return read_pptx_bytes(data, max_lines=max_lines)

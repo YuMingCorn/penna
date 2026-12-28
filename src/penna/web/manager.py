@@ -717,7 +717,7 @@ class SessionManager(SessionTurnMixin):
         agent.services.permission_queue.set_handler(_bg_perm_handler)
 
         def _on_registry_change() -> None:
-            rows = [serialize_agent_row(r) for r in agent.services.agent_registry.snapshot()]
+            rows = [serialize_agent_row(r) for r in agent.services.agent_registry.snapshot(pause_eviction=True)]
             self.hub.broadcast(
                 "subagents_updated",
                 {"projectId": pid, "sessionId": sid, "subagents": rows},
@@ -934,7 +934,7 @@ class SessionManager(SessionTurnMixin):
                     droppable=False,
                 )
         usage = managed.agent.scope.usage.root().total
-        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
         pool = managed.agent.services.model_pool
         return {
             "projectId": project_id,
@@ -1016,7 +1016,7 @@ class SessionManager(SessionTurnMixin):
         subagents_by_session: dict[str, list[dict[str, object]]] = {}
         queued_by_session: dict[str, list[dict[str, object]]] = {}
         for managed in self._sessions.values():
-            rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+            rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
             if rows:
                 subagents_by_session[managed.session_id] = rows
             if managed.queued_turns:

@@ -1,11 +1,12 @@
 /** Scoped Memory Store manager: MEMORY.md index, topic Markdown editor, hash verify/rehash, consolidate. */
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   FilePlus,
   RefreshCw,
   Save,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -27,6 +28,13 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [busyAction, setBusyAction] = useState("");
+  const [filterQuery, setFilterQuery] = useState("");
+  const selectedRelRef = useRef("MEMORY.md");
+  const prevProjectIdRef = useRef(projectId);
+
+  useEffect(() => {
+    selectedRelRef.current = selectedRel;
+  }, [selectedRel]);
 
   const loadEntry = useCallback(
     async (rel: string) => {
@@ -36,6 +44,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
       }
       try {
         const res = await api.readMemory(projectId, rel);
+        selectedRelRef.current = res.rel;
         setSelectedRel(res.rel);
         setContent(res.content);
         setSha256(res.sha256);
@@ -47,12 +56,37 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
     [dirty, projectId, onNotify]
   );
 
-  const loadStore = useCallback(async () => {
+  const loadStore = useCallback(async (preferredRel?: string) => {
     if (!projectId) return;
     setLoading(true);
+    const projectChanged = prevProjectIdRef.current !== projectId;
+    if (projectChanged) {
+      prevProjectIdRef.current = projectId;
+      selectedRelRef.current = "MEMORY.md";
+      setFilterQuery("");
+    }
+    const targetRel = projectChanged
+      ? "MEMORY.md"
+      : (preferredRel ?? (selectedRelRef.current || "MEMORY.md"));
     try {
       const res = await api.listMemory(projectId);
       setStore(res);
+      const stillExists =
+        targetRel !== "MEMORY.md" && res.topics.some((t) => t.rel === targetRel);
+      if (stillExists) {
+        try {
+          const entry = await api.readMemory(projectId, targetRel);
+          selectedRelRef.current = entry.rel;
+          setSelectedRel(entry.rel);
+          setContent(entry.content);
+          setSha256(entry.sha256);
+          setDirty(false);
+          return;
+        } catch {
+          // Fall back to MEMORY.md if the topic disappeared during refresh.
+        }
+      }
+      selectedRelRef.current = "MEMORY.md";
       setSelectedRel("MEMORY.md");
       setContent(res.index.content);
       setSha256(res.index.sha256);
@@ -97,13 +131,30 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
   }, [dirty, handleSave]);
 
   const handleCreateTopic = async () => {
+    if (dirty && !window.confirm("目前記憶檔有未儲存的修改，確定要建立新主題並捨棄變更嗎？")) {
+      return;
+    }
     const raw = window.prompt("輸入新記憶主題檔名（例：conventions.md）");
     if (!raw || !raw.trim()) return;
-    const rel = raw.trim().endsWith(".md") ? raw.trim() : `${raw.trim()}.md`;
+    const rawName = raw.trim().replace(/\\/g, "/");
+    if (rawName.includes("/") || rawName.includes("..")) {
+      onNotify("主題檔名不可包含路徑分隔符號", true);
+      return;
+    }
+    const rel = rawName.toLowerCase().endsWith(".md") ? rawName : `${rawName}.md`;
+    if (rel.toLowerCase() === "memory.md") {
+      onNotify("不可從新增主題建立或覆寫 MEMORY.md", true);
+      return;
+    }
+    if (store?.topics.some((t) => t.rel.toLowerCase() === rel.toLowerCase())) {
+      onNotify(`記憶主題「${rel}」已存在，請直接選擇編輯`, true);
+      return;
+    }
     const title = rel.replace(/\.md$/i, "");
     const template = `---\nname: ${title}\ndescription: Describe when this memory applies\ntype: project\n---\n\n# ${title}\n\n`;
     try {
       const res = await api.writeMemory(projectId, rel, template);
+      selectedRelRef.current = res.rel;
       setSelectedRel(res.rel);
       setContent(template);
       setSha256(res.sha256);
@@ -117,12 +168,18 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
   };
 
   const handleDelete = async (rel: string) => {
-    if (rel === "MEMORY.md") return;
-    if (!window.confirm(`確定要刪除記憶檔「${rel}」嗎？`)) return;
+    if (rel.toLowerCase() === "memory.md") return;
+    const confirmMsg =
+      dirty && rel === selectedRel
+        ? `「${rel}」有未儲存的修改，確定要刪除嗎？`
+        : dirty
+          ? `目前有未儲存的修改，確定要刪除「${rel}」並可能捨棄變更嗎？`
+          : `確定要刪除記憶檔「${rel}」嗎？`;
+    if (!window.confirm(confirmMsg)) return;
     try {
       await api.deleteMemory(projectId, rel);
       onNotify(`已刪除記憶檔 ${rel}`);
-      await loadStore();
+      await loadStore(rel === selectedRel ? "MEMORY.md" : undefined);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "刪除記憶檔失敗", true);
     }
@@ -157,6 +214,19 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
       setBusyAction("");
     }
   };
+
+  const filteredTopics = useMemo(() => {
+    const all = store?.topics ?? [];
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (topic) =>
+        topic.rel.toLowerCase().includes(q) ||
+        topic.name.toLowerCase().includes(q) ||
+        topic.description.toLowerCase().includes(q) ||
+        topic.type.toLowerCase().includes(q)
+    );
+  }, [filterQuery, store?.topics]);
 
   if (!projectId) {
     return (
@@ -250,6 +320,34 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
           </div>
 
           <div
+            style={{
+              position: "relative",
+              marginBottom: 8,
+            }}
+          >
+            <Search
+              size={12}
+              style={{
+                position: "absolute",
+                left: 8,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              type="text"
+              className="input"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="篩選記憶主題…"
+              aria-label="篩選記憶主題"
+              style={{ width: "100%", paddingLeft: 26, fontSize: 12 }}
+            />
+          </div>
+
+          <div
             className={`tree-row${selectedRel === "MEMORY.md" ? " selected" : ""}`}
             onClick={() => void loadEntry("MEMORY.md")}
           >
@@ -259,7 +357,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
             )}
           </div>
 
-          {store?.topics.map((topic) => (
+          {filteredTopics.map((topic) => (
             <div
               key={topic.rel}
               className={`tree-row${selectedRel === topic.rel ? " selected" : ""}`}
@@ -292,6 +390,12 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
               </button>
             </div>
           ))}
+
+          {filterQuery.trim() && filteredTopics.length === 0 && (
+            <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "8px 6px" }}>
+              無符合「{filterQuery.trim()}」的記憶主題
+            </div>
+          )}
         </div>
 
         <div className="split-right" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

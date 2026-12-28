@@ -13,6 +13,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from penna.utils.documents import looks_binary
 from penna.utils.temp_files import write_atomic
 from penna.web.routes_core import read_json_body, require_manager
 from penna.web.security import (
@@ -145,22 +146,24 @@ def _read_file_sync(project_path: str, rel: str) -> tuple[int, dict[str, object]
             "content": "",
         }
     if st.st_size > _MAX_EDIT_BYTES:
+        with target.open("rb") as fh:
+            is_bin = looks_binary(fh.read(8192))
         return 200, {
             "path": target.relative_to(root).as_posix(),
-            "binary": False,
-            "isBinary": False,
+            "binary": is_bin,
+            "isBinary": is_bin,
             "tooLarge": True,
-            "truncated": True,
-            "previewable": previewable,
+            "truncated": not is_bin,
+            "previewable": previewable and not is_bin,
             "imagePreviewable": False,
-            "previewKind": preview_kind,
+            "previewKind": "none" if is_bin else preview_kind,
             "size": st.st_size,
             "mtime": st.st_mtime,
             "sha256": "",
             "content": "",
         }
     raw = target.read_bytes()
-    if b"\x00" in raw[:8192]:
+    if looks_binary(raw):
         return 200, {
             "path": target.relative_to(root).as_posix(),
             "binary": True,
@@ -215,10 +218,15 @@ def _write_file_sync(
     except PathContainmentError as exc:
         return 403, {"error": str(exc)}
 
-    if isinstance(expected_sha, str) and expected_sha and target.is_file():
-        current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        if current_sha != expected_sha:
-            return 409, {"error": "File changed on disk since it was opened. Reload before saving."}
+    has_expected_sha = isinstance(expected_sha, str) and bool(expected_sha.strip())
+    if target.is_file():
+        st = target.stat()
+        if st.st_size > _MAX_EDIT_BYTES and not has_expected_sha:
+            return 413, {"error": "File exceeds direct Web editor size limit."}
+        if has_expected_sha:
+            current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if current_sha != expected_sha:
+                return 409, {"error": "File changed on disk since it was opened. Reload before saving."}
 
     encoded = content.encode("utf-8")
     if len(encoded) > _MAX_EDIT_BYTES:

@@ -280,6 +280,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         (
             "context/memory/store.py",
             "context/memory/extract.py",
+            "context/memory/budgets.py",
             "context/plugins/discovery.py",
             "context/plugins/loader.py",
             "context/plugins/install.py",

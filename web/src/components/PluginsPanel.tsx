@@ -12,6 +12,56 @@ import {
 import { api } from "../api/client";
 import type { PluginPackInfo, PluginsPayload } from "../types";
 
+const DEFAULT_RESTART_NOTICE = "Start a new session to apply updated plugins.";
+
+export function formatPluginRestartNotice(notice: string): string {
+  return notice.trim() === DEFAULT_RESTART_NOTICE
+    ? "請開啟新對話以套用更新後的插件。"
+    : notice;
+}
+
+export interface PluginUpdateOutcomeLike {
+  prefix: string;
+  status: "updated" | "unchanged" | "skipped" | "error";
+  message?: string;
+  previousVersion?: string;
+  newVersion?: string;
+  execApprovalRevoked?: boolean;
+}
+
+export function formatPluginUpdateToast(res: {
+  outcomes: readonly PluginUpdateOutcomeLike[];
+  updatedCount: number;
+  errorCount: number;
+}): string {
+  if (res.outcomes.length === 1) {
+    const o = res.outcomes[0];
+    if (o.status === "updated") {
+      const ver =
+        o.previousVersion && o.newVersion && o.previousVersion !== o.newVersion
+          ? `（${o.previousVersion} → ${o.newVersion}）`
+          : o.newVersion
+          ? `（v${o.newVersion}）`
+          : "";
+      return o.execApprovalRevoked
+        ? `已更新 ${o.prefix}${ver}，請重新核准 Hooks/MCP`
+        : `已更新 ${o.prefix}${ver}`;
+    }
+    if (o.status === "unchanged") {
+      return `${o.prefix} 已是最新版本`;
+    }
+    if (o.status === "skipped") {
+      return `${o.prefix} 無法自動更新：未記錄安裝來源`;
+    }
+    return `更新 ${o.prefix} 失敗：${o.message || "未知錯誤"}`;
+  }
+  const revoked = res.outcomes.filter((o) => o.execApprovalRevoked).map((o) => o.prefix);
+  const parts = [`已更新 ${res.updatedCount} 個套件`];
+  if (res.errorCount > 0) parts.push(`${res.errorCount} 個失敗`);
+  if (revoked.length > 0) parts.push(`請重新核准 ${revoked.join(", ")} 的 Hooks/MCP`);
+  return parts.join("，");
+}
+
 export function isPackExecApproved(
   pack: Pick<PluginPackInfo, "hasHooks" | "hasMcp" | "hooksApproved" | "mcpApproved">
 ): boolean {
@@ -82,9 +132,9 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
     try {
       const res = await api.installPlugin(source.trim());
       setInstallSource("");
-      const notice = res.notice || "Start a new session to apply updated plugins.";
+      const notice = res.notice || DEFAULT_RESTART_NOTICE;
       setRestartNotice(notice);
-      onNotify(`已安裝插件套件：${res.prefix}。${notice}`);
+      onNotify(`已安裝插件套件：${res.prefix}`);
       onPluginsChanged?.();
       await load();
     } catch (err) {
@@ -99,22 +149,16 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
     setBusy(true);
     try {
       const res = await api.updatePlugin(prefix);
-      const revoked = res.outcomes.filter((o) => o.execApprovalRevoked).map((o) => o.prefix);
-      const summary =
-        res.outcomes.length === 1
-          ? res.outcomes[0].message || res.outcomes[0].status
-          : `已更新 ${res.updatedCount} 個套件` + (res.errorCount ? `，${res.errorCount} 個失敗` : "");
       const notice = res.requiresNewSession
-        ? res.notice || "Start a new session to apply updated plugins."
+        ? res.notice || DEFAULT_RESTART_NOTICE
         : "";
       if (notice) {
         setRestartNotice(notice);
       }
-      const revokeSuffix = revoked.length
-        ? `（已撤銷 Hooks/MCP 核准：${revoked.join(", ")}，請重新核准）`
-        : "";
-      const noticeSuffix = notice ? ` ${notice}` : "";
-      onNotify(`${summary}${revokeSuffix}${noticeSuffix}`, res.errorCount > 0 && res.updatedCount === 0);
+      onNotify(
+        formatPluginUpdateToast(res),
+        res.errorCount > 0 && res.updatedCount === 0
+      );
       onPluginsChanged?.();
       await load();
     } catch (err) {
@@ -150,9 +194,9 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
     if (!window.confirm(`確定要移除插件套件「${prefix}」嗎？`)) return;
     try {
       const res = await api.removePlugin(prefix);
-      const notice = res.notice || "Start a new session to apply updated plugins.";
+      const notice = res.notice || DEFAULT_RESTART_NOTICE;
       setRestartNotice(notice);
-      onNotify(`已移除插件 ${prefix}。${notice}`);
+      onNotify(`已移除插件套件：${prefix}`);
       onPluginsChanged?.();
       await load();
     } catch (err) {
@@ -251,12 +295,12 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
       <div className="panel-scroll">
         {restartNotice && (
           <div className="card" style={{ borderColor: "rgba(251, 191, 36, 0.5)" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 13 }}>
-              <span>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, minWidth: 0, fontSize: 13 }}>
+              <span style={{ minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
                 <span className="badge badge-warn" style={{ marginRight: 8 }}>需要新對話</span>
-                {restartNotice}
+                {formatPluginRestartNotice(restartNotice)}
               </span>
-              <button type="button" className="btn" onClick={() => setRestartNotice(null)}>
+              <button type="button" className="btn" style={{ flexShrink: 0 }} onClick={() => setRestartNotice(null)}>
                 知道了
               </button>
             </div>
@@ -267,9 +311,9 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             <div className="card-head" style={{ marginBottom: 6 }}>
               <span className="card-title">插件載入通知</span>
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5, color: "var(--text-secondary)" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
               {data.notices.map((notice, idx) => (
-                <div key={idx}>
+                <div key={idx} style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                   <span className="badge badge-warn" style={{ marginRight: 6 }}>{notice.severity}</span>
                   {notice.message}
                 </div>
@@ -281,10 +325,10 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
           <div className="card-head">
             <span className="card-title">安裝插件套件</span>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, minWidth: 0 }}>
             <input
               className="input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={installSource}
               onChange={(e) => setInstallSource(e.target.value)}
               placeholder="輸入本機路徑、Git URL 或 name@marketplace..."
@@ -292,6 +336,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             <button
               type="button"
               className="btn btn-primary"
+              style={{ flexShrink: 0 }}
               disabled={busy || !installSource.trim()}
               onClick={() => void handleInstall(installSource)}
             >
@@ -311,16 +356,16 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
               {data.packs.map((pack) => (
                 <div key={pack.prefix} className="flat-row">
                   <div className="card-head" style={{ marginBottom: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <strong>{pack.name}</strong>
-                      <code style={{ fontSize: 12 }}>{pack.prefix}</code>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                      <strong style={{ overflowWrap: "anywhere" }}>{pack.name}</strong>
+                      <code style={{ fontSize: 12, overflowWrap: "anywhere" }}>{pack.prefix}</code>
                       {pack.version && <span className="badge badge-muted">v{pack.version}</span>}
                       <span className={`badge ${pack.enabled ? "badge-ok" : "badge-muted"}`}>
                         {pack.enabled ? "已啟用" : "已停用"}
                       </span>
                       <span className="badge badge-muted">{pack.scope}</span>
                     </div>
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
                       <button
                         type="button"
                         className="btn"
@@ -351,11 +396,11 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                     </div>
                   </div>
                   {pack.description && (
-                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 6 }}>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 6, minWidth: 0, overflowWrap: "anywhere" }}>
                       {pack.description}
                     </div>
                   )}
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 0, overflowWrap: "anywhere" }}>
                     Skills: {pack.skills.length} · Agents: {pack.agents.length} · Root: {pack.root}
                   </div>
                 </div>
@@ -371,10 +416,10 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
               Plugin Marketplaces（{data?.marketplaces.length ?? 0}）
             </span>
           </div>
-          <form onSubmit={handleAddMarketplace} style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+          <form onSubmit={handleAddMarketplace} style={{ display: "flex", gap: 8, minWidth: 0, marginBottom: 12 }}>
             <input
               className="input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={marketplaceSource}
               onChange={(e) => setMarketplaceSource(e.target.value)}
               placeholder="新增 Marketplace 路徑或 Git URL..."
@@ -382,6 +427,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
+              style={{ flexShrink: 0 }}
               disabled={busy || !marketplaceSource.trim()}
             >
               新增 Marketplace
@@ -397,23 +443,24 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
               {data.marketplaces.map((mp) => (
                 <div key={mp.name} className="flat-row">
                   <div className="card-head" style={{ marginBottom: 6 }}>
-                    <div>
+                    <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                       <strong>{mp.name}</strong>
-                      <span style={{ marginLeft: 8, fontSize: 12, color: "var(--text-muted)" }}>
+                      <span style={{ marginLeft: 8, fontSize: 12, color: "var(--text-muted)", overflowWrap: "anywhere" }}>
                         {mp.source}
                       </span>
                     </div>
                     <button
                       type="button"
                       className="btn btn-danger"
+                      style={{ flexShrink: 0 }}
                       onClick={() => void handleRemoveMarketplace(mp.name)}
                     >
                       <Trash2 size={12} /> 移除
                     </button>
                   </div>
-                  {mp.error && <div className="badge badge-danger">{mp.error}</div>}
+                  {mp.error && <div className="badge badge-danger" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{mp.error}</div>}
                   {mp.entries.length > 0 && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8, minWidth: 0 }}>
                       {mp.entries.map((entry) => (
                         <div
                           key={`${mp.name}:${entry.name}`}
@@ -422,10 +469,11 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: 8,
+                            minWidth: 0,
                             fontSize: 12.5,
                           }}
                         >
-                          <div>
+                          <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                             <strong>{entry.name}</strong>
                             {entry.version && <span className="badge badge-muted"> v{entry.version}</span>}
                             {entry.description && (
@@ -437,6 +485,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                           <button
                             type="button"
                             className="btn"
+                            style={{ flexShrink: 0 }}
                             disabled={busy}
                             onClick={() => void handleInstall(`${entry.name}@${mp.name}`)}
                           >

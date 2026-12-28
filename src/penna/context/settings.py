@@ -828,7 +828,7 @@ def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool],
             data = parsed
     if not mutate(data):
         return True
-    _replace_with_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    _replace_with_text(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     if after is not None:
         try:
             after()

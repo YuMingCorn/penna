@@ -753,7 +753,7 @@ def broadcast_runtime_event(
     elif isinstance(event, ev.Error):
         hub.broadcast("turn_error", {**base, "message": event.message}, droppable=False)
     elif isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
-        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
         hub.broadcast("subagents_updated", {**base, "subagents": rows}, droppable=False)
     elif isinstance(event, ev.TaskChanged):
         tasks = _serialize_session_tasks(managed)

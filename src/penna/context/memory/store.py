@@ -1467,30 +1467,25 @@ def _patch_index_upsert_unlocked(store: FileMemoryStore, rel_posix: str) -> bool
         elif kind == "reference":
             valid_type = "reference"
         header = MemoryHeader(
-            rel=rel_norm,
-            name=meta.get("name", "").strip() or topic_path.stem,
-            description=" ".join(meta.get("description", "").split()),
-            type=valid_type,
-            mtime=st.st_mtime,
-            scope=store.scope,
-            modified=_valid_iso_date(meta.get("modified", "")),
+            rel=rel_norm, name=meta.get("name", "").strip() or topic_path.stem,
+            description=" ".join(meta.get("description", "").split()), type=valid_type,
+            mtime=st.st_mtime, scope=store.scope, modified=_valid_iso_date(meta.get("modified", "")),
         )
     except (PathTraversalError, OSError):
         return False
     old_lines = text.splitlines()
-    new_entry = _index_entry(header.name, header.rel, header.description)
     found_any = False
     new_lines: list[str] = []
     for ln in old_lines:
-        targets = _link_targets(ln)
-        if target_key in targets:
+        if target_key in _link_targets(ln):
             found_any = True
-            updated_ln = _refresh_managed_line(ln, {target_key: header})
-            new_lines.append(updated_ln)
+            new_lines.append(_refresh_managed_line(ln, {target_key: header}))
         else:
             new_lines.append(ln)
     if not found_any:
-        new_lines.append(new_entry)
+        new_lines.append(_index_entry(header.name, header.rel, header.description))
+    if new_lines != old_lines and not _fits_index(new_lines, eol=eol):
+        return _sync_index_unlocked(store)
     return _write_index_lines_unlocked(store, index, old_lines, new_lines, eol)
 
 

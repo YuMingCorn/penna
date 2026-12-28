@@ -32,10 +32,12 @@ from penna.context.compact import (
     SUMMARY_SECTIONS,
     USER_MESSAGE_TAG,
     CompactionConfig,
+    clamp_summary_budget,
     clear_old_tool_outputs,
     estimate_text,
     estimate_tokens,
     externalize_tool_call_inputs,
+    is_context_overflow,
     is_cut_reason,
     join_instruction,
     precompute_instruction,
@@ -635,7 +637,11 @@ def _build_incremental_sidecar_request(
             carries_previous=carries_previous,
             wrap_user_messages=True,
         )
-    output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
+    eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, window)
+    output_reserve = clamp_summary_budget(
+        int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + eff_user_budget,
+        window,
+    )
     overhead = estimate_tokens([system_msg]) + estimate_text(instruction)
     cap_total = max(256, input_cap_tokens)
     cap_delta = max(256, cap_total - overhead)
@@ -650,11 +656,24 @@ def _build_incremental_sidecar_request(
     else:
         if window > 0:
             available = window - overhead - output_reserve
-            if available > 0:
+            if available <= 0:
+                hard_available = window - overhead
+                target_budget = min(target_budget, max(1, hard_available))
+            else:
                 target_budget = min(target_budget, available)
         body = shrink_for_summary(masked_delta, target_budget)
     request = [system_msg, *join_instruction(body, instruction)]
     return request, estimate_tokens(request)
+
+
+def _is_non_retryable_client_error(exc: BaseException) -> bool:
+    if is_context_overflow(exc):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    return isinstance(status, int) and not isinstance(status, bool) and status in (400, 401, 403, 404)
 
 
 async def _single(
@@ -689,6 +708,8 @@ async def _single(
             continue
         except Exception as exc:
             why = f"{type(exc).__name__}: {exc}"
+            if _is_non_retryable_client_error(exc):
+                raise ShardFailed(why) from exc
             continue
         if not why:
             return text
@@ -731,8 +752,12 @@ async def run_shards(
     prior_summary, _delta = split_anchored_summary(conv)
     prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
     fits = window > 0 and shares_server and window_matches_lead
-    output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
     if prior_summary is None and fits and prefix_tokens <= input_cap_tokens:
+        eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, window)
+        output_reserve = clamp_summary_budget(
+            int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + eff_user_budget,
+            window,
+        )
         instruction = precompute_instruction(
             extra=extra,
             local=local,

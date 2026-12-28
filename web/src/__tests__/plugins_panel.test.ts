@@ -1,7 +1,12 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { PluginExecApprovalButton, isPackExecApproved } from "../components/PluginsPanel";
+import {
+  PluginExecApprovalButton,
+  formatPluginRestartNotice,
+  formatPluginUpdateToast,
+  isPackExecApproved,
+} from "../components/PluginsPanel";
 
 function renderButton(
   pack: {
@@ -162,5 +167,108 @@ describe("PluginExecApprovalButton", () => {
     expect(approved.html).toContain("已核准執行");
     clickElement(approved.element);
     expect(onToggle).toHaveBeenLastCalledWith("both", false);
+  });
+});
+
+describe("formatPluginUpdateToast", () => {
+  it("formats single updated plugin concisely without redundant English or restart notices", () => {
+    const versionBump = formatPluginUpdateToast({
+      outcomes: [
+        {
+          prefix: "foo",
+          status: "updated",
+          previousVersion: "1.0.0",
+          newVersion: "1.1.0",
+        },
+      ],
+      updatedCount: 1,
+      errorCount: 0,
+    });
+    expect(versionBump).toBe("已更新 foo（1.0.0 → 1.1.0）");
+    expect(versionBump).not.toMatch(/Start a new session|需要新對話|updated/i);
+
+    const newOnly = formatPluginUpdateToast({
+      outcomes: [{ prefix: "bar", status: "updated", newVersion: "2.0.0" }],
+      updatedCount: 1,
+      errorCount: 0,
+    });
+    expect(newOnly).toBe("已更新 bar（v2.0.0）");
+
+    const sameVersion = formatPluginUpdateToast({
+      outcomes: [
+        {
+          prefix: "baz",
+          status: "updated",
+          previousVersion: "1.0.0",
+          newVersion: "1.0.0",
+          execApprovalRevoked: true,
+        },
+      ],
+      updatedCount: 1,
+      errorCount: 0,
+    });
+    expect(sameVersion).toBe("已更新 baz（v1.0.0），請重新核准 Hooks/MCP");
+  });
+
+  it("formats unchanged, skipped, and error single-plugin outcomes concisely", () => {
+    expect(
+      formatPluginUpdateToast({
+        outcomes: [{ prefix: "alpha", status: "unchanged" }],
+        updatedCount: 0,
+        errorCount: 0,
+      })
+    ).toBe("alpha 已是最新版本");
+
+    expect(
+      formatPluginUpdateToast({
+        outcomes: [{ prefix: "local-pack", status: "skipped", message: "no source" }],
+        updatedCount: 0,
+        errorCount: 0,
+      })
+    ).toBe("local-pack 無法自動更新：未記錄安裝來源");
+
+    expect(
+      formatPluginUpdateToast({
+        outcomes: [{ prefix: "broken", status: "error", message: "network timeout" }],
+        updatedCount: 0,
+        errorCount: 1,
+      })
+    ).toBe("更新 broken 失敗：network timeout");
+
+    expect(
+      formatPluginUpdateToast({
+        outcomes: [{ prefix: "broken", status: "error" }],
+        updatedCount: 0,
+        errorCount: 1,
+      })
+    ).toBe("更新 broken 失敗：未知錯誤");
+  });
+
+  it("summarizes multi-plugin updates with errors and revoked approvals without restart duplication", () => {
+    const summary = formatPluginUpdateToast({
+      outcomes: [
+        { prefix: "alpha", status: "updated", execApprovalRevoked: true },
+        { prefix: "beta", status: "updated", execApprovalRevoked: true },
+        { prefix: "gamma", status: "error", message: "git failed" },
+      ],
+      updatedCount: 2,
+      errorCount: 1,
+    });
+    expect(summary).toBe("已更新 2 個套件，1 個失敗，請重新核准 alpha, beta 的 Hooks/MCP");
+    expect(summary).not.toMatch(/Start a new session|需要新對話|updated/i);
+  });
+});
+
+describe("formatPluginRestartNotice", () => {
+  it("localizes the default English restart notice and preserves custom server messages", () => {
+    expect(formatPluginRestartNotice("Start a new session to apply updated plugins.")).toBe(
+      "請開啟新對話以套用更新後的插件。"
+    );
+    expect(formatPluginRestartNotice("  Start a new session to apply updated plugins.  ")).toBe(
+      "請開啟新對話以套用更新後的插件。"
+    );
+    expect(formatPluginRestartNotice("Custom restart notice from server.")).toBe(
+      "Custom restart notice from server."
+    );
   });
 });

@@ -599,6 +599,15 @@ function groupMessages(messages: WebMessage[]): TranscriptBlock[] {
   return blocks;
 }
 
+const STATUS_NOTICE_LABELS: Record<
+  NonNullable<WebMessage["statusNotice"]>,
+  string
+> = {
+  interrupted: "已中斷生成",
+  error: "生成因錯誤而中止",
+  crashed: "前次回應意外中斷",
+};
+
 export const TranscriptHistory: React.FC<{
   messages: WebMessage[];
   modelNode: string;
@@ -662,7 +671,7 @@ export const TranscriptHistory: React.FC<{
         const spineEntries = buildTurnSpineItems(block.messages);
         const groupedEntries = groupTranscriptSteps(spineEntries, pendingApprovalToolCallIds);
         const proseMessages = block.messages.filter(
-          (m) => m.role !== "tool" && Boolean(m.content)
+          (m) => m.role !== "tool" && (Boolean(m.content) || Boolean(m.statusNotice))
         );
 
         const renderSpineEntry = (item: SpineEntry) => {
@@ -722,7 +731,13 @@ export const TranscriptHistory: React.FC<{
 
             {proseMessages.map((m) => (
               <div key={m.slotId} className="turn-prose">
-                <MarkdownContent text={m.content} />
+                {m.content && <MarkdownContent text={m.content} />}
+                {m.statusNotice && (
+                  <div className={`turn-status-notice ${m.statusNotice}`} role="status">
+                    <span className="turn-status-dot" aria-hidden="true" />
+                    <span>{STATUS_NOTICE_LABELS[m.statusNotice]}</span>
+                  </div>
+                )}
               </div>
             ))}
           </article>

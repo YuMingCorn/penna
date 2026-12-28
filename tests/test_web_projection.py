@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
-from penna.context.session import Session, _sanitize_message
-from penna.runtime.core.loop import query
+import pytest
+
+from penna.context.session import CUT_OFF_NOTE, Session, _sanitize_message
+from penna.context.settings import Settings
+from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE, query
+from penna.runtime.subagent.registry import DONE, DONE_VISIBLE_S
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils import events as ev
 from penna.utils.attachments import ImageAttachment
+from penna.web.approvals import ApprovalBroker
+from penna.web.hub import WsHub
+from penna.web.manager import SessionManager
 from penna.web.projection import project_messages_for_web
+from penna.web.turns import ManagedSession, broadcast_runtime_event
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
@@ -183,3 +194,147 @@ def test_project_messages_for_web_tool_error_metadata_edges() -> None:
     assert "isError" not in by_id["bad_types"]
     assert "exitCode" not in by_id["bad_types"]
     assert "outputPath" not in by_id["bad_types"]
+
+
+def test_project_messages_for_web_status_notes_and_wal_preservation() -> None:
+    raw_messages: list[dict[str, object]] = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": INTERRUPTED_NOTE},
+        {"role": "assistant", "content": f"  {ERROR_NOTE}\n"},
+        {"role": "assistant", "content": CUT_OFF_NOTE},
+        {
+            "role": "assistant",
+            "content": INTERRUPTED_NOTE,
+            "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}],
+        },
+        {"role": "assistant", "content": "normal reply"},
+    ]
+    projected = project_messages_for_web("s_status", raw_messages)
+
+    assert len(projected) == 6
+    assert projected[1]["statusNotice"] == "interrupted"
+    assert projected[1]["content"] == ""
+    assert projected[1]["truncated"] is False
+    assert projected[1]["fullLength"] == 0
+
+    assert projected[2]["statusNotice"] == "error"
+    assert projected[2]["content"] == ""
+
+    assert projected[3]["statusNotice"] == "crashed"
+    assert projected[3]["content"] == ""
+
+    assert "statusNotice" not in projected[4]
+    assert projected[4]["content"] == INTERRUPTED_NOTE
+    assert projected[4]["toolCalls"] == [{"id": "tc_1", "name": "Read", "args": {}}]
+
+    assert "statusNotice" not in projected[5]
+    assert projected[5]["content"] == "normal reply"
+
+    # WAL messages remain untouched for LLM continuity.
+    assert raw_messages[1]["content"] == INTERRUPTED_NOTE
+    assert raw_messages[2]["content"] == f"  {ERROR_NOTE}\n"
+    assert raw_messages[3]["content"] == CUT_OFF_NOTE
+
+
+class _RecordingHub(WsHub):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def broadcast(
+        self,
+        event_type: str,
+        payload: Mapping[str, object],
+        *,
+        droppable: bool = False,
+    ) -> int:
+        _ = droppable
+        self.events.append((event_type, dict(payload)))
+        return 1
+
+
+def _subagent_names(rows: object) -> set[str]:
+    assert isinstance(rows, list)
+    return {
+        str(row["name"])
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+
+
+def test_web_subagent_snapshots_pause_eviction_keeps_finished_rows_past_5s(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    hub = _RecordingHub()
+    approvals = ApprovalBroker(hub)
+    manager = SessionManager(
+        tmp_path,
+        hub=hub,
+        approvals=approvals,
+        config_dir=tmp_path / ".cfg",
+        attachments_dir=tmp_path / ".att",
+    )
+    project = manager.registry.list_projects()[0]
+    session = Session.create(tmp_path, persist=False)
+    agent = make_agent(tmp_path, FakeModel(text("ok")), tools=[], session=session)
+    managed = ManagedSession(
+        project_id=project.id,
+        session_id=session.id,
+        workdir=tmp_path,
+        agent=agent,
+        settings=Settings(),
+        cfg=agent.config,
+        model_node="fake",
+    )
+    manager._sessions[(project.id, session.id)] = managed
+    manager._wire_session_callbacks(managed)
+
+    try:
+        reg = agent.services.agent_registry
+        reg.start("done_worker", title="Done Worker", background=True)
+        reg.finish("done_worker", DONE, "completed")
+
+        # Advance past DONE_VISIBLE_S (5s) while another subagent runs.
+        clock[0] = 100.0 + DONE_VISIBLE_S + 5.0
+        reg.start("active_worker", title="Active Worker", background=True)
+
+        # Default snapshot (pause_eviction=False) evicts finished rows past 5s.
+        default_names = {r.name for r in reg.snapshot()}
+        assert "done_worker" not in default_names
+        assert "active_worker" in default_names
+
+        # 1. _on_registry_change broadcast triggered by reg.start("active_worker")
+        listener_events = [p for kind, p in hub.events if kind == "subagents_updated"]
+        assert listener_events
+        assert {"done_worker", "active_worker"}.issubset(_subagent_names(listener_events[-1]["subagents"]))
+
+        # 2. running_snapshot()
+        snap = manager.running_snapshot()
+        subagents_by_session = snap["subagentsBySession"]
+        assert isinstance(subagents_by_session, dict)
+        assert {"done_worker", "active_worker"}.issubset(
+            _subagent_names(subagents_by_session[session.id])
+        )
+
+        # 3. session_detail_payload()
+        detail = manager.session_detail_payload(project.id, session.id)
+        assert {"done_worker", "active_worker"}.issubset(_subagent_names(detail["subagents"]))
+
+        # 4. broadcast_runtime_event()
+        hub.events.clear()
+        broadcast_runtime_event(
+            hub,
+            managed,
+            ev.SubagentFinished(agent="main", name="done_worker", stop_reason="done", turns=1),
+        )
+        runtime_events = [p for kind, p in hub.events if kind == "subagents_updated"]
+        assert len(runtime_events) == 1
+        assert {"done_worker", "active_worker"}.issubset(_subagent_names(runtime_events[0]["subagents"]))
+    finally:
+        if managed._remove_registry_listener is not None:
+            managed._remove_registry_listener()
+        session.close(timeout=5.0)

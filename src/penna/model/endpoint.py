@@ -3,8 +3,17 @@ from __future__ import annotations
 import asyncio
 import heapq
 import inspect
+import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -169,6 +178,8 @@ class SlotReservation:
         """Acquire the endpoint semaphore, transferring `reserved` into semaphore active cleanly."""
         if self._state == "held":
             raise RuntimeError("SlotReservation.hold() is already active")
+        if self._state == "released":
+            raise RuntimeError("SlotReservation.hold() cannot be re-entered after release")
         was_reserved = self._state == "reserved"
         gen = self._snapshot_generation
         cur_prio = current_slot_priority()
@@ -219,7 +230,26 @@ class Endpoint:
         self.reported_slots: int | None = None
         self.members: list[EndpointMember] = []
         self._reserved: int = 0
+        self._ewma_latency_ms: float | None = None
         self.slots_cache: SlotsProbeCache = SlotsProbeCache()
+
+    def record_latency(self, duration_s: float, *, alpha: float = 0.3) -> None:
+        """Update EWMA observed request latency (in ms) from a completed request duration in seconds."""
+        if not math.isfinite(duration_s) or duration_s < 0.0:
+            return
+        sample_ms = max(0.1, duration_s * 1000.0)
+        if self._ewma_latency_ms is None:
+            self._ewma_latency_ms = sample_ms
+        else:
+            self._ewma_latency_ms = alpha * sample_ms + (1.0 - alpha) * self._ewma_latency_ms
+
+    def estimated_latency_ms(self, probe_latency_ms: float | None = None) -> float | None:
+        """Return observed EWMA latency in ms, falling back to positive finite probe latency."""
+        if self._ewma_latency_ms is not None and math.isfinite(self._ewma_latency_ms) and self._ewma_latency_ms > 0.0:
+            return self._ewma_latency_ms
+        if probe_latency_ms is not None and math.isfinite(probe_latency_ms) and probe_latency_ms > 0.0:
+            return float(probe_latency_ms)
+        return None
 
     @property
     def reserved(self) -> int:
@@ -253,7 +283,12 @@ class Endpoint:
     def refresh(self) -> None:
         if not self.members:
             return
+        old_limit = self.semaphore.limit
         limit = self._compute_limit()
+        if limit != old_limit:
+            self.slots_cache.server_free = None
+            self.slots_cache.fetched_at = None
+            self.slots_cache.generation += 1
         self.semaphore.set_limit(limit)
         self.subagent_semaphore.set_limit(limit)
         self.background_subagent_semaphore.set_limit(max(1, limit - 1))
@@ -424,3 +459,65 @@ def wire(models: Iterable[Any]) -> None:
         for m in members:
             target.adopt(m)
         target.refresh()
+
+
+def model_latency_ms(model: object, endpoint: Endpoint | None = None) -> float | None:
+    """Return observed EWMA latency in ms for a model/endpoint, falling back to healthy probe latency."""
+    if model is None:
+        return None
+    base = getattr(model, "base", model)
+    ep = endpoint if endpoint is not None else getattr(base, "endpoint", None)
+    probe = getattr(base, "last_probe", None)
+    raw_probe = (
+        getattr(probe, "latency_ms", None)
+        if (probe is not None and getattr(probe, "healthy", False))
+        else None
+    )
+    probe_ms = (
+        float(raw_probe)
+        if isinstance(raw_probe, (int, float))
+        and not isinstance(raw_probe, bool)
+        and math.isfinite(raw_probe)
+        and raw_probe > 0.0
+        else None
+    )
+    if isinstance(ep, Endpoint):
+        return ep.estimated_latency_ms(probe_ms)
+    return probe_ms
+
+
+def endpoint_in_flight(endpoint: Endpoint | None) -> int:
+    """Return active + pre-reserved request count for an endpoint."""
+    if endpoint is None:
+        return 0
+    return max(endpoint.semaphore.active, endpoint.subagent_semaphore.active) + endpoint.reserved
+
+
+def estimated_wait_ms(endpoint: Endpoint | None, latency_ms: float) -> float:
+    """Estimate request wait time (in ms) from in-flight count and per-request latency."""
+    return (endpoint_in_flight(endpoint) + 1) * latency_ms
+
+
+def build_speed_map(
+    candidates: Sequence[str],
+    models: Mapping[str, object],
+    endpoint_fn: Callable[[object], Endpoint | None],
+    *,
+    skew_ratio: float = 1.5,
+) -> dict[str, float] | None:
+    """Return `{node: latency_ms}` when all candidates have telemetry and latency/wait skew >= skew_ratio."""
+    if len(candidates) < 2:
+        return None
+    lat_map: dict[str, float] = {}
+    for name in candidates:
+        model = models.get(name)
+        lat = model_latency_ms(model, endpoint_fn(model) if model is not None else None)
+        if lat is None:
+            return None
+        lat_map[name] = lat
+    min_lat = min(lat_map.values())
+    max_lat = max(lat_map.values())
+    waits = [estimated_wait_ms(endpoint_fn(models.get(n)), lat_map[n]) for n in candidates]
+    if max_lat >= skew_ratio * min_lat or max(waits) >= skew_ratio * min(waits):
+        return lat_map
+    return None

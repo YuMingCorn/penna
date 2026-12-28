@@ -12,7 +12,7 @@ LEGACY_FORMATS = {
 
 READABLE_BINARY_DOCUMENTS = frozenset({
     ".xlsx", ".xlsm", ".xltx", ".xltm",
-    ".docx", ".docm", ".dotx",
+    ".docx", ".docm", ".dotx", ".docs",
     ".pptx", ".pptm",
     ".pdf",
 })
@@ -47,6 +47,7 @@ _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
 _UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
 _BINARY_MAGICS = (
     b"\x89PNG\r\n\x1a\n",
+    b"%PDF-",
     b"PK\x03\x04",
     b"PK\x05\x06",
     b"PK\x07\x08",

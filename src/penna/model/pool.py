@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -41,8 +40,10 @@ from penna.model.endpoint import (
     Endpoint,
     SlotReservation,
     bind_slot_priority,
+    build_speed_map,
     current_slot_priority,
     endpoint_key,
+    estimated_wait_ms,
     wire,
 )
 from penna.model.providers import (
@@ -52,7 +53,20 @@ from penna.model.providers import (
     validated_provider,
 )
 from penna.model.repetition import RepetitionConfig
-from penna.model.sampling import Sampling
+from penna.model.sampling import (
+    Sampling,
+    node_temperature,
+    parse_context_tokens,
+    parse_limit,
+    parse_sampling,
+    parse_timeout,
+)
+
+_node_temperature = node_temperature
+_parse_context_tokens = parse_context_tokens
+_parse_limit = parse_limit
+_parse_sampling = parse_sampling
+_parse_timeout = parse_timeout
 from penna.model.structured import OutputSchema, call_stream
 from penna.utils import events as ev
 from penna.utils.async_ops import bounded_gather
@@ -362,36 +376,12 @@ def _node_own_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
                       f"請設定 {env} 之後重新啟動 penna。")
 
 
-def _parse_sampling(where: str, raw: dict[str, Any], errors: list[str]) -> Sampling:
-    try:
-        return replace(Sampling.from_mapping(raw), temperature=None)
-    except ValueError as e:
-        errors.append(f"{where}：{e}")
-        return Sampling()
-
-
 def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -> str:
     try:
         return parse_engine(ncfg.get("engine") or ncfg.get("backend"))
     except ValueError as e:
         errors.append(f"{where}：{e}")
         return AUTO
-
-
-def _parse_limit(where: str, raw: object, errors: list[str]) -> int | None:
-    if raw in (None, ""):
-        return None
-    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
-        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-        return None
-    if not isinstance(raw, (int, float, str, bytes, bytearray)):
-        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-        return None
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-        return None
 
 
 def _parse_provider(where: str, raw: object, errors: list[str]) -> str:
@@ -403,55 +393,6 @@ def _parse_provider(where: str, raw: object, errors: list[str]) -> str:
     except ValueError as e:
         errors.append(f"{where}：{e}；改用 {LOCAL_PROVIDER}")
         return LOCAL_PROVIDER
-
-
-def _parse_timeout(where: str, raw: object, errors: list[str]) -> float | None:
-    if raw in (None, ""):
-        return None
-    if isinstance(raw, bool):
-        errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
-        return None
-    if not isinstance(raw, (int, float, str, bytes, bytearray)):
-        value = 0.0
-    else:
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            value = 0.0
-    if not math.isfinite(value) or value <= 0:
-        errors.append(f"{where}：timeout_s 需要大於 0 的有限秒數，收到 {raw!r}")
-        return None
-    return value
-
-
-def _parse_context_tokens(where: str, raw: object, errors: list[str]) -> int:
-    if raw in (None, ""):
-        return 0
-    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
-        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
-        return 0
-    if not isinstance(raw, (int, float, str, bytes, bytearray)):
-        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
-        return 0
-    try:
-        return int(raw)
-    except (TypeError, ValueError, OverflowError):
-        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
-        return 0
-
-
-def _node_temperature(raw: object, default: float) -> float:
-    """節點的 temperature；不是有限數字就用預設值。錯誤訊息由 _parse_sampling 報（它用 /config 同一套規則驗證 temperature）。"""
-    if isinstance(raw, bool):
-        return float(default)
-    candidate = default if raw is None else raw
-    if not isinstance(candidate, (int, float, str, bytes, bytearray)):
-        return float(default)
-    try:
-        val = float(candidate)
-        return val if math.isfinite(val) else float(default)
-    except (TypeError, ValueError):
-        return float(default)
 
 
 def _entry_url(entry: dict[str, Any]) -> str:
@@ -473,7 +414,7 @@ def _node_from_entry(nname: str, entry: dict[str, Any], default_temperature: flo
         tier=normalize_tier(entry.get("tier") or "tier1"),
         context_tokens=_parse_context_tokens(where, entry.get("context_tokens"), errors),
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
-        temperature=_node_temperature(entry.get("temperature"), default_temperature),
+        temperature=_node_temperature(entry.get("temperature"), default_temperature, where=where, errors=errors),
         sampling=_parse_sampling(where, entry, errors),
         provider=provider,
     )
@@ -1065,6 +1006,13 @@ class ModelPool:
         win = self._node_context_tokens(name)
         return win <= 0 or win >= min_context_tokens
 
+    def _speed_map(self, candidates: Sequence[str]) -> dict[str, float] | None:
+        return build_speed_map(candidates, self.models, unwrap_model_endpoint)
+
+    def _estimated_wait_ms(self, name: str, speed_map: dict[str, float]) -> float:
+        m = self.models.get(name)
+        return estimated_wait_ms(unwrap_model_endpoint(m) if m is not None else None, speed_map[name])
+
     def lead_endpoint(self) -> Endpoint | None:
         lead_model = self.models.get(self.lead_node_name())
         return unwrap_model_endpoint(lead_model) if lead_model is not None else None
@@ -1140,6 +1088,18 @@ class ModelPool:
         order_map: dict[str, int],
         prefer_lead: bool = False,
     ) -> str:
+        speed_map = self._speed_map(candidates)
+        if speed_map is not None:
+            return min(
+                candidates,
+                key=lambda n: (
+                    0 if (prefer_lead and n == lead_name) else 1,
+                    self._estimated_wait_ms(n, speed_map),
+                    0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
+                    -self._free_slots(n, lead_ep=lead_ep, background=background),
+                    order_map[n],
+                ),
+            )
         return min(
             candidates,
             key=lambda n: (
@@ -1249,6 +1209,15 @@ class ModelPool:
         reserve: bool,
     ) -> DispatchDecision | None:
         usable_t1 = self._usable_tier_nodes("tier1", min_context_tokens)
+        if not deferrable and len(usable_t1) >= 2 and self._speed_map(usable_t1) is not None:
+            chosen = self._pick_best_aux_node(
+                usable_t1, lead_name=lead_name, lead_ep=lead_ep, background=background, order_map=order_map,
+                prefer_lead=(workload == "summary"),
+            )
+            reason = "tier1_free" if self._free_slots(chosen, lead_ep=lead_ep, background=background) > 0 else "tier1_queue"
+            return self._make_dispatch_decision(
+                chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason=reason,
+            )
         free_t1 = [n for n in usable_t1 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
         if free_t1:
             chosen = self._pick_best_aux_node(
@@ -1274,7 +1243,18 @@ class ModelPool:
 
         usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self.is_node_usable(n)]
         if usable_t1_any:
-            chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
+            speed_map = self._speed_map(usable_t1_any)
+            if speed_map is not None:
+                chosen = min(
+                    usable_t1_any,
+                    key=lambda n: (
+                        self._estimated_wait_ms(n, speed_map),
+                        0 if n == lead_name else 1,
+                        order_map[n],
+                    ),
+                )
+            else:
+                chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
             return self._make_dispatch_decision(
                 chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
             )
@@ -1431,12 +1411,30 @@ class ModelPool:
         tier_order = tuple(dict.fromkeys(normalize_tier(t) for t in preferred_tiers))
         order_map = {n: idx for idx, n in enumerate(self.models)}
 
-        def _score(n: str) -> tuple[int, int, int, int, int]:
-            usable = self.is_node_usable(n)
-            free = self._free_slots(n, lead_ep=lead_ep, background=background)
-            tier_str = self.configs[n].tier
-            tier_rank = tier_order.index(tier_str) if tier_str in tier_order else len(tier_order)
-            return (0 if usable else 1, 0 if free > 0 else 1, tier_rank, -free, order_map[n])
+        def _pick_subagent(candidates: Sequence[str]) -> str:
+            speed_map = self._speed_map(candidates)
+            if speed_map is not None:
+                return min(
+                    candidates,
+                    key=lambda n: (
+                        0 if self.is_node_usable(n) else 1,
+                        tier_order.index(self.configs[n].tier) if self.configs[n].tier in tier_order else len(tier_order),
+                        self._estimated_wait_ms(n, speed_map),
+                        0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
+                        -self._free_slots(n, lead_ep=lead_ep, background=background),
+                        order_map[n],
+                    ),
+                )
+            return min(
+                candidates,
+                key=lambda n: (
+                    0 if self.is_node_usable(n) else 1,
+                    0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
+                    tier_order.index(self.configs[n].tier) if self.configs[n].tier in tier_order else len(tier_order),
+                    -self._free_slots(n, lead_ep=lead_ep, background=background),
+                    order_map[n],
+                ),
+            )
 
         target = (explicit or "").strip()
         if target:
@@ -1447,7 +1445,7 @@ class ModelPool:
             if tier_hint is not None:
                 tier_matches = [n for n in self.models if self.configs[n].tier == tier_hint]
                 if tier_matches:
-                    return self.models[min(tier_matches, key=_score)]
+                    return self.models[_pick_subagent(tier_matches)]
             return self.for_role("lead")
 
         if self.routing.subagent and self.routing.subagent in self.models and self.is_node_usable(self.routing.subagent):
@@ -1456,7 +1454,7 @@ class ModelPool:
         if len(self.models) == 1:
             return self.for_role("subagent")
 
-        chosen = min(self.models, key=_score)
+        chosen = _pick_subagent(list(self.models))
         return self._role_model("subagent", chosen)
 
     def for_tier(self, tier: str) -> OpenAIModel | RoleModel | ModelClient:

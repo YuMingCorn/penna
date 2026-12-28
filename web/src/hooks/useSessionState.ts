@@ -40,6 +40,17 @@ export interface ToastItem {
   isError?: boolean;
 }
 
+export function pushToastItem(
+  prev: readonly ToastItem[],
+  next: ToastItem,
+  maxCount = 2
+): ToastItem[] {
+  const deduped = prev.filter(
+    (item) => !(item.text === next.text && Boolean(item.isError) === Boolean(next.isError))
+  );
+  return [...deduped.slice(-(Math.max(1, maxCount) - 1)), next];
+}
+
 const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
 const EMPTY_APPROVALS: PendingApproval[] = [];
 const EMPTY_QUESTIONS: PendingQuestion[] = [];
@@ -118,7 +129,7 @@ export function useSessionState({
 
   const notify = useCallback((text: string, isError = false) => {
     const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev.slice(-3), { id, text, isError }]);
+    setToasts((prev) => pushToastItem(prev, { id, text, isError }));
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4200);
