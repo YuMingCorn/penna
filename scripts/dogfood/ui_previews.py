@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,7 +43,7 @@ if SRC_DIR.is_dir() and str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from tests.terminal.driver import TerminalSession
-from tests.terminal.keys import DOWN, ENTER, ESC
+from tests.terminal.keys import DOWN, ENTER, ESC, UP
 
 from penna.context.config import sanitize_path_key
 from penna.utils.gitroot import git_repo_root
@@ -54,8 +55,20 @@ SLOW_STOP_MARKER = "PREVIEW_SLOW_STOP"
 FOLDED_TOOLS_MARKER = "PREVIEW_FOLDED_TOOLS"
 APPROVAL_EDIT_MARKER = "PREVIEW_APPROVAL_EDIT"
 SPAWN_SUBAGENTS_MARKER = "PREVIEW_SPAWN_SUBAGENTS"
+SPAWN_SUBAGENT_FAIL_MARKER = "PREVIEW_SPAWN_SUBAGENT_FAIL"
+SPAWN_SUBAGENTS_ALL_MARKER = "PREVIEW_SPAWN_SUBAGENTS_ALL"
 SUB_FAST_MARKER = "PREVIEW_SUB_FAST"
 SUB_SLOW_MARKER = "PREVIEW_SUB_SLOW"
+SUB_LIVE_MARKER = "PREVIEW_SUB_LIVE"
+SUB_FAIL_MARKER = "PREVIEW_SUB_FAIL"
+COMPACT_SEED_1 = "PREVIEW_COMPACT_SEED_1"
+COMPACT_SEED_2 = "PREVIEW_COMPACT_SEED_2"
+COMPACT_SEED_3 = "PREVIEW_COMPACT_SEED_3"
+COMPACT_HOLD_MARKER = "COMPACT_HOLD"
+COMPACT_FAIL_MARKER = "COMPACT_FAIL"
+COMPACT_INFLATE_MARKER = "COMPACT_INFLATE"
+COMPACT_OK_MARKER = "COMPACT_OK"
+OVERFLOW_TURN_MARKER = "PREVIEW_OVERFLOW_TURN"
 
 
 def _default_out_dir() -> Path:
@@ -82,7 +95,7 @@ def _msg_text(msg: dict[str, object]) -> str:
 
 
 def _sse_chunk(
-    delta: dict[str, object],
+    delta: Mapping[str, object],
     finish_reason: str | None = None,
     model: str = "sunset-coder-pro",
 ) -> bytes:
@@ -111,12 +124,38 @@ class LLMState:
     slow_stop_started: threading.Event = field(default_factory=threading.Event)
     sub_fast_started: threading.Event = field(default_factory=threading.Event)
     sub_slow_started: threading.Event = field(default_factory=threading.Event)
+    sub_slow_release: threading.Event = field(default_factory=threading.Event)
     sub_fast_done: threading.Event = field(default_factory=threading.Event)
     sub_slow_done: threading.Event = field(default_factory=threading.Event)
     sub_fast_done_at: float = 0.0
+    sub_live_started: threading.Event = field(default_factory=threading.Event)
+    sub_live_release: threading.Event = field(default_factory=threading.Event)
+    sub_live_done: threading.Event = field(default_factory=threading.Event)
+    sub_fail_done: threading.Event = field(default_factory=threading.Event)
+    compact_started: threading.Event = field(default_factory=threading.Event)
+    compact_release: threading.Event = field(default_factory=threading.Event)
+    overflow_fired: bool = False
     edit_approval_called: threading.Event = field(default_factory=threading.Event)
     aborted_streams: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reset_subagents(self) -> None:
+        self.sub_fast_started.clear()
+        self.sub_slow_started.clear()
+        self.sub_slow_release.clear()
+        self.sub_fast_done.clear()
+        self.sub_slow_done.clear()
+        self.sub_fast_done_at = 0.0
+        self.sub_live_started.clear()
+        self.sub_live_release.clear()
+        self.sub_live_done.clear()
+        self.sub_fail_done.clear()
+
+    def reset_compaction(self) -> None:
+        self.compact_started.clear()
+        self.compact_release.clear()
+        with self.lock:
+            self.overflow_fired = False
 
 
 class LoopbackLLMServer:
@@ -165,22 +204,114 @@ class LoopbackLLMServer:
                 is_stream = bool(req.get("stream", False))
                 all_text = "\n".join(_msg_text(m) for m in messages)
                 last_user = ""
-                for m in reversed(messages):
-                    if m.get("role") == "user":
-                        last_user = _msg_text(m)
+                last_user_idx = -1
+                for idx in range(len(messages) - 1, -1, -1):
+                    if messages[idx].get("role") == "user":
+                        last_user = _msg_text(messages[idx])
+                        last_user_idx = idx
                         break
-                has_tool_result = any(m.get("role") == "tool" for m in messages)
+                has_tool_result = (
+                    any(m.get("role") == "tool" for m in messages[last_user_idx + 1 :])
+                    if last_user_idx >= 0
+                    else False
+                )
 
                 if "Pick at most" in last_user and "<memories>" in last_user:
                     owner._reply_text(self, "[]", is_stream=is_stream)
                     return
 
+                if "You consolidate a project Memory Store" in all_text:
+                    consolidated = json.dumps(
+                        {
+                            "updates": [
+                                {
+                                    "filename": "topic_02.md",
+                                    "name": "Topic 02 Note",
+                                    "description": "Consolidated preview memory topic 02",
+                                    "type": "project",
+                                    "body": "# Topic 02 Note\n\nConsolidated details verified by preview server.",
+                                }
+                            ],
+                            "deletes": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    owner._reply_text(self, consolidated, is_stream=is_stream)
+                    return
+
+                if (
+                    "You extract durable, reusable PROJECT memories" in all_text
+                    or "Merge an existing project memory topic" in all_text
+                ):
+                    owner._reply_text(self, '{"operations": []}', is_stream=is_stream)
+                    return
+
+                if "## Context Compaction" in all_text:
+                    if COMPACT_FAIL_MARKER in all_text:
+                        err_body = json.dumps(
+                            {
+                                "error": {
+                                    "message": "Upstream summary gateway failed (500_SIMULATED_ERROR)",
+                                    "type": "server_error",
+                                }
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self._send_json(400, err_body)
+                        return
+                    if COMPACT_INFLATE_MARKER in all_text:
+                        bloated = "\n".join(
+                            f"- Expanded redundant diagnostic entry {idx:03d}: "
+                            "Full trace dump of runtime loop, memory store hashes, "
+                            "streaming deltas, and auxiliary endpoint telemetry "
+                            "intentionally inflated beyond original token budget."
+                            for idx in range(1, 220)
+                        )
+                        owner._reply_text(
+                            self,
+                            f"### Bloated Summary\n\n{bloated}",
+                            is_stream=is_stream,
+                        )
+                        return
+                    if COMPACT_HOLD_MARKER in all_text:
+                        owner.state.compact_started.set()
+                        owner.state.compact_release.wait(timeout=20.0)
+                    owner._reply_text(
+                        self,
+                        "### 對話摘要\n"
+                        "- 已盤點核心模組執行邊界、Session WAL 同步與 ModelPool 節點排程。\n"
+                        "- 已記錄壓測數據與延遲分位數。\n"
+                        "- 接下來等待使用者指定進一步優化項目。",
+                        is_stream=is_stream,
+                    )
+                    return
+
                 has_spawn = any(
-                    SPAWN_SUBAGENTS_MARKER in _msg_text(m) for m in messages if m.get("role") == "user"
+                    (
+                        SPAWN_SUBAGENTS_MARKER in _msg_text(m)
+                        or SPAWN_SUBAGENT_FAIL_MARKER in _msg_text(m)
+                        or SPAWN_SUBAGENTS_ALL_MARKER in _msg_text(m)
+                    )
+                    for m in messages
+                    if m.get("role") == "user"
                 )
+                if SUB_FAIL_MARKER in all_text and not has_spawn:
+                    err_body = json.dumps(
+                        {
+                            "error": {
+                                "message": "Subagent upstream rejected prompt (err_code=400_POLICY_DENIED)",
+                                "type": "invalid_request_error",
+                            }
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self._send_json(400, err_body)
+                    owner.state.sub_fail_done.set()
+                    return
+
                 if SUB_FAST_MARKER in all_text and not has_spawn:
                     owner.state.sub_fast_started.set()
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     owner._reply_text(
                         self,
                         "Fast subagent finished inspection cleanly. Verified 1 module.",
@@ -188,6 +319,36 @@ class LoopbackLLMServer:
                     )
                     owner.state.sub_fast_done_at = time.monotonic()
                     owner.state.sub_fast_done.set()
+                    return
+
+                if SUB_LIVE_MARKER in all_text and not has_spawn:
+                    owner.state.sub_live_started.set()
+                    if is_stream:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(
+                                _sse_chunk({"role": "assistant", "content": "Live verifier running checks. "})
+                            )
+                            self.wfile.flush()
+                            for i in range(45):
+                                if owner.state.sub_live_release.wait(timeout=0.4):
+                                    break
+                                self.wfile.write(_sse_chunk({"content": f"Check {i + 1}. "}))
+                                self.wfile.flush()
+                            self.wfile.write(_sse_chunk({"content": "Live verifier finished cleanly."}))
+                            self.wfile.write(_sse_chunk({}, finish_reason="stop"))
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+                    else:
+                        owner.state.sub_live_release.wait(timeout=18.0)
+                        owner._reply_text(self, "Live verifier finished cleanly.", is_stream=False)
+                    owner.state.sub_live_done.set()
                     return
 
                 if SUB_SLOW_MARKER in all_text and not has_spawn:
@@ -203,9 +364,10 @@ class LoopbackLLMServer:
                                 _sse_chunk({"role": "assistant", "content": "Slow analysis started. "})
                             )
                             self.wfile.flush()
-                            for i in range(14):
-                                time.sleep(0.5)
-                                self.wfile.write(_sse_chunk({"content": f"Step {i + 1}/14. "}))
+                            for i in range(50):
+                                if owner.state.sub_slow_release.wait(timeout=0.4):
+                                    break
+                                self.wfile.write(_sse_chunk({"content": f"Step {i + 1}/50. "}))
                                 self.wfile.flush()
                             self.wfile.write(_sse_chunk({"content": "Slow subagent finished cleanly."}))
                             self.wfile.write(_sse_chunk({}, finish_reason="stop"))
@@ -214,12 +376,94 @@ class LoopbackLLMServer:
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             pass
                     else:
-                        time.sleep(7.0)
+                        owner.state.sub_slow_release.wait(timeout=20.0)
                         owner._reply_text(self, "Slow subagent finished cleanly.", is_stream=False)
                     owner.state.sub_slow_done.set()
                     return
 
-                if SPAWN_SUBAGENTS_MARKER in all_text:
+                if SPAWN_SUBAGENTS_ALL_MARKER in last_user:
+                    if not has_tool_result:
+                        owner._reply_tool_calls(
+                            self,
+                            [
+                                {
+                                    "id": "call_sub_fast_all",
+                                    "name": "Agent",
+                                    "arguments": {
+                                        "description": "Fast inspector",
+                                        "prompt": f"{SUB_FAST_MARKER} inspect repo quickly",
+                                        "background": True,
+                                        "isolation": "shared",
+                                    },
+                                },
+                                {
+                                    "id": "call_sub_fail_all",
+                                    "name": "Agent",
+                                    "arguments": {
+                                        "description": "Failing auditor",
+                                        "prompt": f"{SUB_FAIL_MARKER} audit payment ledger",
+                                        "background": True,
+                                        "isolation": "shared",
+                                    },
+                                },
+                                {
+                                    "id": "call_sub_slow_all",
+                                    "name": "Agent",
+                                    "arguments": {
+                                        "description": "Slow analyzer",
+                                        "prompt": f"{SUB_SLOW_MARKER} run slow analysis",
+                                        "background": True,
+                                        "isolation": "shared",
+                                    },
+                                },
+                            ],
+                            is_stream=is_stream,
+                        )
+                        return
+                    owner._reply_text(
+                        self,
+                        "已派出 3 個背景子代理（Fast inspector / Slow analyzer / Failing auditor）。",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if SPAWN_SUBAGENT_FAIL_MARKER in last_user:
+                    if not has_tool_result:
+                        owner._reply_tool_calls(
+                            self,
+                            [
+                                {
+                                    "id": "call_sub_fail_web",
+                                    "name": "Agent",
+                                    "arguments": {
+                                        "description": "Failing auditor",
+                                        "prompt": f"{SUB_FAIL_MARKER} audit payment ledger",
+                                        "background": True,
+                                        "isolation": "shared",
+                                    },
+                                },
+                                {
+                                    "id": "call_sub_live_web",
+                                    "name": "Agent",
+                                    "arguments": {
+                                        "description": "Live verifier",
+                                        "prompt": f"{SUB_LIVE_MARKER} verify runtime invariants",
+                                        "background": True,
+                                        "isolation": "shared",
+                                    },
+                                },
+                            ],
+                            is_stream=is_stream,
+                        )
+                        return
+                    owner._reply_text(
+                        self,
+                        "已派出 Failing auditor 與 Live verifier 背景子代理。",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if SPAWN_SUBAGENTS_MARKER in last_user:
                     if not has_tool_result:
                         owner._reply_tool_calls(
                             self,
@@ -231,6 +475,7 @@ class LoopbackLLMServer:
                                         "description": "Fast inspector",
                                         "prompt": f"{SUB_FAST_MARKER} inspect repo quickly",
                                         "background": True,
+                                        "isolation": "shared",
                                     },
                                 },
                                 {
@@ -240,6 +485,7 @@ class LoopbackLLMServer:
                                         "description": "Slow analyzer",
                                         "prompt": f"{SUB_SLOW_MARKER} run slow analysis",
                                         "background": True,
+                                        "isolation": "shared",
                                     },
                                 },
                             ],
@@ -249,6 +495,66 @@ class LoopbackLLMServer:
                     owner._reply_text(
                         self,
                         "Both background subagents have been launched.",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if COMPACT_SEED_1 in last_user:
+                    lines = [
+                        f"- 模組 {i:02d} 盤點：檢查事件佇列背壓、WAL 寫入原子性、前綴快取對齊與錯誤邊界重試預算（checksum={i * 17:04x}）。"
+                        for i in range(1, 75)
+                    ]
+                    owner._reply_text(
+                        self,
+                        "### 第一階段架構盤點\n\n" + "\n".join(lines) + "\n\n模組盤點結束。",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if COMPACT_SEED_2 in last_user:
+                    lines = [
+                        f"- 壓測指標 {i:02d}：p50={12 + (i % 7)}ms、p95={45 + (i % 19)}ms、p99={98 + (i % 23)}ms、記憶體穩定無洩漏（batch={i:03d}）。"
+                        for i in range(1, 75)
+                    ]
+                    owner._reply_text(
+                        self,
+                        "### 第二階段壓測紀錄\n\n" + "\n".join(lines) + "\n\n壓測紀錄結束。",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if COMPACT_SEED_3 in last_user:
+                    owner._reply_text(
+                        self,
+                        "已彙整上述兩份分析結果，對話上下文已就緒，可執行壓縮。",
+                        is_stream=is_stream,
+                    )
+                    return
+
+                if OVERFLOW_TURN_MARKER in last_user:
+                    should_fail = False
+                    with owner.state.lock:
+                        if not owner.state.overflow_fired:
+                            owner.state.overflow_fired = True
+                            should_fail = True
+                    if should_fail:
+                        err_body = json.dumps(
+                            {
+                                "error": {
+                                    "message": (
+                                        "This model's maximum context length is 4096 tokens. "
+                                        "However, your messages resulted in 5400 tokens."
+                                    ),
+                                    "type": "invalid_request_error",
+                                }
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self._send_json(400, err_body)
+                        return
+                    owner._reply_text(
+                        self,
+                        "已透過溢位壓縮恢復上下文並完成本輪回應。",
                         is_stream=is_stream,
                     )
                     return
@@ -769,6 +1075,78 @@ def populate_memory_store(penna_home: Path, work: Path, count: int = 25) -> Path
     return mem_root
 
 
+def tamper_memory_store(mem_root: Path) -> None:
+    """Introduce real integrity anomalies: 1 modified topic, 1 missing/broken-link topic, 1 untracked orphan."""
+    topic_01 = mem_root / "topic_01.md"
+    if topic_01.is_file():
+        original = topic_01.read_text(encoding="utf-8")
+        topic_01.write_text(
+            original.rstrip() + "\n\nExternal manual edit triggering SHA-256 mismatch.\n",
+            encoding="utf-8",
+        )
+    topic_03 = mem_root / "topic_03.md"
+    if topic_03.is_file():
+        topic_03.unlink()
+    orphan = mem_root / "orphan_untracked.md"
+    orphan.write_text(
+        "---\n"
+        "name: Orphan Untracked Note\n"
+        "description: Unindexed topic file added outside hash manifest\n"
+        "type: project\n"
+        "---\n\n"
+        "# Orphan Untracked Note\n\n"
+        "Not listed in MEMORY.md and absent from .hashes.json.\n",
+        encoding="utf-8",
+    )
+
+
+def make_tui_settings_env(home: Path, penna_home: Path) -> dict[str, str]:
+    """TUI environment that loads settings.json (Tier 1 + Tier 2 model pool) without env overrides."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("AGENT_", "PENNA_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "NO_COLOR"))
+        and k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    }
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        PENNA_HOME=str(penna_home),
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+        AGENT_BROWSER="false",
+        TERM="xterm-256color",
+    )
+    return env
+
+
+def seed_web_compact_turns(page: Page) -> None:
+    """Seed three turns with bulky assistant prose so /compact achieves real token reduction."""
+    composer = page.locator(".composer-input")
+    for prompt, sentinel in (
+        (f"Run phase 1 audit ({COMPACT_SEED_1})", "模組盤點結束"),
+        (f"Run phase 2 benchmark ({COMPACT_SEED_2})", "壓測紀錄結束"),
+        (f"Summarize readiness ({COMPACT_SEED_3})", "可執行壓縮"),
+    ):
+        composer.fill(prompt)
+        composer.press("Enter")
+        page.locator(".turn-prose", has_text=sentinel).last.wait_for(state="visible", timeout=20000)
+        page.locator("button.composer-send-btn.stop").wait_for(state="hidden", timeout=15000)
+        page.wait_for_timeout(200)
+
+
+def seed_tui_compact_turns(term: TerminalSession) -> None:
+    """Seed three turns in TUI so /compact achieves real token reduction and truncation fallback."""
+    for prompt, sentinel in (
+        (COMPACT_SEED_1, "模組盤點結束"),
+        (COMPACT_SEED_2, "壓測紀錄結束"),
+        (COMPACT_SEED_3, "可執行壓縮"),
+    ):
+        term.send(prompt + ENTER)
+        term.wait_for(sentinel, timeout=30.0)
+        wait_for_prompt(term, timeout=20.0)
+
+
 def make_web_env(home: Path, penna_home: Path) -> dict[str, str]:
     env = {
         k: v
@@ -1189,10 +1567,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with sync_playwright() as pw:
-            launch_kwargs: dict[str, object] = {"headless": True}
-            if args.chromium is not None:
-                launch_kwargs["executable_path"] = str(args.chromium)
-            browser = pw.chromium.launch(**launch_kwargs)
+            browser = (
+                pw.chromium.launch(headless=True, executable_path=str(args.chromium))
+                if args.chromium is not None
+                else pw.chromium.launch(headless=True)
+            )
 
             # ----------------------------------------------------------
             # Server A: trusted workspace in default permission mode
@@ -1433,7 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
             plugin_src = tmp_root / "dogfood_pack_src"
             make_plugin_pack(plugin_src, version="1.0.0", hook_msg="hook-v1")
             write_settings(penna_home_c, llm.base_url, permission_mode="bypassPermissions")
-            populate_memory_store(penna_home_c, work_c, count=25)
+            mem_root_c = populate_memory_store(penna_home_c, work_c, count=25)
 
             web_c_proc, web_c_url, web_c_log = launch_penna_web(
                 work_c, make_web_env(home_c, penna_home_c), tmp_root / "web_c.log"
@@ -1454,14 +1833,33 @@ def main(argv: list[str] | None = None) -> int:
             page_c.goto(web_c_url, wait_until="domcontentloaded", timeout=30000)
             wait_for_app_ready(page_c)
 
-            # 06_web_subagents_retained.png
+            # 06b_web_subagent_chat_live.png + 06_web_subagents_retained.png
+            llm.state.reset_subagents()
             composer_c = page_c.locator(".composer-input")
             composer_c.fill(f"Launch two background subagents ({SPAWN_SUBAGENTS_MARKER})")
             composer_c.press("Enter")
             llm.state.sub_fast_started.wait(timeout=15.0)
             llm.state.sub_slow_started.wait(timeout=15.0)
+            page_c.locator(".turn-prose", has_text="Both background subagents").wait_for(
+                state="visible", timeout=15000
+            )
+            page_c.locator("button.composer-send-btn.stop").wait_for(state="hidden", timeout=15000)
+            page_c.wait_for_timeout(400)
+            bg_placeholder = composer_c.get_attribute("placeholder") or ""
+            page_c.screenshot(path=str(out_dir / "06b_web_subagent_chat_live.png"), full_page=False)
+            record(
+                "06b_web_subagent_chat_live.png",
+                "Web Chat Background Subagent Live",
+                "web",
+                "1280x840",
+                "Chat view after main turn completes while Slow analyzer runs in background with Agent steps + composer hint",
+                f"composer_placeholder={bg_placeholder}",
+            )
+            print(f"[OK] 06b_web_subagent_chat_live.png (placeholder={bg_placeholder[:40]})")
+
             click_nav(page_c, "Subagents")
             llm.state.sub_fast_done.wait(timeout=10.0)
+            llm.state.sub_slow_release.set()
             elapsed_since_fast = time.monotonic() - (llm.state.sub_fast_done_at or time.monotonic())
             wait_needed = max(0.0, 6.4 - elapsed_since_fast)
             if wait_needed > 0:
@@ -1482,6 +1880,38 @@ def main(argv: list[str] | None = None) -> int:
                 "Captured live",
             )
             print("[OK] 06_web_subagents_retained.png")
+
+            # 06c_web_subagent_failed_and_system.png
+            click_nav(page_c, "對話")
+            composer_c = page_c.locator(".composer-input")
+            composer_c.wait_for(state="visible", timeout=10000)
+            composer_c.fill(f"Launch failing & live subagents ({SPAWN_SUBAGENT_FAIL_MARKER})")
+            composer_c.press("Enter")
+            llm.state.sub_fail_done.wait(timeout=15.0)
+            llm.state.sub_live_started.wait(timeout=15.0)
+            page_c.locator(".turn-prose", has_text="Failing auditor").wait_for(
+                state="visible", timeout=15000
+            )
+            click_nav(page_c, "Subagents")
+            fail_card = page_c.locator(".split-left .card", has_text="Failing auditor").first
+            fail_card.wait_for(state="visible", timeout=15000)
+            fail_card.click()
+            page_c.locator(".split-right .badge-danger", has_text="錯誤：").wait_for(
+                state="visible", timeout=10000
+            )
+            page_c.wait_for_timeout(350)
+            page_c.screenshot(path=str(out_dir / "06c_web_subagent_failed_and_system.png"), full_page=False)
+            record(
+                "06c_web_subagent_failed_and_system.png",
+                "Web Subagents Failed & Active",
+                "web",
+                "1280x840",
+                "SubagentsPanel showing failed subagent (red error badge + detail error banner) alongside active and completed rows",
+                "Captured live",
+            )
+            print("[OK] 06c_web_subagent_failed_and_system.png")
+            llm.state.sub_live_release.set()
+            llm.state.sub_live_done.wait(timeout=10.0)
 
             # 08_web_files_2mb_readonly.png
             click_nav(page_c, "檔案 & 預覽")
@@ -1518,6 +1948,120 @@ def main(argv: list[str] | None = None) -> int:
                 "Captured live",
             )
             print("[OK] 09_web_memory_25_topics.png")
+
+            # 09b_web_memory_integrity_and_consolidate.png
+            page_c.wait_for_timeout(4200)
+            tamper_memory_store(mem_root_c)
+            page_c.locator(".split-left .tree-row", has_text="MEMORY.md").first.click()
+            page_c.wait_for_timeout(250)
+            page_c.locator(".topbar").get_by_role("button", name="驗證").click()
+            page_c.locator(".topbar .badge-warn", has_text="雜湊差異").wait_for(
+                state="visible", timeout=10000
+            )
+            page_c.locator(".split-right .card", has_text="失效連結").wait_for(
+                state="visible", timeout=10000
+            )
+            page_c.locator(".toast.error", has_text="發現差異").last.wait_for(
+                state="visible", timeout=10000
+            )
+            page_c.wait_for_timeout(300)
+            page_c.screenshot(path=str(out_dir / "09b_web_memory_integrity_and_consolidate.png"), full_page=False)
+            # Also exercise live consolidation endpoint end-to-end
+            page_c.locator(".topbar").get_by_role("button", name="整理合併").click()
+            page_c.locator(".toast", has_text="記憶整併完成").last.wait_for(
+                state="visible", timeout=15000
+            )
+            consolidate_toast = page_c.locator(".toast", has_text="記憶整併完成").last.inner_text().strip()
+            record(
+                "09b_web_memory_integrity_and_consolidate.png",
+                "Web Memory Integrity Anomalies & Consolidate",
+                "web",
+                "1280x840",
+                "MemoryPanel showing SHA-256 mismatch badge, broken-link + orphan warning card, and verify error toast (consolidate also verified live)",
+                f"consolidate_toast={consolidate_toast}",
+            )
+            print(f"[OK] 09b_web_memory_integrity_and_consolidate.png ({consolidate_toast})")
+
+            # 15a_web_compact_running.png, 15b_web_compact_done.png, 15c_web_compact_error.png
+            page_c.wait_for_timeout(4500)
+            click_nav(page_c, "對話")
+            composer_c = page_c.locator(".composer-input")
+            composer_c.wait_for(state="visible", timeout=10000)
+            composer_c.fill("/new")
+            composer_c.press("Enter")
+            page_c.wait_for_timeout(600)
+            seed_web_compact_turns(page_c)
+
+            llm.state.reset_compaction()
+            composer_c.fill(f"/compact {COMPACT_HOLD_MARKER}")
+            composer_c.press("Enter")
+            llm.state.compact_started.wait(timeout=15.0)
+            slash_card = page_c.locator(".slash-result-card")
+            slash_card.locator(".slash-result-loading").wait_for(
+                state="visible", timeout=10000
+            )
+            slash_card.scroll_into_view_if_needed()
+            page_c.wait_for_timeout(250)
+            page_c.screenshot(path=str(out_dir / "15a_web_compact_running.png"), full_page=False)
+            record(
+                "15a_web_compact_running.png",
+                "Web Manual /compact Running",
+                "web",
+                "1280x840",
+                "SlashResultCard showing live spinner while loopback summary endpoint is held open on Event",
+                "Captured live",
+            )
+            print("[OK] 15a_web_compact_running.png")
+
+            llm.state.compact_release.set()
+            slash_card.locator(".slash-result-loading").wait_for(
+                state="hidden", timeout=15000
+            )
+            slash_card.filter(has_text="→").wait_for(
+                state="visible", timeout=10000
+            )
+            slash_card.scroll_into_view_if_needed()
+            page_c.wait_for_timeout(300)
+            compact_done_text = (
+                slash_card.inner_text().replace("\n", " | ").strip()
+            )
+            page_c.screenshot(path=str(out_dir / "15b_web_compact_done.png"), full_page=False)
+            record(
+                "15b_web_compact_done.png",
+                "Web Manual /compact Done",
+                "web",
+                "1280x840",
+                "SlashResultCard displaying completed compaction token reduction (tokens_before -> tokens_after)",
+                compact_done_text[:160],
+            )
+            print(f"[OK] 15b_web_compact_done.png ({compact_done_text[:60]})")
+
+            # 15c_web_compact_error.png
+            composer_c.fill("/new")
+            composer_c.press("Enter")
+            page_c.wait_for_timeout(600)
+            seed_web_compact_turns(page_c)
+            composer_c.fill(f"/compact {COMPACT_FAIL_MARKER}")
+            composer_c.press("Enter")
+            slash_card_err = page_c.locator(".slash-result-card", has_text="摘要失敗")
+            slash_card_err.wait_for(
+                state="visible", timeout=15000
+            )
+            slash_card_err.scroll_into_view_if_needed()
+            page_c.wait_for_timeout(300)
+            compact_err_text = (
+                slash_card_err.inner_text().replace("\n", " | ").strip()
+            )
+            page_c.screenshot(path=str(out_dir / "15c_web_compact_error.png"), full_page=False)
+            record(
+                "15c_web_compact_error.png",
+                "Web /compact Failure & Fallback",
+                "web",
+                "1280x840",
+                "SlashResultCard showing compaction summary failure response when summary endpoint errors",
+                compact_err_text[:160],
+            )
+            print(f"[OK] 15c_web_compact_error.png ({compact_err_text[:60]})")
 
             # 11_web_plugins_wide_toast.png
             click_nav(page_c, "插件")
@@ -1797,6 +2341,231 @@ def main(argv: list[str] | None = None) -> int:
                     "Validation errors rendered inline without crashing session",
                 )
                 print("[OK] 19_tui_model_param_guard.png")
+                term.send("/exit" + ENTER)
+                term.wait_exit(timeout=20.0)
+
+            # 20_tui_subagent_live_dock.png + 21_tui_jobs_panel.png
+            home_t4 = tmp_root / "home_t4"
+            penna_home_t4 = home_t4 / ".penna"
+            penna_home_t4.mkdir(parents=True, exist_ok=True)
+            work_t4 = tmp_root / "work_t4"
+            work_t4.mkdir()
+            write_settings(penna_home_t4, llm.base_url, permission_mode="bypassPermissions")
+            llm.state.reset_subagents()
+            with TerminalSession.start(
+                [sys.executable, "-m", "penna", "--trust", "--workdir", str(work_t4)],
+                make_tui_settings_env(home_t4, penna_home_t4),
+                work_t4,
+                rows=30,
+                cols=100,
+            ) as term:
+                wait_for_prompt(term, timeout=60.0)
+                term.send(f"Spawn subagents ({SPAWN_SUBAGENTS_ALL_MARKER})" + ENTER)
+                llm.state.sub_fast_done.wait(timeout=20.0)
+                llm.state.sub_slow_started.wait(timeout=20.0)
+                llm.state.sub_fail_done.wait(timeout=20.0)
+                term.wait_until(
+                    lambda: "● main" in term.screen_text() and "◯" in term.screen_text(),
+                    timeout=20.0,
+                    what="TUI Live Task Dock (● main + ◯ running subagent)",
+                )
+                time.sleep(0.4)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "20_tui_subagent_live_dock.png",
+                    title="Penna TUI — Live Subagent & Task Dock",
+                )
+                dock_vis = "● main" in term.screen_text() and "◯" in term.screen_text()
+                record(
+                    "20_tui_subagent_live_dock.png",
+                    "TUI Live Subagent & Task Dock",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI showing AgentCard in transcript, Live Task Dock footer (● main + running subagent), and status bar agent count",
+                    f"dock_visible={dock_vis}",
+                )
+                print(f"[OK] 20_tui_subagent_live_dock.png (dock={dock_vis})")
+
+                term.send("/jobs" + ENTER)
+                term.wait_until(
+                    lambda: "背景活動檢視" in term.screen_text() and "General" in term.screen_text(),
+                    timeout=15.0,
+                    what="TUI /jobs Activity Panel",
+                )
+                time.sleep(0.4)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "21_tui_jobs_panel.png",
+                    title="Penna TUI — /jobs Background Activity Panel",
+                )
+                record(
+                    "21_tui_jobs_panel.png",
+                    "TUI /jobs Activity Panel",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI /jobs Activity Panel displaying running, completed, and failed subagents",
+                    "Captured live while Slow analyzer is active",
+                )
+                print("[OK] 21_tui_jobs_panel.png")
+                term.send(ESC)
+                llm.state.sub_slow_release.set()
+                llm.state.sub_slow_done.wait(timeout=10.0)
+                time.sleep(0.3)
+                term.send("/exit" + ENTER)
+                term.wait_exit(timeout=20.0)
+
+            # 22_tui_memory_integrity_issues.png + 22b_tui_memory_status.png
+            home_t5 = tmp_root / "home_t5"
+            penna_home_t5 = home_t5 / ".penna"
+            penna_home_t5.mkdir(parents=True, exist_ok=True)
+            work_t5 = tmp_root / "work_t5"
+            work_t5.mkdir()
+            write_settings(penna_home_t5, llm.base_url, permission_mode="bypassPermissions")
+            mem_root_t5 = populate_memory_store(penna_home_t5, work_t5, count=12)
+            tamper_memory_store(mem_root_t5)
+            with TerminalSession.start(
+                [sys.executable, "-m", "penna", "--trust", "--workdir", str(work_t5)],
+                make_tui_settings_env(home_t5, penna_home_t5),
+                work_t5,
+                rows=30,
+                cols=100,
+            ) as term:
+                wait_for_prompt(term, timeout=60.0)
+                term.send("/memory" + ENTER)
+                term.wait_for("外部修改", timeout=15.0)
+                term.wait_stable(0.4, timeout=10.0)
+                # Focus toolbar [驗證] and press Enter so missing files (遺失) are also surfaced in-panel.
+                term.send(UP)
+                time.sleep(0.15)
+                term.send(ENTER)
+                term.wait_for("遺失", timeout=15.0)
+                term.wait_stable(0.4, timeout=10.0)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "22_tui_memory_integrity_issues.png",
+                    title="Penna TUI — /memory Integrity Anomalies",
+                )
+                scr_mem = term.screen_text()
+                record(
+                    "22_tui_memory_integrity_issues.png",
+                    "TUI /memory Integrity Issues",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI /memory panel displaying external modification (red), untracked (yellow), and missing (red) anomalies",
+                    f"modified={'外部修改' in scr_mem}, untracked={'未追蹤' in scr_mem}, missing={'遺失' in scr_mem}",
+                )
+                print("[OK] 22_tui_memory_integrity_issues.png")
+                term.send(ESC)
+                wait_for_prompt(term, timeout=15.0)
+
+                seed_tui_compact_turns(term)
+                term.send(f"/compact {COMPACT_OK_MARKER}" + ENTER)
+                term.wait_for("上下文已壓縮", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                term.send("/memory status" + ENTER)
+                term.wait_for("記憶運作狀態", timeout=15.0)
+                term.wait_stable(0.5, timeout=10.0)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "22b_tui_memory_status.png",
+                    title="Penna TUI — /memory status",
+                )
+                scr_st = term.screen_text()
+                record(
+                    "22b_tui_memory_status.png",
+                    "TUI /memory status",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI /memory status table showing recall mode, extraction route (tier -> local-fast), watermark, and recent pre_compact outcome",
+                    f"has_route={'local-fast' in scr_st}, has_recent={'最近一次萃取' in scr_st}",
+                )
+                print("[OK] 22b_tui_memory_status.png")
+                term.send("/exit" + ENTER)
+                term.wait_exit(timeout=20.0)
+
+            # 23_tui_compaction_success.png
+            home_t6 = tmp_root / "home_t6"
+            penna_home_t6 = home_t6 / ".penna"
+            penna_home_t6.mkdir(parents=True, exist_ok=True)
+            work_t6 = tmp_root / "work_t6"
+            work_t6.mkdir()
+            write_settings(penna_home_t6, llm.base_url, permission_mode="bypassPermissions")
+            with TerminalSession.start(
+                [sys.executable, "-m", "penna", "--trust", "--workdir", str(work_t6)],
+                make_tui_settings_env(home_t6, penna_home_t6),
+                work_t6,
+                rows=30,
+                cols=100,
+            ) as term:
+                wait_for_prompt(term, timeout=60.0)
+                seed_tui_compact_turns(term)
+                term.send(f"/compact {COMPACT_OK_MARKER}" + ENTER)
+                term.wait_for("上下文已壓縮", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "23_tui_compaction_success.png",
+                    title="Penna TUI — /compact Success",
+                )
+                record(
+                    "23_tui_compaction_success.png",
+                    "TUI Compaction Success",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI /compact showing purple summarizing + compacted token reduction lines and updated status bar ctx gauge",
+                    "Captured live",
+                )
+                print("[OK] 23_tui_compaction_success.png")
+                term.send("/exit" + ENTER)
+                term.wait_exit(timeout=20.0)
+
+            # 24_tui_compaction_problem.png
+            home_t7 = tmp_root / "home_t7"
+            penna_home_t7 = home_t7 / ".penna"
+            penna_home_t7.mkdir(parents=True, exist_ok=True)
+            work_t7 = tmp_root / "work_t7"
+            work_t7.mkdir()
+            write_settings(penna_home_t7, llm.base_url, permission_mode="bypassPermissions")
+            llm.state.reset_compaction()
+            with TerminalSession.start(
+                [sys.executable, "-m", "penna", "--trust", "--workdir", str(work_t7)],
+                make_tui_settings_env(home_t7, penna_home_t7),
+                work_t7,
+                rows=30,
+                cols=100,
+            ) as term:
+                wait_for_prompt(term, timeout=60.0)
+                seed_tui_compact_turns(term)
+                term.send(f"/compact {COMPACT_FAIL_MARKER}" + ENTER)
+                term.wait_for("摘要失敗", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                term.send(f"/compact {COMPACT_INFLATE_MARKER}" + ENTER)
+                term.wait_for("摘要膨脹", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                term.send(OVERFLOW_TURN_MARKER + ENTER)
+                term.wait_for("溢位壓縮恢復", timeout=30.0)
+                wait_for_prompt(term, timeout=15.0)
+                screenshot_terminal(
+                    tui_page,
+                    term,
+                    out_dir / "24_tui_compaction_problem.png",
+                    title="Penna TUI — Compaction Failures & Overflow Recovery",
+                )
+                scr_prob = term.screen_text()
+                record(
+                    "24_tui_compaction_problem.png",
+                    "TUI Compaction Problems & Recovery",
+                    "tui",
+                    "100x30 @2x",
+                    "TUI displaying summary failure (摘要失敗), summary inflation pointer fallback (摘要膨脹), and HTTP 400 overflow recovery (伺服器回報上下文超長)",
+                    f"fail={'摘要失敗' in scr_prob}, inflate={'摘要膨脹' in scr_prob}, overflow={'上下文超長' in scr_prob}",
+                )
+                print("[OK] 24_tui_compaction_problem.png")
                 term.send("/exit" + ENTER)
                 term.wait_exit(timeout=20.0)
 
