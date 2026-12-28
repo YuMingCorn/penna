@@ -5,7 +5,7 @@ This directory integrates Penna with [Harbor](https://harborframework.com) (`har
 ## Files
 
 - `penna_agent.py`: `PennaAgent(BaseInstalledAgent)` adapter. Installs `dist/penna-*.whl` (or an offline `--wheelhouse-dir`) into `/opt/penna-venv` inside each container, runs `penna -p ... --output-format stream-json --mode bypassPermissions --trust`, and records token counts, KV cache hit percentage, and first-turn prompt size in `AgentContext`.
-- `run_harbor.py`: Cross-platform launcher for Windows, Linux, and macOS. Supports named presets, `--peer-arena`, ephemeral `uvx` execution (`--ephemeral-harbor`), `MeteringProxy` host bridging, v2 SHA-256 job bundling, and unified scorecard export (`--export-scorecard`).
+- `run_harbor.py`: Cross-platform launcher for Windows, Linux, and macOS. Supports named presets, `--peer-arena`, `--peer-arena-extended`, `--resource-headroom`, ephemeral `uvx` execution (`--ephemeral-harbor`), `MeteringProxy` host bridging, v2 SHA-256 job bundling, and unified scorecard export (`--export-scorecard`).
 - `run_harbor.ps1`: PowerShell wrapper that forwards flags to `run_harbor.py`.
 - `host_proxy.py`: `MeteringProxy` host bridge forwarding `0.0.0.0:18080` to a local model server while rewriting `Host`, recording wire-level token/cost JSONL (`--metering-log`), and optionally enforcing pinned sampling parameters.
 - `stage1_smoke.yaml` and `stage2_full.yaml`: Static reference configs for Stage 1 and Stage 2.
@@ -78,6 +78,23 @@ On Windows PowerShell:
 .\benchmarks\harbor\run_harbor.ps1 -Stage 1 -BaseUrl http://127.0.0.1:8080/v1 -Model your-model-name -Concurrency 2 -DryRun
 ```
 
+## Resource headroom and peer arenas
+
+`run_harbor.py` adds two controls for multi-agent comparisons and container stability:
+
+- `--resource-headroom` (float >= 1.0, default `3.0`) scales the baseline container allocation (2 CPUs, 4096 MB) into Harbor's `environment.override_cpus` and `environment.override_memory_mb` fields to suppress OOM and container-crash infrastructure noise. For example, `3.0` emits `override_cpus: 6` and `override_memory_mb: 12288`. Passing `1.0` omits both overrides.
+- `--peer-arena-extended` runs the four-agent arena (`penna`, `opencode`, `mini-swe-agent`, `terminus-2`) when `--agents` is omitted. It extends `--peer-arena` (`penna`, `mini-swe-agent`, `terminus-2`).
+
+```bash
+uv run python benchmarks/harbor/run_harbor.py \
+	--preset terminal-bench-4.1 \
+	--profile quick \
+	--peer-arena-extended \
+	--resource-headroom 3.0 \
+	--ephemeral-harbor \
+	--concurrency 2
+```
+
 ## Export unified scorecards and transport job results
 
 Import any Harbor job (with optional `--proxy-log` wire metering) into Penna's unified `summary.json`, `scorecard.md`, and `chart.svg`:
@@ -88,6 +105,8 @@ uv run python benchmarks/run_bench.py \
 	--proxy-log benchmarks/harbor/jobs/tb41_arena_proxy.jsonl \
 	--results-dir benchmarks/results/<job_name>_scorecard
 ```
+
+Both `run_bench.py --import-harbor` and `run_harbor.py --export-scorecard` call `benchmarks/adapters/harbor_import.py` to detect infrastructure failures. The detector checks exit code `137`, OOM markers, container crashes, image pull or build failures, and environment setup failures. It writes `infra_failure_count`, `infra_failure_rate`, and `infra_noise_warning` to `run_meta.json`. When `infra_failure_rate > 0.01` (1%), `infra_noise_warning` flags the run as potentially contaminated by infrastructure noise.
 
 Pack or unpack a SHA-256-verified v2 `.tar.gz` job archive:
 
