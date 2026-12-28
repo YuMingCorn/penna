@@ -84,11 +84,29 @@ class _WinptyBackend:
         """ConPTY 沒有額外的檔案描述元要關。"""
 
 
+_POSIX_CTTY_BOOTSTRAP = (
+    "import errno, fcntl, os, sys, termios\n"
+    "try:\n"
+    "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "except OSError as exc:\n"
+    "    if exc.errno not in (errno.ENOTTY, errno.EOPNOTSUPP):\n"
+    "        raise\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+
+def _posix_ctty_argv(argv: Sequence[str]) -> list[str]:
+    if not argv:
+        raise ValueError("argv must not be empty")
+    return [sys.executable, "-S", "-c", _POSIX_CTTY_BOOTSTRAP, *argv]
+
+
 class _PosixPtyBackend:
     """POSIX pty：openpty() 給一對主／從端，子程序的 stdin、stdout、stderr 都接在從端。
 
     不用 os.fork／pty.fork：pytest 行程裡已有執行緒，fork 之後只剩一條執行緒，容易死結。
-    start_new_session=True 讓子程序自己一個 session，結束時不會牽連到 pytest。
+    start_new_session=True 讓子程序自己一個 session，結束時不會牽連到 pytest，並透過
+    TIOCSCTTY exec trampoline 保留零 fork 的執行緒安全同時把從端設成子程序的控制終端機。
     這個後端在 Windows 上跑不起來（沒有 pty、termios）。開發時只在 WSL1 做過冒煙測試：啟動、讀、寫、
     pyte 還原畫面都正常，但 WSL1 的 pty 不支援 termios，penna 看到 stdin 不是 TTY 而退回非互動輸入，
     所以按鍵行為沒有驗證；完整驗證要靠 CI 的 Linux 工作。
@@ -104,7 +122,7 @@ class _PosixPtyBackend:
         try:
             # 子程序啟動前就把視窗大小設好；不然 prompt_toolkit 會量到 0×0 或預設大小，和 pyte 的畫面對不上
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-            self._proc = subprocess.Popen(list(argv), stdin=slave, stdout=slave, stderr=slave, cwd=str(cwd),
+            self._proc = subprocess.Popen(_posix_ctty_argv(argv), stdin=slave, stdout=slave, stderr=slave, cwd=str(cwd),
                                           env=dict(env), start_new_session=True, close_fds=True)
         except BaseException:
             os.close(master)

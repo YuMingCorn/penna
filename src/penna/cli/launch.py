@@ -14,6 +14,7 @@ from penna.config.primitives import (
 
 if TYPE_CHECKING:
     import argparse
+    import asyncio
     from pathlib import Path
     from types import ModuleType
 
@@ -396,6 +397,70 @@ _BACKGROUND_PRELOAD_MODULES = (
 )
 
 
+class _StartupSigintGuard:
+    """Routes startup SIGINT signals into a one-shot asyncio task cancellation."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task[object] | None) -> None:
+        import signal
+        import threading
+
+        self._loop = loop
+        self._main_task = main_task
+        self.aborted = False
+        self._cancel_sent = False
+        self._active = True
+        self._installed = False
+        self._prev = None
+        if threading.current_thread() is threading.main_thread():
+            try:
+                prev = signal.getsignal(signal.SIGINT)
+                if prev is not None and prev != signal.SIG_IGN:
+                    self._prev = prev
+                    signal.signal(signal.SIGINT, self._on_sigint)
+                    self._installed = True
+            except (ValueError, OSError):
+                pass
+
+    def abort(self) -> None:
+        self.aborted = True
+        if self._cancel_sent:
+            return
+        self._cancel_sent = True
+        if self._main_task is not None and not self._main_task.done():
+            self._main_task.cancel()
+
+    def _abort_from_sigint(self) -> None:
+        if not self._active:
+            return
+        self.abort()
+
+    def _on_sigint(self, _signum: int, _frame: object) -> None:
+        self.aborted = True
+        try:
+            self._loop.call_soon_threadsafe(self._abort_from_sigint)
+        except RuntimeError:
+            pass
+
+    def restore(self) -> None:
+        import signal
+
+        self._active = False
+        if not self._installed:
+            return
+        self._installed = False
+        if self._prev is not None:
+            try:
+                signal.signal(signal.SIGINT, self._prev)
+            except (ValueError, OSError):
+                pass
+
+
+def _release_early_handoff(early_handoff: EarlyFrameHandoff | None) -> None:
+    if early_handoff is not None and not early_handoff.handed_off:
+        _leave_early_startup_frame()
+        early_handoff.mark_handed_off()
+
+
 async def run_fullscreen(
     args: argparse.Namespace,
     boot: BootstrapState,
@@ -406,159 +471,161 @@ async def run_fullscreen(
     early_handoff: EarlyFrameHandoff | None = None,
 ) -> int:
     import asyncio
+    import threading
 
-    screen = open_screen(workdir, boot=boot)
-    screen.starting_up = True
     loop = asyncio.get_running_loop()
-    screen.ui.store.bind(loop)
-    boot.mark("screen_opened")
-    boot.mark_first_frame(screen.app.after_render)
-    drawn: asyncio.Future[None] = loop.create_future()
-
-    def _on_first_render(_app: object) -> None:
-        if early_handoff is not None:
-            early_handoff.mark_handed_off()
-        if not drawn.done():
-            drawn.set_result(None)
-
-    screen.app.after_render.add_handler(_on_first_render)
     main_task = asyncio.current_task()
-    startup_aborted = False
-    screen_task: asyncio.Task[None] | None = None
-    preload_tasks: list[asyncio.Task[None]] = []
-
-    def _abort_startup() -> None:
-        nonlocal startup_aborted
-        if startup_aborted:
-            return
-        startup_aborted = True
-        if main_task is not None and not main_task.done():
-            main_task.cancel()
-
-    screen.on_force_exit = _abort_startup
-    rc = 1
+    sigint_guard = _StartupSigintGuard(loop, main_task)
     try:
-        screen_task = asyncio.create_task(screen.run())
-        await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
-        if defer_env and loaded_env is None:
-            loaded_env = load_startup_env(args.restricted)
-            args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
-            boot.mark("env_loaded")
-        app_task = asyncio.create_task(asyncio.to_thread(_import_app))
-        preload_tasks = [
-            asyncio.create_task(asyncio.to_thread(_preload_module, mod_name))
-            for mod_name in _BACKGROUND_PRELOAD_MODULES
-        ]
-        app = await app_task
-        boot.mark("app_imported")
-        import threading
+        screen = open_screen(workdir, boot=boot)
+        screen.starting_up = True
+        screen.ui.store.bind(loop)
+        boot.mark("screen_opened")
+        boot.mark_first_frame(screen.app.after_render)
+        drawn: asyncio.Future[None] = loop.create_future()
 
-        threading.Thread(
-            target=_run_background_temp_sweep,
-            args=(app,),
-            name="penna-temp-sweep",
-            daemon=True,
-        ).start()
-        remote = None
-        remote_instructions: list[object] = []
-        if getattr(args, "ssh", None):
-            screen.is_remote = True
-        screen.set_commands(await asyncio.to_thread(_load_commands_list))
-        console = screen.console
-        startup_buf = app._StartupBufferConsole(console)
-        if getattr(args, "ssh", None):
+        def _on_first_render(_app: object) -> None:
+            if early_handoff is not None:
+                early_handoff.mark_handed_off()
+            if not drawn.done():
+                drawn.set_result(None)
+
+        screen.app.after_render.add_handler(_on_first_render)
+        screen_task: asyncio.Task[None] | None = None
+        preload_tasks: list[asyncio.Task[None]] = []
+        screen.on_force_exit = sigint_guard.abort
+        rc = 1
+        try:
+            if sigint_guard.aborted:
+                rc = 130
+                return rc
+            screen_task = asyncio.create_task(screen.run())
+            await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
+            if defer_env and loaded_env is None:
+                loaded_env = load_startup_env(args.restricted)
+                args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
+                boot.mark("env_loaded")
+            app_task = asyncio.create_task(asyncio.to_thread(_import_app))
+            preload_tasks = [
+                asyncio.create_task(asyncio.to_thread(_preload_module, mod_name))
+                for mod_name in _BACKGROUND_PRELOAD_MODULES
+            ]
+            app = await app_task
+            boot.mark("app_imported")
+            threading.Thread(
+                target=_run_background_temp_sweep,
+                args=(app,),
+                name="penna-temp-sweep",
+                daemon=True,
+            ).start()
+            remote = None
+            remote_instructions: list[object] = []
+            if getattr(args, "ssh", None):
+                screen.is_remote = True
+            screen.set_commands(await asyncio.to_thread(_load_commands_list))
+            console = screen.console
+            startup_buf = app._StartupBufferConsole(console)
+            if getattr(args, "ssh", None):
+                try:
+                    remote, remote_instructions = await app.connect_remote_target(args)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    from rich.text import Text
+
+                    startup_buf.flush()
+                    console.print(Text(f"SSH 連線失敗：{exc}", style="red"), soft_wrap=True)
+                    rc = 1
+                    return rc
+                trust_decision = app._attr("ensure_remote_workspace_trust")(
+                    remote.canonical_uri,
+                    console,
+                    explicit_trust=bool(args.trust),
+                    interactive=False,
+                )
+                args.restricted = trust_decision.restricted
             try:
-                remote, remote_instructions = await app.connect_remote_target(args)
-            except (RuntimeError, ValueError, OSError) as exc:
+                build_kwargs: dict[str, object] = {}
+                if loaded_env is not None:
+                    build_kwargs["loaded_env"] = loaded_env
+                if remote is not None:
+                    build_kwargs["remote"] = remote
+                    build_kwargs["remote_instructions"] = remote_instructions
+                built = await asyncio.to_thread(app.try_build, args, startup_buf, **build_kwargs)
+            except (RuntimeError, OSError) as exc:
                 from rich.text import Text
 
+                if remote is not None:
+                    await remote.aclose()
                 startup_buf.flush()
-                console.print(Text(f"SSH 連線失敗：{exc}", style="red"), soft_wrap=True)
+                console.print(Text(f"啟動失敗：{exc}", style="red"), soft_wrap=True)
                 rc = 1
                 return rc
-            trust_decision = app._attr("ensure_remote_workspace_trust")(
-                remote.canonical_uri,
-                console,
-                explicit_trust=bool(args.trust),
-                interactive=False,
+            except BaseException:
+                if remote is not None:
+                    await remote.aclose()
+                startup_buf.flush()
+                raise
+            if built is None:
+                if remote is not None:
+                    await remote.aclose()
+                startup_buf.flush()
+                rc = 2
+                return rc
+            boot.mark("agent_built")
+            agent, cfg = built
+            from penna.cli.commands import all_slash_commands
+            from penna.cli.history import make_history
+
+            screen.set_commands(all_slash_commands(agent.services.project))
+            screen.set_history(make_history())
+            sigint_guard.restore()
+            if sigint_guard.aborted:
+                rc = 130
+                return rc
+            rc = await app.run_session(
+                args, boot, console, agent, cfg,
+                screen=screen, startup_notices=startup_buf,
             )
-            args.restricted = trust_decision.restricted
-        try:
-            build_kwargs: dict[str, object] = {}
-            if loaded_env is not None:
-                build_kwargs["loaded_env"] = loaded_env
-            if remote is not None:
-                build_kwargs["remote"] = remote
-                build_kwargs["remote_instructions"] = remote_instructions
-            built = await asyncio.to_thread(app.try_build, args, startup_buf, **build_kwargs)
-        except (RuntimeError, OSError) as exc:
-            from rich.text import Text
-
-            if remote is not None:
-                await remote.aclose()
-            startup_buf.flush()
-            console.print(Text(f"啟動失敗：{exc}", style="red"), soft_wrap=True)
-            rc = 1
             return rc
-        except BaseException:
-            if remote is not None:
-                await remote.aclose()
-            startup_buf.flush()
-            raise
-        if built is None:
-            if remote is not None:
-                await remote.aclose()
-            startup_buf.flush()
-            rc = 2
+        except asyncio.CancelledError:
+            if not (sigint_guard.aborted or screen.forced_exit_requested):
+                raise
+            if main_task is not None:
+                main_task.uncancel()
+            rc = 130
             return rc
-        boot.mark("agent_built")
-        agent, cfg = built
-        from penna.cli.commands import all_slash_commands
-        from penna.cli.history import make_history
+        finally:
+            sigint_guard.restore()
+            interrupted = sigint_guard.aborted or screen.forced_exit_requested or rc == 130
+            if preload_tasks and not interrupted:
+                await asyncio.gather(*preload_tasks, return_exceptions=True)
+            if screen_task is None:
+                if interrupted:
+                    _release_early_handoff(early_handoff)
+                if rc not in (0, 130):
+                    screen.replay()
+                screen.close()
+            elif interrupted:
+                _release_early_handoff(early_handoff)
+                screen.restore_terminal_now(replay=True)
+                screen.close()
+                try:
+                    async with asyncio.timeout(0.15):
+                        await screen_task
+                except (TimeoutError, asyncio.CancelledError):
+                    screen_task.cancel()
+                restore_windows_console()
+                flush_stdio()
+                from penna.cli.lifecycle import (
+                    drain_default_executor,
+                    hard_exit,
+                    has_blocking_non_daemon_threads,
+                )
 
-        screen.set_commands(all_slash_commands(agent.services.project))
-        screen.set_history(make_history())
-        rc = await app.run_session(
-            args, boot, console, agent, cfg,
-            screen=screen, startup_notices=startup_buf,
-        )
-        return rc
-    except asyncio.CancelledError:
-        if not (startup_aborted or screen.forced_exit_requested):
-            raise
-        if main_task is not None:
-            main_task.uncancel()
-        rc = 130
-        return rc
+                await drain_default_executor(loop, timeout_s=0.1)
+                if has_blocking_non_daemon_threads():
+                    hard_exit(130)
+            else:
+                screen.close()
+                await screen_task
     finally:
-        if preload_tasks and not (startup_aborted or screen.forced_exit_requested or rc == 130):
-            await asyncio.gather(*preload_tasks, return_exceptions=True)
-        if screen_task is None:
-            if rc != 0 and rc != 130:
-                screen.replay()
-            screen.close()
-        elif startup_aborted or screen.forced_exit_requested or rc == 130:
-            if early_handoff is not None and not early_handoff.handed_off:
-                _leave_early_startup_frame()
-                early_handoff.mark_handed_off()
-            screen.restore_terminal_now(replay=True)
-            screen.close()
-            try:
-                async with asyncio.timeout(0.15):
-                    await screen_task
-            except (TimeoutError, asyncio.CancelledError):
-                screen_task.cancel()
-            restore_windows_console()
-            flush_stdio()
-            from penna.cli.lifecycle import (
-                drain_default_executor,
-                hard_exit,
-                has_blocking_non_daemon_threads,
-            )
-
-            await drain_default_executor(asyncio.get_running_loop(), timeout_s=0.1)
-            if has_blocking_non_daemon_threads():
-                hard_exit(130)
-        else:
-            screen.close()
-            await screen_task
+        sigint_guard.restore()

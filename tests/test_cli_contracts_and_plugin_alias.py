@@ -664,3 +664,253 @@ def test_launch_defers_sigint_during_asyncio_import_and_restores_handler(
         assert signal.getsignal(signal.SIGINT) is _prev_handler
     finally:
         signal.signal(signal.SIGINT, old)
+
+
+def test_posix_pty_backend_wraps_argv_with_ctty_bootstrap() -> None:
+    from tests.terminal.driver import _posix_ctty_argv
+
+    argv = ["python3", "-m", "penna", "--tui"]
+    wrapped = _posix_ctty_argv(argv)
+    assert wrapped[:3] == [sys.executable, "-S", "-c"]
+    assert "TIOCSCTTY" in wrapped[3]
+    assert "os.execvp" in wrapped[3]
+    assert wrapped[4:] == argv
+
+    with pytest.raises(ValueError):
+        _posix_ctty_argv([])
+
+
+def test_terminal_session_delivers_sigint_on_cooked_ctrl_c(tmp_path: Path) -> None:
+    require_backend()
+    script = (
+        "import signal, sys, time\n"
+        "def _on_sigint(_signum, _frame):\n"
+        "    print('GOT_SIGINT', flush=True)\n"
+        "    raise SystemExit(130)\n"
+        "signal.signal(signal.SIGINT, _on_sigint)\n"
+        "print('READY', flush=True)\n"
+        "time.sleep(10)\n"
+    )
+    argv = [sys.executable, "-u", "-c", script]
+    with TerminalSession.start(argv, dict(os.environ), tmp_path, rows=24, cols=80) as term:
+        term.wait_for("READY", 10.0)
+        term.send("\x03")
+        rc = term.wait_exit(5.0)
+        assert "GOT_SIGINT" in term.raw, term.raw[-1000:]
+        assert rc == 130, f"Expected 130, got {rc}; raw={term.raw[-1000:]!r}"
+
+
+def test_run_fullscreen_handles_sigint_during_open_screen_and_restores_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import signal
+    from collections.abc import Callable
+
+    from penna.cli import launch
+    from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
+
+    prev_calls: list[int] = []
+    events: list[str] = []
+
+    def _prev_handler(signum: int, _frame: object) -> None:
+        prev_calls.append(signum)
+
+    class _FakeAfterRender:
+        def add_handler(self, _handler: Callable[[object], None]) -> None:
+            pass
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.after_render = _FakeAfterRender()
+
+    class _FakeStore:
+        def bind(self, _loop: asyncio.AbstractEventLoop) -> None:
+            pass
+
+    class _FakeUI:
+        def __init__(self) -> None:
+            self.store = _FakeStore()
+
+    class _FakeScreen:
+        def __init__(self) -> None:
+            self.starting_up = False
+            self.forced_exit_requested = False
+            self.ui = _FakeUI()
+            self.app = _FakeApp()
+            self.on_force_exit: Callable[[], None] | None = None
+
+        async def run(self) -> None:
+            events.append("screen_run")
+
+        def replay(self) -> None:
+            events.append("replay")
+
+        def close(self) -> None:
+            events.append("close")
+
+    def _open_screen_with_sigint(_workdir: Path, boot: BootstrapState | None = None) -> _FakeScreen:
+        active = signal.getsignal(signal.SIGINT)
+        assert active is not _prev_handler
+        assert callable(active)
+        active(signal.SIGINT, None)
+        return _FakeScreen()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    handoff = EarlyFrameHandoff()
+    monkeypatch.setattr(launch, "open_screen", _open_screen_with_sigint)
+    monkeypatch.setattr(launch, "_leave_early_startup_frame", lambda: events.append("leave_early"))
+
+    async def _scenario() -> int:
+        rc = await launch.run_fullscreen(
+            argparse.Namespace(ssh=None, trust=True, restricted=False),
+            BootstrapState.start(),
+            work,
+            early_handoff=handoff,
+        )
+        # Ensure no stray cancellation was left queued on the caller task after returning 130.
+        await asyncio.sleep(0)
+        return rc
+
+    old = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _prev_handler)
+    try:
+        rc = asyncio.run(_scenario())
+        assert rc == 130
+        assert "screen_run" not in events
+        assert "replay" not in events
+        assert "leave_early" in events
+        assert "close" in events
+        assert handoff.handed_off is True
+        assert prev_calls == []
+        assert signal.getsignal(signal.SIGINT) is _prev_handler
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def test_run_fullscreen_handles_sigint_during_async_startup_without_waiting_for_preloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import signal
+    import threading
+    from collections.abc import Callable
+
+    from penna.cli import launch
+    from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
+
+    prev_calls: list[int] = []
+    events: list[str] = []
+    release_bg = threading.Event()
+    preload_started = threading.Event()
+    import_started = threading.Event()
+
+    def _prev_handler(signum: int, _frame: object) -> None:
+        prev_calls.append(signum)
+
+    class _FakeAfterRender:
+        def __init__(self) -> None:
+            self._handlers: list[Callable[[object], None]] = []
+
+        def add_handler(self, handler: Callable[[object], None]) -> None:
+            self._handlers.append(handler)
+
+        def fire(self) -> None:
+            for handler in list(self._handlers):
+                handler(self)
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.after_render = _FakeAfterRender()
+
+    class _FakeStore:
+        def bind(self, _loop: asyncio.AbstractEventLoop) -> None:
+            pass
+
+    class _FakeUI:
+        def __init__(self) -> None:
+            self.store = _FakeStore()
+
+    class _FakeScreen:
+        def __init__(self) -> None:
+            self.starting_up = False
+            self.forced_exit_requested = False
+            self.ui = _FakeUI()
+            self.app = _FakeApp()
+            self.on_force_exit: Callable[[], None] | None = None
+            self._stop = asyncio.Event()
+
+        async def run(self) -> None:
+            self.app.after_render.fire()
+            await self._stop.wait()
+
+        def restore_terminal_now(self, *, replay: bool = False) -> None:
+            events.append(f"restore:{replay}")
+
+        def replay(self) -> None:
+            events.append("replay")
+
+        def close(self) -> None:
+            events.append("close")
+            self._stop.set()
+
+    def _slow_import_app() -> object:
+        import_started.set()
+        release_bg.wait(timeout=5.0)
+        raise RuntimeError("should have aborted before app import completed")
+
+    def _slow_preload(_name: str) -> None:
+        preload_started.set()
+        release_bg.wait(timeout=5.0)
+
+    def _send_sigint_when_ready() -> None:
+        import_started.wait(timeout=2.0)
+        preload_started.wait(timeout=2.0)
+        active = signal.getsignal(signal.SIGINT)
+        if callable(active) and active is not _prev_handler:
+            active(signal.SIGINT, None)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    handoff = EarlyFrameHandoff()
+    monkeypatch.setattr(launch, "open_screen", lambda _wd, boot=None: _FakeScreen())
+    monkeypatch.setattr(launch, "_import_app", _slow_import_app)
+    monkeypatch.setattr(launch, "_preload_module", _slow_preload)
+    monkeypatch.setattr(launch, "restore_windows_console", lambda: None)
+    monkeypatch.setattr(launch, "flush_stdio", lambda: None)
+
+    import penna.cli.lifecycle as lifecycle_mod
+
+    monkeypatch.setattr(lifecycle_mod, "has_blocking_non_daemon_threads", lambda: False)
+
+    old = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _prev_handler)
+    trigger = threading.Thread(target=_send_sigint_when_ready, daemon=True)
+    trigger.start()
+
+    async def _scenario() -> tuple[int, float]:
+        t0 = time.monotonic()
+        rc_local = await launch.run_fullscreen(
+            argparse.Namespace(ssh=None, trust=True, restricted=False),
+            BootstrapState.start(),
+            work,
+            early_handoff=handoff,
+        )
+        elapsed_local = time.monotonic() - t0
+        # Unblock worker threads before asyncio.Runner.__exit__ joins the Python 3.11 default executor.
+        release_bg.set()
+        return rc_local, elapsed_local
+
+    try:
+        rc, elapsed = asyncio.run(_scenario())
+        assert rc == 130
+        assert elapsed < 2.0, f"Expected fast abort without waiting for preloads, took {elapsed:.2f}s"
+        assert "restore:True" in events
+        assert "close" in events
+        assert prev_calls == []
+        assert signal.getsignal(signal.SIGINT) is _prev_handler
+    finally:
+        release_bg.set()
+        trigger.join(timeout=2.0)
+        signal.signal(signal.SIGINT, old)
