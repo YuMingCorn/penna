@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -42,10 +44,10 @@ from penna.context.compact import (
 )
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
-from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
+from penna.model.pool import FailoverModel, ModelNodeConfig, ModelPool, RoleModel, RoleRouting
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema
-from penna.runtime.core.compaction import Tokens, adapt_traced_model, compact_context
+from penna.runtime.core.compaction import Tokens, _NamedTracedModel, adapt_traced_model, compact_context
 from penna.trace.recorder import Trace, TracedAuxModel
 from penna.utils import events as ev
 
@@ -904,4 +906,138 @@ def test_shrink_for_summary_tightens_messages_before_dropping_early_turns() -> N
     assert "省略" in str(tight[0].get("content") or "")
     for prev, cur in zip(tight, tight[1:]):
         assert not (prev.get("role") == "user" and cur.get("role") == "user")
+
+
+def test_aux_model_wrappers_forward_sampling_kwarg(tmp_path: Path) -> None:
+    target = Sampling(effort="none")
+    msgs: list[dict[str, object]] = [{"role": "user", "content": "ping"}]
+
+    async def _drain(stream: AsyncIterator[ev.Event]) -> None:
+        async for _ in stream:
+            pass
+
+    async def _run() -> dict[str, list[Sampling | None]]:
+        results: dict[str, list[Sampling | None]] = {}
+
+        # 1. RoleModel.stream
+        role_base = _SamplingRecordingModel(sampling=Sampling(temperature=0.2))
+        role_model = RoleModel(role_base, Sampling())
+        await _drain(role_model.stream(msgs, [], sampling=target))
+        results["RoleModel"] = list(role_base.calls)
+
+        # 2. FailoverModel.stream
+        fo_base = _SamplingRecordingModel(sampling=Sampling(temperature=0.2))
+        fo_pool = ModelPool.single(fo_base)
+        fo_model = FailoverModel(fo_pool, fo_base, role="compact")
+        await _drain(fo_model.stream(msgs, [], sampling=target))
+        results["FailoverModel"] = list(fo_base.calls)
+
+        # 3. ModelPool.stream_with_fallback
+        pool_base = _SamplingRecordingModel(sampling=Sampling(temperature=0.2))
+        pool = ModelPool.single(pool_base)
+        await _drain(pool.stream_with_fallback(pool_base, msgs, [], role="compact", sampling=target))
+        results["ModelPool.stream_with_fallback"] = list(pool_base.calls)
+
+        # 4. TracedAuxModel.stream
+        trace = Trace(tmp_path / "trace_wrappers")
+        try:
+            tr_base = _SamplingRecordingModel(sampling=Sampling(temperature=0.2))
+            tr_model = TracedAuxModel(tr_base, trace, "compact", "lead")
+            await _drain(tr_model.stream(msgs, [], sampling=target))
+            results["TracedAuxModel"] = list(tr_base.calls)
+
+            # 5. _NamedTracedModel.stream
+            nt_base = _SamplingRecordingModel(sampling=Sampling(temperature=0.2))
+            nt_inner = TracedAuxModel(nt_base, trace, "compact", "lead")
+            nt_model = _NamedTracedModel(nt_inner, nt_base)
+            await _drain(nt_model.stream(msgs, [], sampling=target))
+            results["_NamedTracedModel"] = list(nt_base.calls)
+        finally:
+            trace.close()
+
+        return results
+
+    observed = asyncio.run(_run())
+    assert set(observed) == {
+        "RoleModel",
+        "FailoverModel",
+        "ModelPool.stream_with_fallback",
+        "TracedAuxModel",
+        "_NamedTracedModel",
+    }
+    for wrapper_name, calls in observed.items():
+        assert calls == [target], f"{wrapper_name} did not forward {target!r}: got {calls!r}"
+
+
+def test_harbor_yaml_matches_environment_schema_without_raw_headroom_key() -> None:
+    args = run_harbor._parse_args(
+        [
+            "--preset",
+            "terminal-bench-2",
+            "--resource-headroom",
+            "3.0",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "--model",
+            "gpt-4o",
+        ]
+    )
+    cfg = run_harbor.build_run_config(args)
+    yaml_text = run_harbor.render_harbor_yaml(cfg)
+
+    in_env = False
+    env_keys: list[str] = []
+    for raw in yaml_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_env = stripped == "environment:"
+            continue
+        if in_env and ":" in stripped:
+            env_keys.append(stripped.split(":", 1)[0].strip())
+
+    assert "resource_headroom" not in env_keys
+    assert "override_cpus" in env_keys
+    assert "override_memory_mb" in env_keys
+
+    if importlib.util.find_spec("harbor") is not None:
+        import yaml
+        from harbor.models.job.config import JobConfig
+        from harbor.models.trial.config import EnvironmentConfig
+
+        parsed = yaml.safe_load(yaml_text)
+        assert isinstance(parsed, dict)
+        env_raw = parsed.get("environment")
+        assert isinstance(env_raw, dict)
+        assert "resource_headroom" not in env_raw
+        env_cfg = EnvironmentConfig.model_validate(env_raw)
+        assert env_cfg.override_cpus == 6
+        assert env_cfg.override_memory_mb == 12288
+        assert not getattr(env_cfg, "model_extra", None)
+        job_cfg = JobConfig.model_validate(parsed)
+        assert not getattr(job_cfg, "model_extra", None)
+
+
+def test_lsp_manager_registers_atexit_cleanup() -> None:
+    probe = (
+        "import atexit, json; "
+        "registered = []; "
+        "orig = atexit.register; "
+        "atexit.register = lambda fn, *a, **kw: (registered.append(getattr(fn, '__name__', '')), orig(fn, *a, **kw))[1]; "
+        "import penna.tools.lsp as lsp; "
+        "print(json.dumps({'registered': registered, 'target': lsp.close_all_active_managers_sync.__name__}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=30,
+    )
+    payload = json.loads(proc.stdout.strip())
+    assert payload["target"] in payload["registered"]
 

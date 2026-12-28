@@ -129,6 +129,7 @@ REQUIRED_WAIVER_KEYS: frozenset[str] = frozenset({"rule", "target", "owner", "re
 OVERSIZED_MODULE_LINE_CAP: int = 1500
 HIGH_FANOUT_MODULE_CAP: int = 20
 WEB_OVERSIZED_FILE_LINE_CAP: int = 800
+MAX_CODE_LINE_LEN: int = 200
 
 RATCHET_BUCKETS: tuple[str, ...] = (
     "deferred_imports",
@@ -447,6 +448,41 @@ def _scan_comments_and_chars(mod: ParsedModule, metrics: ScanMetrics) -> None:
                 )
             elif not NOQA_REASON_RE.search(trailing):
                 _record_bucket(metrics, "noqa_unjustified", mod.rel_posix, f"{loc} {comment}")
+
+
+def _scan_packed_lines(mod: ParsedModule, metrics: ScanMetrics) -> None:
+    lines = mod.source.splitlines()
+    max_token_span: dict[int, int] = {}
+    for tok in tokenize.generate_tokens(io.StringIO(mod.source).readline):
+        if tok.type not in (tokenize.STRING, tokenize.COMMENT):
+            continue
+        start_line, start_col = tok.start
+        end_line, end_col = tok.end
+        if start_line == end_line:
+            span = end_col - start_col
+            if span > max_token_span.get(start_line, 0):
+                max_token_span[start_line] = span
+        else:
+            for ln in range(start_line, end_line + 1):
+                if ln == start_line:
+                    span = len(lines[ln - 1]) - start_col
+                elif ln == end_line:
+                    span = end_col
+                else:
+                    span = len(lines[ln - 1])
+                if span > max_token_span.get(ln, 0):
+                    max_token_span[ln] = span
+    for line_no, line in enumerate(lines, 1):
+        effective_len = len(line) - max_token_span.get(line_no, 0)
+        if effective_len > MAX_CODE_LINE_LEN:
+            metrics.hard_violations.append(
+                Violation(
+                    rule_id="quality.packed_lines",
+                    location=f"src/penna/{mod.rel_posix}:{line_no}",
+                    message=f"code line length {len(line)} exceeds {MAX_CODE_LINE_LEN} chars (excluding string/comment lines)",
+                    hint="Wrap the expression across multiple lines instead of packing code onto one line.",
+                )
+            )
 
 
 def _scan_module_docstring(mod: ParsedModule, metrics: ScanMetrics) -> None:
@@ -1306,6 +1342,7 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
 
     for mod in modules:
         _scan_comments_and_chars(mod, metrics)
+        _scan_packed_lines(mod, metrics)
         _scan_module_docstring(mod, metrics)
         _scan_os_environ(mod, metrics)
         _scan_cli_render_boundary(mod, metrics)
