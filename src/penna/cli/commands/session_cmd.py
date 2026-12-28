@@ -589,7 +589,6 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         sandbox=sandbox_label,
         remote=remote.target.display_label() if remote is not None else "",
     )
-    app.console.print(Text("已清空畫面與對話上下文"))
     if screen is not None:
         flush_now = getattr(screen, "flush_now", None)
         if callable(flush_now):

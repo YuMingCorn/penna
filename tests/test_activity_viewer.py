@@ -801,7 +801,7 @@ async def test_item9_cmd_clear_redraws_welcome_banner_and_resets_cards():
     assert "test-model" in out
     assert "plan" in out
     assert "受限模式" in out
-    assert "已清空畫面與對話上下文" in out
+    assert "已清空畫面與對話上下文" not in out
 
 
 # ===========================================================================
@@ -1468,8 +1468,8 @@ def test_status_bar_and_registry_ttl_synced_to_5s_while_alt_j_retains_history(tm
     )
     line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
     line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
-    assert line_before is not None and "1 bg" in line_before.plain
-    assert line_after is not None and "1 bg" not in line_after.plain
+    assert line_before is not None and "1 Background" in line_before.plain
+    assert line_after is not None and "1 Background" not in line_after.plain
 
 
 def test_registry_and_status_bar_evict_at_exact_ttl_across_float_power_of_two_boundary(tmp_path: Path):
@@ -1499,8 +1499,8 @@ def test_registry_and_status_bar_evict_at_exact_ttl_across_float_power_of_two_bo
     )
     line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
     line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
-    assert line_before is not None and "1 bg" in line_before.plain
-    assert line_after is not None and "1 bg" not in line_after.plain
+    assert line_before is not None and "1 Background" in line_before.plain
+    assert line_after is not None and "1 Background" not in line_after.plain
 
 
 def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():

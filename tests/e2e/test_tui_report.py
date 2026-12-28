@@ -97,7 +97,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             term.send(PGUP)
             term.wait_until(lambda: any("↑ 第" in row for row in term.screen_lines()), 10, "the view scrolled up")
 
-            run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)       # typed while the view is scrolled up
+            run_command(term, "/clear", "Welcome to penna", echo=False)       # typed while the view is scrolled up
             term.wait_stable(0.5)
             assert_old_content_is_gone(term, "right after /clear")
             assert "Welcome to penna" in term.screen_text(), f"welcome banner missing right after /clear\n{term.dump()}"

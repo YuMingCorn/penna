@@ -363,7 +363,7 @@ def test_tui_compact_picker_and_clear_reset(tmp_path: Path, case: str):
             with open_tui(tmp_path / "work", server, memory_extraction=False) as term:
                 ask(term, "old question")
                 assert locate(term, "OLD-REPLY-MARKER") is not None
-                run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)
+                run_command(term, "/clear", "Welcome to penna", echo=False)
                 assert locate(term, "OLD-REPLY-MARKER") is None, term.dump()
                 ask(term, "new question")
                 assert locate(term, "FRESH-REPLY-MARKER") is not None
@@ -483,7 +483,7 @@ def test_tui_rapid_shift_tab_and_arrow_key_spam_chaos(tmp_path: Path, chaos_kind
                     time.sleep(0.02)
             else:
                 for _ in range(3):
-                    run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)
+                    run_command(term, "/clear", "Welcome to penna", echo=False)
 
             term.wait_stable(0.4)
             ask(term, "are you still responsive?")

@@ -128,8 +128,8 @@ def _status_agents_seg(
         bg_parts.extend(clean_tags)
         compact_bg_parts.append(clean_tags[0] if len(clean_tags) == 1 else f"{clean_tags[0]}+{len(clean_tags) - 1}")
     elif activities > 0:
-        bg_parts.append(f"{activities} bg")
-        compact_bg_parts.append(f"{activities}bg")
+        bg_parts.append(f"{activities} Background")
+        compact_bg_parts.append(f"{activities} Background")
 
     if bg_parts:
         full_txt = sep.join(bg_parts)
@@ -140,8 +140,8 @@ def _status_agents_seg(
         )
     if panel_rows > 0:
         return (
-            Text(safe(console, f"{panel_rows} bg"), style="dim", no_wrap=True),
-            Text(safe(console, f"{panel_rows}bg"), style="dim", no_wrap=True),
+            Text(safe(console, f"{panel_rows} Background"), style="dim", no_wrap=True),
+            Text(safe(console, f"{panel_rows} Background"), style="dim", no_wrap=True),
         )
     return None, None
 

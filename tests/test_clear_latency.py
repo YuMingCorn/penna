@@ -120,7 +120,7 @@ async def test_cmd_clear_optimistic_latency_and_snapshot_teardown(tmp_path: Path
     painted = buf.getvalue()
     assert "OLD CHAT CONTENT" not in painted
     assert "Welcome to penna" in painted
-    assert "已清空畫面與對話上下文" in painted
+    assert "已清空畫面與對話上下文" not in painted
 
     # Draining finishes deferred WAL flush, snapshot extraction, and session_start hooks cleanly.
     await app.drain_background_tasks()
@@ -309,7 +309,7 @@ async def test_cmd_clear_tty_emits_ansi_clear_and_non_tty_emits_rule(tmp_path: P
     assert "\x1b[2J\x1b[H" in tty_out
     tty_plain = Text.from_ansi(tty_out).plain
     assert "Welcome to penna" in tty_plain
-    assert "已清空畫面與對話上下文" in tty_plain
+    assert "已清空畫面與對話上下文" not in tty_plain
 
     # 2. Non-TTY console falls back to rule (no ANSI viewport clear sequence)
     plain_buf = io.StringIO()
@@ -321,7 +321,7 @@ async def test_cmd_clear_tty_emits_ansi_clear_and_non_tty_emits_rule(tmp_path: P
     assert "\x1b[2J\x1b[H" not in plain_out
     assert ("─" * 10 in plain_out) or ("-" * 10 in plain_out)
     assert "Welcome to penna" in plain_out
-    assert "已清空畫面與對話上下文" in plain_out
+    assert "已清空畫面與對話上下文" not in plain_out
 
 
 @pytest.mark.asyncio
@@ -401,4 +401,4 @@ async def test_cmd_clear_background_teardown_error_does_not_crash(tmp_path: Path
     await cmd_clear(app, "")
     await app.drain_background_tasks()
     assert app._bg_tasks == set()
-    assert "已清空畫面與對話上下文" in buf.getvalue()
+    assert "已清空畫面與對話上下文" not in buf.getvalue()

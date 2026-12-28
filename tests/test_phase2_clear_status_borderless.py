@@ -264,7 +264,8 @@ async def test_phase2_clear_optimistic_ttfp_under_100ms_defers_sidecar_and_memor
 
 
 def _render_status(width: int, *, ctx_tokens: int = 69_500, window: int = 131_100, mode: str = "auto",
-                   agents: int = 0, shells: int = 0, activity_tags: tuple[str, ...] = (),
+                   agents: int = 0, shells: int = 0, activities: int = 0, panel_rows: int = 0,
+                   activity_tags: tuple[str, ...] = (),
                    background: str | None = None, keybind_hint: str | None = None,
                    task_bits: list[Text] | None = None,
                    usage: dict[str, Any] | None = None) -> Text:
@@ -283,6 +284,8 @@ def _render_status(width: int, *, ctx_tokens: int = 69_500, window: int = 131_10
         mode=mode,
         agents=agents,
         shells=shells,
+        activities=activities,
+        panel_rows=panel_rows,
         activity_tags=activity_tags,
         background=background,
         keybind_hint=keybind_hint,
@@ -379,6 +382,32 @@ def test_phase2_status_bar_warning_thresholds_and_unified_si_rounding() -> None:
     assert "1000.0k" not in si_line
     assert views_fmt_tokens(999_950) == "1.0m"
     assert banner_fmt_tokens(999_950) == "1.0m"
+
+
+def test_phase2_status_bar_background_badge_uses_readable_label() -> None:
+    single = _render_status(120, activities=1).plain
+    assert "1 Background" in single
+    assert "1bg" not in single
+
+    multi = _render_status(120, activities=3).plain
+    assert "3 Background" in multi
+    assert "3bg" not in multi
+
+    # Panel rows fallback also renders readable label at both wide and compact widths.
+    panel_wide = _render_status(120, panel_rows=1).plain
+    assert "1 Background" in panel_wide
+    assert "1bg" not in panel_wide
+
+    panel_compact = _render_status(72, panel_rows=2).plain
+    assert "2bg" not in panel_compact
+    if "Background" in panel_compact:
+        assert "2 Background" in panel_compact
+
+    # Narrow terminal fits cleanly without wrapping or overflowing.
+    narrow = _render_status(45, activities=1)
+    assert narrow.no_wrap is True
+    assert narrow.cell_len <= 45
+    assert "1bg" not in narrow.plain
 
 
 # ===========================================================================
