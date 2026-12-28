@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
 from collections.abc import Callable, Coroutine, Sequence
@@ -468,6 +469,26 @@ def _unified_rows(
     return [*reg_rows, *sh_rows]
 
 
+def build_memory_activity_fragments(rows: Sequence[AgentRow]) -> list[tuple[str, str]]:
+    """Build transient dim status fragments above the composer for active memory activities."""
+    mem_rows = [
+        r for r in rows
+        if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
+    ]
+    if not mem_rows:
+        return []
+    parts: list[tuple[str, str]] = []
+    for idx, r in enumerate(mem_rows):
+        if idx:
+            parts.append(("", "\n"))
+        raw_title = r.title if r.title and r.title != r.kind else ""
+        fallback = "記憶召回" if r.kind == "recall" else "記憶處理中"
+        label = r.activity or raw_title or fallback
+        elapsed = f" ({int(r.elapsed_s)}s)" if r.elapsed_s >= 1.0 else ""
+        parts.append(("class:dim", f"  ◦ {label}{elapsed}"))
+    return parts
+
+
 async def setup_interactive_ui(
     app: App,
     console: Console,
@@ -550,7 +571,7 @@ async def setup_interactive_ui(
     def _on_activity_change() -> None:
         _invalidate_rows()
         if screen is not None:
-            screen.mark_dirty("footer", "status")
+            screen.mark_dirty("footer", "status", "activity")
 
     def _open_activity_viewer(
         initial_id: str | None = None,
@@ -577,21 +598,7 @@ async def setup_interactive_ui(
         )
 
     def _build_memory_activity() -> list[tuple[str, str]]:
-        now = time.monotonic()
-        mem_rows = [
-            r for r in _rows(now)
-            if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
-        ]
-        if not mem_rows:
-            return []
-        parts: list[tuple[str, str]] = []
-        for idx, r in enumerate(mem_rows):
-            if idx:
-                parts.append(("", "\n"))
-            label = r.activity or r.title or ("檢索相關記憶" if r.kind == "recall" else "記憶處理中")
-            elapsed = f" ({int(r.elapsed_s)}s)" if r.elapsed_s >= 1.0 else ""
-            parts.append(("class:dim", f"  ◦ {label}{elapsed}"))
-        return parts
+        return build_memory_activity_fragments(_rows(time.monotonic()))
 
     def attach_ui_callbacks() -> None:
         if screen is None:
@@ -1307,6 +1314,22 @@ def wire_interactive_session(
     return app, can_use_tool
 
 
+def _accepts_kwarg(fn: Callable[..., object], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def prepare_startup_memory(
     agent: Agent,
     cfg: Config,
@@ -1324,12 +1347,29 @@ def prepare_startup_memory(
     if enabled and agent.services.project is not None:
         proj_store = next((s for s in agent.services.project.memory_stores if s.scope == "project"), None)
         if proj_store is not None:
-            return schedule_consolidation_fn(
-                proj_store,
-                agent.services.model_pool,
-                workspace_root=cfg.workdir,
-                session=agent.scope.session,
-            )
+            act_reg = getattr(agent.services, "agent_registry", None)
+            kwargs: dict[str, object] = {
+                "workspace_root": cfg.workdir,
+                "session": agent.scope.session,
+            }
+            if _accepts_kwarg(schedule_consolidation_fn, "activity_registry"):
+                kwargs["activity_registry"] = act_reg
+            extractor = getattr(agent.services, "memory_extractor", None)
+            ctx_factory = getattr(extractor, "consolidation_context", None)
+            if callable(ctx_factory):
+                with ctx_factory(activity_registry=act_reg):
+                    res = schedule_consolidation_fn(
+                        proj_store,
+                        agent.services.model_pool,
+                        **kwargs,
+                    )
+            else:
+                res = schedule_consolidation_fn(
+                    proj_store,
+                    agent.services.model_pool,
+                    **kwargs,
+                )
+            return res
     return None
 
 

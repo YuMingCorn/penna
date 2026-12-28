@@ -5,28 +5,23 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  FileText,
-  Image as ImageIcon,
   Loader2,
   Wand2,
-  X,
   XCircle,
 } from "lucide-react";
 import { api } from "../../api/client";
-import { formatByteSize } from "../../api/imagePrep";
 import type { SessionLedgerEntry } from "../../state/ledger";
-import type {
-  SlashResultCardData,
-  WebAttachment,
-  WebMessage,
-  WebToolCall,
-} from "../../types";
+import type { WebAttachment, WebMessage, WebToolCall } from "../../types";
 import { MarkdownContent, VirtualizedBlock } from "../VirtualizedBlock";
 import {
   ExplorationToolGroup,
   groupTranscriptSteps,
   type SpineEntry,
 } from "./ExplorationGroup";
+import { CompactionBoundaryDivider, MemoryEventPill } from "./HarnessEventPills";
+import { MessageAttachments } from "./TranscriptParts";
+
+export { AttachmentLightbox, MessageAttachments, SlashResultCard } from "./TranscriptParts";
 
 export {
   classifyExplorationTool,
@@ -39,96 +34,6 @@ export {
   type GroupedSequenceItem,
   type SpineEntry,
 } from "./ExplorationGroup";
-
-export const AttachmentLightbox: React.FC<{
-  item: WebAttachment;
-  onClose: () => void;
-}> = ({ item, onClose }) => {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  return (
-    <div className="lightbox-backdrop" onClick={onClose} role="dialog" aria-modal="true">
-      <div className="lightbox-card" onClick={(e) => e.stopPropagation()}>
-        <div className="lightbox-head">
-          <div className="lightbox-meta">
-            <strong>{item.name}</strong>
-            <span className="mono" style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
-              {item.width && item.height ? `${item.width}×${item.height} · ` : ""}
-              {formatByteSize(item.byteSize)}
-            </span>
-          </div>
-          <button type="button" className="btn-icon" onClick={onClose} title="關閉 (Esc)">
-            <X size={16} />
-          </button>
-        </div>
-        <div className="lightbox-body">
-          <img src={item.url} alt={item.name} className="lightbox-img" />
-        </div>
-      </div>
-    </div>
-  );
-};
-
-export const MessageAttachments: React.FC<{
-  attachments: WebAttachment[];
-  onOpenLightbox: (att: WebAttachment) => void;
-}> = React.memo(({ attachments, onOpenLightbox }) => {
-  const images = attachments.filter((a) => a.kind === "image");
-  const files = attachments.filter((a) => a.kind === "file");
-
-  return (
-    <div className="msg-attachments">
-      {images.length > 0 && (
-        <div className="msg-image-grid">
-          {images.map((img) =>
-            img.url ? (
-              <button
-                key={img.id}
-                type="button"
-                className="msg-image-thumb"
-                onClick={() => onOpenLightbox(img)}
-                title={`${img.name}${img.width && img.height ? ` (${img.width}×${img.height})` : ""}`}
-              >
-                <img src={img.url} alt={img.name} loading="lazy" />
-                <span className="msg-image-cap">{img.name}</span>
-              </button>
-            ) : (
-              <div key={img.id} className="att-chip">
-                <ImageIcon size={12} color="var(--accent)" />
-                <span className="att-chip-name">{img.name}</span>
-                {img.byteSize > 0 && (
-                  <span className="att-chip-size">{formatByteSize(img.byteSize)}</span>
-                )}
-              </div>
-            )
-          )}
-        </div>
-      )}
-      {files.length > 0 && (
-        <div className="msg-file-chips">
-          {files.map((f) => (
-            <div key={f.id} className="att-chip" title={f.workspacePath || f.path || f.name}>
-              <FileText size={12} color="var(--accent)" />
-              <span className="att-chip-name">{f.workspacePath || f.name}</span>
-              {f.byteSize > 0 && (
-                <span className="att-chip-size">{formatByteSize(f.byteSize)}</span>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-});
 
 function shortStr(val: unknown, maxLen = 72): string {
   if (typeof val !== "string") return "";
@@ -580,6 +485,7 @@ export const LiveToolStep: React.FC<{
 
 type TranscriptBlock =
   | { kind: "user"; msg: WebMessage }
+  | { kind: "system_event"; msg: WebMessage }
   | { kind: "assistant_turn"; slotId: string; messages: WebMessage[] };
 
 function groupMessages(messages: WebMessage[]): TranscriptBlock[] {
@@ -587,6 +493,8 @@ function groupMessages(messages: WebMessage[]): TranscriptBlock[] {
   for (const msg of messages) {
     if (msg.role === "user") {
       blocks.push({ kind: "user", msg });
+    } else if (msg.role === "system") {
+      blocks.push({ kind: "system_event", msg });
     } else {
       const last = blocks[blocks.length - 1];
       if (last && last.kind === "assistant_turn") {
@@ -618,53 +526,104 @@ export const TranscriptHistory: React.FC<{
   return (
     <>
       {blocks.map((block) => {
+        if (block.kind === "system_event") {
+          const msg = block.msg;
+          const hasBoundary = Boolean(msg.compactionBoundary);
+          const hasMem = Boolean(msg.memoryEvents && msg.memoryEvents.length > 0);
+          if (!hasBoundary && !hasMem) return null;
+          return (
+            <div key={msg.slotId} className="harness-system-event">
+              {msg.compactionBoundary && (
+                <CompactionBoundaryDivider data={msg.compactionBoundary} />
+              )}
+              {hasMem && (
+                <div className="harness-memory-row">
+                  {msg.memoryEvents!.map((evItem, idx) => (
+                    <MemoryEventPill
+                      key={evItem.id ?? `${msg.slotId}:mem:${idx}`}
+                      event={evItem}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        }
+
         if (block.kind === "user") {
           const msg = block.msg;
           const hasSkills = Boolean(msg.skills && msg.skills.length > 0);
+          const preUserMem = (msg.memoryEvents ?? []).filter((e) => e.kind !== "selected");
+          const postUserMem = (msg.memoryEvents ?? []).filter((e) => e.kind === "selected");
           return (
-            <div key={msg.slotId} className="user-band">
-              <div className="user-band-main">
-                {msg.content && (
-                  <div className="user-band-text">
-                    <span className="user-prompt">❯</span>
-                    <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
-                  </div>
-                )}
-                {hasSkills && (
-                  <div className="msg-skill-chips">
-                    {!msg.content && <span className="user-prompt">❯</span>}
-                    {msg.skills!.map((s, idx) => {
-                      const label = s.name.startsWith("/") ? s.name : `/${s.name}`;
-                      return (
-                        <span
-                          key={`${s.command || label}-${idx}`}
-                          className="skill-chip"
-                          title={s.source ? `已載入 Skill（來源：${s.source}）` : "已載入 Skill"}
-                        >
-                          <Wand2 size={11} />
-                          <span>{label}</span>
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
-                {!msg.content && !hasSkills && msg.attachments && msg.attachments.length > 0 && (
-                  <div className="user-band-text">
-                    <span className="user-prompt">❯</span>
-                    <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                      已附加 {msg.attachments.length} 個項目
-                    </span>
-                  </div>
-                )}
-                {msg.attachments && msg.attachments.length > 0 && (
-                  <MessageAttachments
-                    attachments={msg.attachments}
-                    onOpenLightbox={onOpenLightbox}
-                  />
-                )}
+            <React.Fragment key={msg.slotId}>
+              {msg.compactionBoundary && (
+                <CompactionBoundaryDivider data={msg.compactionBoundary} />
+              )}
+              {preUserMem.length > 0 && (
+                <div className="harness-memory-row">
+                  {preUserMem.map((evItem, idx) => (
+                    <MemoryEventPill
+                      key={evItem.id ?? `${msg.slotId}:pre:${idx}`}
+                      event={evItem}
+                    />
+                  ))}
+                </div>
+              )}
+              <div className="user-band">
+                <div className="user-band-main">
+                  {msg.content && (
+                    <div className="user-band-text">
+                      <span className="user-prompt">❯</span>
+                      <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
+                    </div>
+                  )}
+                  {hasSkills && (
+                    <div className="msg-skill-chips">
+                      {!msg.content && <span className="user-prompt">❯</span>}
+                      {msg.skills!.map((s, idx) => {
+                        const label = s.name.startsWith("/") ? s.name : `/${s.name}`;
+                        return (
+                          <span
+                            key={`${s.command || label}-${idx}`}
+                            className="skill-chip"
+                            title={s.source ? `已載入 Skill（來源：${s.source}）` : "已載入 Skill"}
+                          >
+                            <Wand2 size={11} />
+                            <span>{label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!msg.content && !hasSkills && msg.attachments && msg.attachments.length > 0 && (
+                    <div className="user-band-text">
+                      <span className="user-prompt">❯</span>
+                      <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                        已附加 {msg.attachments.length} 個項目
+                      </span>
+                    </div>
+                  )}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <MessageAttachments
+                      attachments={msg.attachments}
+                      onOpenLightbox={onOpenLightbox}
+                    />
+                  )}
+                </div>
+                {msg.pending && <span className="user-band-meta">sending…</span>}
               </div>
-              {msg.pending && <span className="user-band-meta">sending…</span>}
-            </div>
+              {postUserMem.length > 0 && (
+                <div className="harness-memory-row is-post-user">
+                  {postUserMem.map((evItem, idx) => (
+                    <MemoryEventPill
+                      key={evItem.id ?? `${msg.slotId}:post:${idx}`}
+                      event={evItem}
+                    />
+                  ))}
+                </div>
+              )}
+            </React.Fragment>
           );
         }
 
@@ -744,46 +703,5 @@ export const TranscriptHistory: React.FC<{
         );
       })}
     </>
-  );
-});
-
-export const SlashResultCard: React.FC<{
-  data: SlashResultCardData;
-  onDismiss: () => void;
-}> = React.memo(({ data, onDismiss }) => {
-  return (
-    <section className="slash-result-card" aria-label={`${data.command} 執行結果`}>
-      <div className="slash-result-head">
-        <div className="slash-result-head-left">
-          <span className="tag tag-accent">{data.command}</span>
-          <span className="slash-result-title">{data.title}</span>
-        </div>
-        <button
-          type="button"
-          className="btn-icon"
-          onClick={onDismiss}
-          title="關閉結果卡片"
-          aria-label="關閉結果卡片"
-        >
-          <X size={14} />
-        </button>
-      </div>
-      {(data.fallbackReason || data.notice) && (
-        <div className="slash-result-notice">
-          {data.fallbackReason && <span>{data.fallbackReason}</span>}
-          {data.notice && <span>{data.notice}</span>}
-        </div>
-      )}
-      <div className="slash-result-body">
-        {data.loading ? (
-          <div className="slash-result-loading">
-            <Loader2 size={14} className="spin" color="var(--accent)" />
-            <span>執行中…</span>
-          </div>
-        ) : (
-          <MarkdownContent text={data.markdown} />
-        )}
-      </div>
-    </section>
   );
 });

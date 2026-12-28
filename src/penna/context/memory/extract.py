@@ -1,14 +1,4 @@
-"""Background memory extraction and consolidation with zero tool access (ADR 0005).
-
-Extracts durable repository facts and decisions from recent trusted session messages at
-deterministic boundaries (`turn_batch`, `pre_compact`, `session_end`). The extractor model
-receives zero tools (`tools=[]`), writes strictly to the current project's `Memory Store`
-through `write_memory_checked` with SHA-256 verification and deterministic secret/injection
-sanitization, reads existing topic files before merging to avoid blind overwrites, skips
-slices tainted by external untrusted tool outputs when configured, tracks user-turn watermarks
-with tail-preserving transcript slicing, and emits rich turn notices without mutating the
-frozen system prompt prefix.
-"""
+"""Background memory extraction and consolidation with zero tool access (ADR 0005)."""
 
 from __future__ import annotations
 
@@ -17,9 +7,12 @@ import itertools
 import json
 import os
 import re
+import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,7 +34,6 @@ annotate_missing_disk_paths = budgets.annotate_missing_disk_paths
 from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     INDEX_NAME,
-    MEMORY_TYPES,
     RESERVED_MEMORY_FILES,
     ActivityRegistry,
     ConsolidationState,
@@ -90,6 +82,51 @@ CONSOLIDATION_COOLDOWN_SECONDS = 86_400.0
 CONSOLIDATION_MIN_SESSIONS = 5
 MEMORY_OUTPUT_RESERVE_TOKENS = 1024
 _MEMORY_ACTIVITY_IDS = itertools.count(1)
+_MEMORY_KIND_MAP: dict[str, MemoryKind] = {
+    "user": "user", "feedback": "feedback", "project": "project", "reference": "reference",
+}
+_ExtractRunOutcome = tuple[str | None, list["MemoryCandidate"], list[str], list[str], list[str], list[str], list[str]]
+_ACTIVE_CONSOLIDATION_REGISTRY: ContextVar[ActivityRegistry | None] = ContextVar(
+    "penna_consolidation_activity_registry", default=None,
+)
+_ACTIVE_CONSOLIDATION_CALLBACK: ContextVar[Callable[[ev.MemoryConsolidated], None] | None] = ContextVar(
+    "penna_consolidation_callback", default=None,
+)
+
+
+@contextmanager
+def bind_consolidation_context(
+    *,
+    activity_registry: ActivityRegistry | None = None,
+    on_consolidated: Callable[[ev.MemoryConsolidated], None] | None = None,
+) -> Iterator[None]:
+    """Bind consolidation activity registry and completion event callback across spawned async tasks."""
+    reg_token = _ACTIVE_CONSOLIDATION_REGISTRY.set(activity_registry)
+    cb_token = _ACTIVE_CONSOLIDATION_CALLBACK.set(on_consolidated)
+    try:
+        yield
+    finally:
+        _ACTIVE_CONSOLIDATION_CALLBACK.reset(cb_token)
+        _ACTIVE_CONSOLIDATION_REGISTRY.reset(reg_token)
+
+
+def _register_memory_activity(
+    act_reg: ActivityRegistry | None,
+    *,
+    model: str,
+    summary: str,
+    cancel_fn: Callable[[], None] | None = None,
+) -> str:
+    if act_reg is None or not hasattr(act_reg, "register_activity"):
+        return ""
+    act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
+    act_reg.register_activity(act_id, kind="memory", model=model, summary=summary, cancel_fn=cancel_fn)
+    return act_id
+
+
+def _finish_memory_activity(act_reg: ActivityRegistry | None, act_id: str, *, status: str, summary: str) -> None:
+    if act_reg is not None and act_id and hasattr(act_reg, "finish_activity"):
+        act_reg.finish_activity(act_id, status=status, summary=summary)
 
 EXTERNAL_TAINT_TOOLS = frozenset({"WebFetch", "WebSearch", "Browser", "ListMcpResources", "ReadMcpResource"})
 
@@ -180,42 +217,22 @@ class MemoryCandidate:
 
     def to_dict(self) -> dict[str, str]:
         return {
-            "scope": self.scope,
-            "filename": self.filename,
-            "name": self.name,
-            "description": self.description,
-            "type": self.kind,
-            "body": self.body,
+            "scope": self.scope, "filename": self.filename, "name": self.name,
+            "description": self.description, "type": self.kind, "body": self.body,
         }
 
     @classmethod
     def from_dict(cls, raw: object) -> MemoryCandidate | None:
         if not isinstance(raw, dict):
             return None
-        scope_raw = str(raw.get("scope") or "project").strip().lower()
-        if scope_raw != "project":
+        if str(raw.get("scope") or "project").strip().lower() != "project":
             return None
         filename = sanitize_topic_filename(str(raw.get("filename") or ""))
-        if not filename:
-            return None
         name = " ".join(str(raw.get("name") or "").split()).strip()
         desc = " ".join(str(raw.get("description") or "").split()).strip()
-        kind_raw = str(raw.get("type") or raw.get("kind") or "project").strip().lower()
-        if kind_raw not in MEMORY_TYPES:
-            return None
+        kind = _MEMORY_KIND_MAP.get(str(raw.get("type") or raw.get("kind") or "project").strip().lower())
         body = str(raw.get("body") or "").strip()
-        if not name or not desc or not body:
-            return None
-        kind: MemoryKind
-        if kind_raw == "user":
-            kind = "user"
-        elif kind_raw == "feedback":
-            kind = "feedback"
-        elif kind_raw == "project":
-            kind = "project"
-        elif kind_raw == "reference":
-            kind = "reference"
-        else:
+        if not filename or not name or not desc or not body or kind is None:
             return None
         return cls(filename=filename, name=name, description=desc, kind=kind, body=body)
 
@@ -231,6 +248,10 @@ class ExtractionResult:
     skipped_non_project: tuple[str, ...] = ()
     notice: str = ""
     skipped_reason: str = ""
+    created_project: tuple[str, ...] = ()
+    updated_project: tuple[str, ...] = ()
+    deleted_project: tuple[str, ...] = ()
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -254,24 +275,19 @@ class ConsolidationResult:
     skipped_unsafe: tuple[str, ...] = ()
     skipped_reason: str = ""
     omitted_topics: tuple[str, ...] = ()
+    model: str = ""
 
 
 def sanitize_topic_filename(raw: str) -> str:
     """Validate and normalize a flat root topic filename so it can never escape or overwrite metadata files."""
     cleaned = raw.strip().replace("\\", "/")
-    if "/" in cleaned or ".." in cleaned:
-        return ""
-    if not cleaned or cleaned.lower() in _RESERVED_NAMES:
+    if "/" in cleaned or ".." in cleaned or not cleaned or cleaned.lower() in _RESERVED_NAMES:
         return ""
     if not cleaned.lower().endswith(".md"):
         cleaned = f"{cleaned}.md"
-    if cleaned.lower() in _RESERVED_NAMES:
+    if cleaned.lower() in _RESERVED_NAMES or not _SAFE_FILE_RX.fullmatch(cleaned):
         return ""
-    if not _SAFE_FILE_RX.fullmatch(cleaned):
-        return ""
-    stem_before_dot = cleaned.split(".", 1)[0].lower()
-    full_stem = cleaned[:-3].lower()
-    if stem_before_dot in _WINDOWS_RESERVED_STEMS or full_stem in _WINDOWS_RESERVED_STEMS:
+    if cleaned.split(".", 1)[0].lower() in _WINDOWS_RESERVED_STEMS or cleaned[:-3].lower() in _WINDOWS_RESERVED_STEMS:
         return ""
     return cleaned
 
@@ -280,14 +296,9 @@ def format_topic_markdown(candidate: MemoryCandidate, *, today: str | None = Non
     """Render a `MemoryCandidate` into standard frontmatter (`type`, `description`, `modified`, optional `name`) + body markdown."""
     safe_name = candidate.name.replace("\n", " ").replace("\r", " ").strip()
     safe_desc = candidate.description.replace("\n", " ").replace("\r", " ").strip()
-    date_iso = _current_date_iso(today)
-    lines = ["---"]
-    if safe_name:
-        lines.append(f"name: {safe_name}")
-    lines.append(f"description: {safe_desc}")
-    lines.append(f"type: {candidate.kind}")
-    lines.append(f"modified: {date_iso}")
-    lines.append("---")
+    lines = ["---"] + ([f"name: {safe_name}"] if safe_name else []) + [
+        f"description: {safe_desc}", f"type: {candidate.kind}", f"modified: {_current_date_iso(today)}", "---",
+    ]
     return "\n".join(lines) + f"\n\n{candidate.body.rstrip()}\n"
 
 
@@ -525,17 +536,8 @@ def _fallback_merge_candidate(existing_markdown: str, candidate: MemoryCandidate
     """Deterministic append fallback when merge LLM fails: never drop prior topic content."""
     prior_body = strip_frontmatter(existing_markdown).strip()
     new_body = candidate.body.strip()
-    if not prior_body or new_body in prior_body:
-        merged_body = prior_body or new_body
-    else:
-        merged_body = f"{prior_body}\n\n{new_body}"
-    return MemoryCandidate(
-        filename=candidate.filename,
-        name=candidate.name,
-        description=candidate.description,
-        kind=candidate.kind,
-        body=merged_body,
-    )
+    merged_body = (prior_body or new_body) if (not prior_body or new_body in prior_body) else f"{prior_body}\n\n{new_body}"
+    return MemoryCandidate(candidate.filename, candidate.name, candidate.description, candidate.kind, merged_body)
 
 
 async def _merge_with_existing(
@@ -549,24 +551,18 @@ async def _merge_with_existing(
     effective_ctx = context_tokens if (context_tokens is not None and context_tokens > 0) else model_context_tokens(model)
     prompt_messages = fit_merge_prompt(
         lambda cap: _build_merge_messages(existing_markdown, candidate, max_existing_chars=cap),
-        estimate_tokens,
-        context_tokens=effective_ctx,
-        max_existing_chars=MAX_EXISTING_BODY_CHARS,
-        output_reserve=MEMORY_OUTPUT_RESERVE_TOKENS,
+        estimate_tokens, context_tokens=effective_ctx,
+        max_existing_chars=MAX_EXISTING_BODY_CHARS, output_reserve=MEMORY_OUTPUT_RESERVE_TOKENS,
     )
     try:
-        reply = await asyncio.wait_for(
-            ev.stream_text(model.stream(prompt_messages, [])),
-            timeout=timeout_s,
-        )
+        reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=timeout_s)
     except Exception:  # noqa: BLE001
         return _fallback_merge_candidate(existing_markdown, candidate)
     parsed = _extract_json(reply)
     if parsed is None:
         return _fallback_merge_candidate(existing_markdown, candidate)
     merged = MemoryCandidate.from_dict({
-        "scope": "project",
-        "filename": candidate.filename,
+        "scope": "project", "filename": candidate.filename,
         "name": parsed.get("name") or candidate.name,
         "description": parsed.get("description") or candidate.description,
         "type": parsed.get("type") or parsed.get("kind") or candidate.kind,
@@ -602,15 +598,11 @@ def resolve_extraction_route(
         return None, None, None
     if hasattr(pool, "preview_auxiliary"):
         decision = pool.preview_auxiliary(
-            "memory",
-            deferrable=True,
-            min_context_tokens=min_context_tokens,
-            background=True,
+            "memory", deferrable=True, min_context_tokens=min_context_tokens, background=True,
         )
         if decision is None:
             return None, None, None
-        tier_label = "tier2" if decision.overflowed else "tier1"
-        return tier_label, decision.node_name, decision.model
+        return ("tier2" if decision.overflowed else "tier1"), decision.node_name, decision.model
     for role in ("classifier", "compact"):
         if not pool.routing.get(role):
             continue
@@ -641,17 +633,13 @@ async def _acquire_extraction_model(
         return model_override, None, ""
     if pool is not None and hasattr(pool, "dispatch_auxiliary"):
         decision = await pool.dispatch_auxiliary(
-            "memory",
-            deferrable=True,
-            min_context_tokens=min_context_tokens,
-            background=True,
+            "memory", deferrable=True, min_context_tokens=min_context_tokens, background=True,
         )
         if decision is not None:
             return decision.model, decision.reservation, ""
         if boundary in ("pre_compact", "session_end"):
             total_fn = getattr(pool, "total_slots", None)
-            total_slots = int(total_fn()) if callable(total_fn) else 0
-            if 0 < total_slots <= 1:
+            if 0 < (int(total_fn()) if callable(total_fn) else 0) <= 1:
                 try:
                     lead_model = pool.for_role("lead")
                 except NoModelConfiguredError:
@@ -662,26 +650,16 @@ async def _acquire_extraction_model(
                     return None, None, "context_too_small"
         return None, None, _memory_skip_reason(pool, min_context_tokens)
     model = resolve_extraction_model(pool, min_context_tokens=min_context_tokens)
-    if model is None:
-        return None, None, _memory_skip_reason(pool, min_context_tokens)
-    return model, None, ""
+    return (model, None, "") if model is not None else (None, None, _memory_skip_reason(pool, min_context_tokens))
 
 
 def _build_consolidation_prompt(
-    store: FileMemoryStore,
-    topic_files: Sequence[tuple[str, Path]],
-    workspace_root: Path | None,
-    today: str | None,
+    store: FileMemoryStore, topic_files: Sequence[tuple[str, Path]], workspace_root: Path | None, today: str | None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], str, int, tuple[str, ...]]:
     """Assemble consolidation prompt with adaptive per-file budgets, modified/age tags, and omission notices."""
     msgs, pre_hashes, rel_by_lower, date_iso, count, omitted = build_consolidation_messages(
-        store,
-        topic_files,
-        workspace_root,
-        date_iso=_current_date_iso(today),
-        system_prompt=CONSOLIDATION_SYSTEM_PROMPT,
-        max_files=MAX_CONSOLIDATION_FILES,
-        max_chars=MAX_CONSOLIDATION_CHARS,
+        store, topic_files, workspace_root, date_iso=_current_date_iso(today),
+        system_prompt=CONSOLIDATION_SYSTEM_PROMPT, max_files=MAX_CONSOLIDATION_FILES, max_chars=MAX_CONSOLIDATION_CHARS,
     )
     return list(msgs), pre_hashes, rel_by_lower, date_iso, count, omitted
 
@@ -689,10 +667,7 @@ def _build_consolidation_prompt(
 def _format_rich_notice(written: Sequence[MemoryCandidate]) -> str:
     if not written:
         return ""
-    lines = [
-        f"- {inert_memory(c.filename)}: {inert_memory(c.name)} — {inert_memory(c.description)}"
-        for c in written
-    ]
+    lines = [f"- {inert_memory(c.filename)}: {inert_memory(c.name)} — {inert_memory(c.description)}" for c in written]
     return "Background memory extraction updated project memory:\n" + "\n".join(lines)
 
 
@@ -722,25 +697,14 @@ def _snapshot_topic_files(store: FileMemoryStore) -> tuple[dict[str, str], dict[
 
 
 def _write_candidate_sync(
-    store: FileMemoryStore,
-    filename: str,
-    content: str,
-    *,
-    expected: str | None,
-    reject_existing: bool,
-    today: str | None = None,
+    store: FileMemoryStore, filename: str, content: str,
+    *, expected: str | None, reject_existing: bool, today: str | None = None,
 ) -> Literal["written", "conflict", "unsafe", "error"]:
     if reject_existing and (store.root / filename).is_file():
         return "conflict"
     try:
         write_memory_checked(
-            store,
-            filename,
-            content,
-            expected_sha256=expected,
-            reject_injection=True,
-            today=today,
-            patch_index=True,
+            store, filename, content, expected_sha256=expected, reject_injection=True, today=today, patch_index=True,
         )
     except MemoryConflictError:
         return "conflict"
@@ -752,11 +716,8 @@ def _write_candidate_sync(
 
 
 def _apply_consolidation_ops(
-    store: FileMemoryStore,
-    data: dict[str, object],
-    pre_hashes: dict[str, str],
-    rel_by_lower: dict[str, str],
-    date_iso: str,
+    store: FileMemoryStore, data: dict[str, object],
+    pre_hashes: dict[str, str], rel_by_lower: dict[str, str], date_iso: str,
 ) -> ConsolidationResult:
     updated: list[str] = []
     deleted: list[str] = []
@@ -769,32 +730,18 @@ def _apply_consolidation_ops(
             if not isinstance(item, dict):
                 continue
             raw_fn = str(item.get("filename") or "").strip().replace("\\", "/")
-            existing_rel = rel_by_lower.get(raw_fn.lower())
-            filename = existing_rel or sanitize_topic_filename(raw_fn)
-            if not filename:
-                continue
+            filename = rel_by_lower.get(raw_fn.lower()) or sanitize_topic_filename(raw_fn)
             name = " ".join(str(item.get("name") or "").split()).strip()
             desc = " ".join(str(item.get("description") or "").split()).strip()
-            kind_raw = str(item.get("type") or item.get("kind") or "project").strip().lower()
+            kind = _MEMORY_KIND_MAP.get(str(item.get("type") or item.get("kind") or "project").strip().lower())
             body = str(item.get("body") or "").strip()
-            if not name or not desc or not body or kind_raw not in MEMORY_TYPES:
+            if not filename or not name or not desc or not body or kind is None:
                 continue
-            kind: MemoryKind = "project"
-            if kind_raw == "user":
-                kind = "user"
-            elif kind_raw == "feedback":
-                kind = "feedback"
-            elif kind_raw == "reference":
-                kind = "reference"
             cand = MemoryCandidate(filename=filename, name=name, description=desc, kind=kind, body=body)
             expected = pre_hashes.get(filename.lower())
             status = _write_candidate_sync(
-                store,
-                filename,
-                format_topic_markdown(cand, today=date_iso),
-                expected=expected,
-                reject_existing=(expected is None),
-                today=date_iso,
+                store, filename, format_topic_markdown(cand, today=date_iso),
+                expected=expected, reject_existing=(expected is None), today=date_iso,
             )
             if status == "written":
                 updated.append(filename)
@@ -830,10 +777,8 @@ def _apply_consolidation_ops(
         patch_index_upsert(store, orphan_rel)
 
     return ConsolidationResult(
-        updated=tuple(updated),
-        deleted=tuple(deleted),
-        skipped_conflicts=tuple(conflicts),
-        skipped_unsafe=tuple(unsafe),
+        updated=tuple(updated), deleted=tuple(deleted),
+        skipped_conflicts=tuple(conflicts), skipped_unsafe=tuple(unsafe),
     )
 
 
@@ -932,6 +877,7 @@ class MemoryExtractor:
     timeout_s: float | None = None
     watermark: int = 0
     _notices: list[str] = field(default_factory=list, repr=False)
+    _pending_events: list[ev.MemoryExtracted | ev.MemoryConsolidated] = field(default_factory=list, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _in_flight: asyncio.Task[ExtractionResult] | None = field(default=None, repr=False)
     _generation: int = field(default=0, repr=False)
@@ -943,6 +889,7 @@ class MemoryExtractor:
         self._generation += 1
         self.watermark = max(0, int(message_count))
         self._notices.clear()
+        self._pending_events.clear()
         task = self._in_flight
         self._in_flight = None
         if task is not None and not task.done():
@@ -952,19 +899,26 @@ class MemoryExtractor:
         out, self._notices = list(self._notices), []
         return out
 
+    def enqueue_event(self, event: ev.MemoryExtracted | ev.MemoryConsolidated) -> None:
+        self._pending_events.append(event)
+
+    def take_events(self) -> list[ev.MemoryExtracted | ev.MemoryConsolidated]:
+        out, self._pending_events = list(self._pending_events), []
+        return out
+
+    def consolidation_context(
+        self, *, activity_registry: ActivityRegistry | None = None,
+    ) -> AbstractContextManager[None]:
+        reg = activity_registry if activity_registry is not None else self.activity_registry
+        return bind_consolidation_context(activity_registry=reg, on_consolidated=self.enqueue_event)
+
     def status(self, pool: ModelPool | None, *, enabled: bool | None = None, read_only: bool = False) -> ExtractionStatus:
         role, node, _ = resolve_extraction_route(pool)
         active = self.enabled if enabled is None else bool(enabled)
         return ExtractionStatus(
-            enabled=active,
-            read_only=read_only,
-            route=role,
-            node_name=node,
-            watermark=self.watermark,
-            turn_batch_turns=self.turn_batch_turns,
-            skip_external_taint=self.skip_external_taint,
-            last_boundary=self._last_boundary,
-            last_skipped_reason=self._last_skipped_reason,
+            enabled=active, read_only=read_only, route=role, node_name=node, watermark=self.watermark,
+            turn_batch_turns=self.turn_batch_turns, skip_external_taint=self.skip_external_taint,
+            last_boundary=self._last_boundary, last_skipped_reason=self._last_skipped_reason,
         )
 
     def should_extract(self, messages: Sequence[dict[str, Any]], boundary: ExtractionBoundary) -> bool:
@@ -1012,47 +966,22 @@ class MemoryExtractor:
         return project_store, ""
 
     def _register_extract_activity(
-        self,
-        model: object,
-        boundary: ExtractionBoundary,
-        *,
-        cancel_fn: Callable[[], None] | None = None,
+        self, model: object, boundary: ExtractionBoundary, *, cancel_fn: Callable[[], None] | None = None,
     ) -> str:
-        act_reg = self.activity_registry
-        if act_reg is None or not hasattr(act_reg, "register_activity"):
-            return ""
-        act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
         resolved_cancel = cancel_fn
         if resolved_cancel is None:
-            cur_task = asyncio.current_task()
-            in_flight = self._in_flight
-            if (
-                cur_task is not None
-                and in_flight is not None
-                and in_flight is cur_task
-                and not in_flight.done()
-            ):
-                owned_bg = in_flight
-
-                def _cancel_bg(t: asyncio.Task[ExtractionResult] = owned_bg) -> None:
+            cur_task, in_flight = asyncio.current_task(), self._in_flight
+            if cur_task is not None and in_flight is cur_task and not in_flight.done():
+                def _cancel_bg(t: asyncio.Task[ExtractionResult] = in_flight) -> None:
                     if not t.done():
                         t.cancel()
-
                 resolved_cancel = _cancel_bg
-
-        act_reg.register_activity(
-            act_id,
-            kind="memory",
+        return _register_memory_activity(
+            self.activity_registry,
             model=str(getattr(model, "name", "") or ""),
             summary=f"記憶萃取 ({boundary})",
             cancel_fn=resolved_cancel,
         )
-        return act_id
-
-    @staticmethod
-    def _finish_extract_activity(act_reg: ActivityRegistry | None, act_id: str, *, status: str, summary: str) -> None:
-        if act_reg is not None and act_id and hasattr(act_reg, "finish_activity"):
-            act_reg.finish_activity(act_id, status=status, summary=summary)
 
     def _slice_skip_reason(
         self,
@@ -1075,8 +1004,10 @@ class MemoryExtractor:
         pre_hashes: dict[str, str],
         existing_texts: dict[str, str],
         timeout_s: float,
-    ) -> tuple[list[MemoryCandidate], list[str], list[str]]:
+    ) -> tuple[list[MemoryCandidate], list[str], list[str], list[str], list[str]]:
         written_cands: list[MemoryCandidate] = []
+        created_files: list[str] = []
+        updated_files: list[str] = []
         conflicts: list[str] = []
         unsafe: list[str] = []
         for cand in candidates:
@@ -1098,11 +1029,15 @@ class MemoryExtractor:
             )
             if status == "written":
                 written_cands.append(cand)
+                if expected is None:
+                    created_files.append(cand.filename)
+                else:
+                    updated_files.append(cand.filename)
             elif status == "conflict":
                 conflicts.append(cand.filename)
             elif status == "unsafe":
                 unsafe.append(cand.filename)
-        return written_cands, conflicts, unsafe
+        return written_cands, created_files, updated_files, conflicts, unsafe
 
     def _advance_watermark_if_current(self, gen_before: int, end: int) -> None:
         if self._generation == gen_before:
@@ -1152,10 +1087,7 @@ class MemoryExtractor:
 
             min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
             model, reservation, acq_err = await _acquire_extraction_model(
-                pool,
-                boundary=boundary,
-                min_context_tokens=min_context_tokens,
-                model_override=model_override,
+                pool, boundary=boundary, min_context_tokens=min_context_tokens, model_override=model_override,
             )
             if acq_err or model is None:
                 if reservation is not None:
@@ -1163,18 +1095,12 @@ class MemoryExtractor:
                 self._record_outcome(boundary, acq_err)
                 return ExtractionResult(boundary, start, start, skipped_reason=acq_err)
 
-            act_reg = self.activity_registry
-            act_id = ""
+            act_reg, act_id = self.activity_registry, ""
+            model_name = str(getattr(model, "name", "") or "")
             cancel_event = asyncio.Event()
-            active_llm_task: list[asyncio.Task[tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]] | None] = [None]
-            cur_task = asyncio.current_task()
-            in_flight = self._in_flight
-            is_owned_bg = (
-                cur_task is not None
-                and in_flight is not None
-                and in_flight is cur_task
-                and not in_flight.done()
-            )
+            active_llm_task: list[asyncio.Task[_ExtractRunOutcome] | None] = [None]
+            cur_task, in_flight = asyncio.current_task(), self._in_flight
+            is_owned_bg = cur_task is not None and in_flight is cur_task and not in_flight.done()
 
             def _cancel_inline() -> None:
                 cancel_event.set()
@@ -1186,34 +1112,31 @@ class MemoryExtractor:
                 pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
                 timeout_s = self._effective_timeout_s(model)
                 shared = _shared_with_lead(pool, reservation)
-                act_id = self._register_extract_activity(
-                    model,
-                    boundary,
-                    cancel_fn=None if is_owned_bg else _cancel_inline,
-                )
+                act_id = self._register_extract_activity(model, boundary, cancel_fn=None if is_owned_bg else _cancel_inline)
 
-                async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
+                async def _run_llm() -> _ExtractRunOutcome:
                     try:
                         # Zero tool access: tools=[] is mandatory (ADR 0005 + ADR 0002).
                         reply = await asyncio.wait_for(
-                            ev.stream_text(model.stream(prompt_messages, [])),
-                            timeout=timeout_s,
+                            ev.stream_text(model.stream(prompt_messages, [])), timeout=timeout_s,
                         )
                     except asyncio.CancelledError:
                         raise
                     except Exception:  # noqa: BLE001
-                        return "model_error", [], [], [], []
+                        return "model_error", [], [], [], [], [], []
                     if self._generation != gen_before:
-                        return "reset", [], [], [], []
+                        return "reset", [], [], [], [], [], []
                     candidates, non_project = _parse_extraction_ops_detailed(reply)
-                    written_cands, conflicts, unsafe = await self._apply_extraction_candidates(
-                        model, project_store, candidates, pre_hashes, existing_texts, timeout_s
+                    written_cands, created_files, updated_files, conflicts, unsafe = (
+                        await self._apply_extraction_candidates(
+                            model, project_store, candidates, pre_hashes, existing_texts, timeout_s
+                        )
                     )
-                    return None, written_cands, conflicts, unsafe, non_project
+                    return None, written_cands, created_files, updated_files, conflicts, unsafe, non_project
 
-                async def _invoke_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
+                async def _invoke_llm() -> _ExtractRunOutcome:
                     if cancel_event.is_set():
-                        return "cancelled", [], [], [], []
+                        return "cancelled", [], [], [], [], [], []
                     if is_owned_bg:
                         return await _run_llm()
                     child = asyncio.create_task(_run_llm())
@@ -1222,52 +1145,59 @@ class MemoryExtractor:
                         return await child
                     except asyncio.CancelledError:
                         if cancel_event.is_set():
-                            return "cancelled", [], [], [], []
+                            return "cancelled", [], [], [], [], [], []
                         raise
                     finally:
                         active_llm_task[0] = None
 
                 if reservation is not None:
                     async with reservation.hold(shared_with_lead=shared, background=True):
-                        err_reason, written_cands, conflicts, unsafe, non_project = await _invoke_llm()
+                        err_reason, written_cands, created_files, updated_files, conflicts, unsafe, non_project = (
+                            await _invoke_llm()
+                        )
                 else:
-                    err_reason, written_cands, conflicts, unsafe, non_project = await _invoke_llm()
+                    err_reason, written_cands, created_files, updated_files, conflicts, unsafe, non_project = (
+                        await _invoke_llm()
+                    )
             except asyncio.CancelledError:
-                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已取消")
+                _finish_memory_activity(act_reg, act_id, status="stopped", summary="已取消")
                 raise
             finally:
                 if reservation is not None:
                     reservation.release()
 
             if err_reason == "cancelled":
-                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已取消")
+                _finish_memory_activity(act_reg, act_id, status="stopped", summary="已取消")
                 self._record_outcome(boundary, err_reason)
-                return ExtractionResult(boundary, start, start, skipped_reason=err_reason)
+                return ExtractionResult(boundary, start, start, skipped_reason=err_reason, model=model_name)
             if err_reason == "reset" or self._generation != gen_before:
-                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已重設")
+                _finish_memory_activity(act_reg, act_id, status="stopped", summary="已重設")
                 self._record_outcome(boundary, "reset")
-                return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="reset")
+                return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="reset", model=model_name)
             if err_reason is not None:
-                self._finish_extract_activity(act_reg, act_id, status="failed", summary=err_reason)
+                _finish_memory_activity(act_reg, act_id, status="failed", summary=err_reason)
                 self._record_outcome(boundary, err_reason)
-                return ExtractionResult(boundary, start, start, skipped_reason=err_reason)
+                return ExtractionResult(boundary, start, start, skipped_reason=err_reason, model=model_name)
 
             done_summary = f"已更新 {len(written_cands)} 則記憶" if written_cands else "無新增記憶"
-            self._finish_extract_activity(act_reg, act_id, status="done", summary=done_summary)
+            _finish_memory_activity(act_reg, act_id, status="done", summary=done_summary)
             self._advance_watermark_if_current(gen_before, end)
             notice = _format_rich_notice(written_cands)
             if notice:
                 self._notices.append(notice)
+            created_tuple, updated_tuple = tuple(created_files), tuple(updated_files)
+            if created_tuple or updated_tuple:
+                self._pending_events.append(ev.MemoryExtracted(
+                    created=created_tuple, updated=updated_tuple, deleted=(),
+                    boundary=boundary, skipped_reason=None, model=model_name,
+                ))
             self._record_outcome(boundary, "")
             return ExtractionResult(
-                boundary=boundary,
-                watermark_before=start,
-                watermark_after=self.watermark,
+                boundary=boundary, watermark_before=start, watermark_after=self.watermark,
                 written_project=tuple(c.filename for c in written_cands),
-                skipped_conflicts=tuple(conflicts),
-                skipped_unsafe=tuple(unsafe),
-                skipped_non_project=tuple(non_project),
-                notice=notice,
+                skipped_conflicts=tuple(conflicts), skipped_unsafe=tuple(unsafe),
+                skipped_non_project=tuple(non_project), notice=notice,
+                created_project=created_tuple, updated_project=updated_tuple, deleted_project=(), model=model_name,
             )
 
     def schedule(
@@ -1286,12 +1216,9 @@ class MemoryExtractor:
         if len(messages) < self.watermark:
             self._generation += 1
             self.watermark = 0
-        if not self.should_extract(messages, boundary):
+        if not self.should_extract(messages, boundary) or (self._in_flight is not None and not self._in_flight.done()):
             return None
-        if self._in_flight is not None and not self._in_flight.done():
-            return None
-        snapshot = list(messages)
-        headers = list(existing_headers)
+        snapshot, headers = list(messages), list(existing_headers)
 
         async def _run() -> ExtractionResult:
             res = await self.extract(
@@ -1299,7 +1226,8 @@ class MemoryExtractor:
                 existing_headers=headers, model_override=model_override, workdir=workdir,
             )
             if res.written_project and callable(on_written):
-                on_written(res)
+                with self.consolidation_context():
+                    on_written(res)
             return res
 
         task = asyncio.ensure_future(_run())
@@ -1307,8 +1235,7 @@ class MemoryExtractor:
         return task
 
     async def aclose(self) -> None:
-        task = self._in_flight
-        self._in_flight = None
+        task, self._in_flight = self._in_flight, None
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -1325,10 +1252,15 @@ async def consolidate_project_store(
     timeout_s: float | None = None,
     workspace_root: Path | None = None,
     today: str | None = None,
+    activity_registry: ActivityRegistry | None = None,
+    trigger: Literal["auto", "manual"] = "manual",
+    on_consolidated: Callable[[ev.MemoryConsolidated], None] | None = None,
 ) -> ConsolidationResult:
     """Run a zero-tool consolidation pass over a project Memory Store to merge duplicates and prune stale notes."""
     if store.scope != "project":
         raise ValueError("consolidate_project_store only accepts project-scope stores")
+    act_reg = activity_registry if activity_registry is not None else _ACTIVE_CONSOLIDATION_REGISTRY.get()
+    event_cb = on_consolidated if on_consolidated is not None else _ACTIVE_CONSOLIDATION_CALLBACK.get()
     if not is_safe_memory_root(store):
         return ConsolidationResult(skipped_reason="unsafe_memory_root")
     if model is None and (pool is None or not pool.is_configured):
@@ -1343,56 +1275,108 @@ async def consolidate_project_store(
     if block_count < 2:
         return ConsolidationResult(skipped_reason="too_few_topics", omitted_topics=omitted_topics)
     reservation: SlotReservation | None = None
+    resolved_model: ModelClient
     if model is None:
         min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
         if pool is not None and hasattr(pool, "dispatch_auxiliary"):
             decision = await pool.dispatch_auxiliary(
-                "memory",
-                deferrable=True,
-                min_context_tokens=min_context_tokens,
-                background=True,
+                "memory", deferrable=True, min_context_tokens=min_context_tokens, background=True,
             )
             if decision is None:
                 return ConsolidationResult(
-                    skipped_reason=_memory_skip_reason(pool, min_context_tokens),
-                    omitted_topics=omitted_topics,
+                    skipped_reason=_memory_skip_reason(pool, min_context_tokens), omitted_topics=omitted_topics,
                 )
-            model = decision.model
-            reservation = decision.reservation
+            resolved_model, reservation = decision.model, decision.reservation
         else:
             return ConsolidationResult(skipped_reason="no_model", omitted_topics=omitted_topics)
+    else:
+        resolved_model = model
 
-    effective_timeout = _resolve_memory_timeout_s(model, timeout_s)
+    model_name = str(getattr(resolved_model, "name", "") or "")
+    effective_timeout = _resolve_memory_timeout_s(resolved_model, timeout_s)
     shared = _shared_with_lead(pool, reservation)
-    try:
-        if reservation is not None:
-            async with reservation.hold(shared_with_lead=shared, background=True):
-                reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
-        else:
-            reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
-    except Exception:  # noqa: BLE001
-        return ConsolidationResult(skipped_reason="model_error", omitted_topics=omitted_topics)
-    finally:
-        if reservation is not None:
-            reservation.release()
+    cancel_event = asyncio.Event()
+    active_llm_task: list[asyncio.Task[str] | None] = [None]
 
-    data = _extract_json(reply)
-    if data is None:
-        return ConsolidationResult(skipped_reason="invalid_response", omitted_topics=omitted_topics)
+    def _cancel_consolidation() -> None:
+        cancel_event.set()
+        child = active_llm_task[0]
+        if child is not None and not child.done():
+            child.cancel()
 
-    result = await asyncio.to_thread(
-        _apply_consolidation_ops, store, data, pre_hashes, rel_by_lower, date_iso
-    )
-    if omitted_topics:
-        return ConsolidationResult(
-            updated=result.updated,
-            deleted=result.deleted,
-            skipped_conflicts=result.skipped_conflicts,
-            skipped_unsafe=result.skipped_unsafe,
-            skipped_reason=result.skipped_reason,
-            omitted_topics=omitted_topics,
+    act_id = _register_memory_activity(act_reg, model=model_name, summary="記憶整合", cancel_fn=_cancel_consolidation)
+    finished = False
+
+    def _finish(status: str, summary: str) -> None:
+        nonlocal finished
+        if not finished:
+            finished = True
+            _finish_memory_activity(act_reg, act_id, status=status, summary=summary)
+
+    async def _invoke_llm() -> tuple[str | None, str]:
+        if cancel_event.is_set():
+            return "cancelled", ""
+        child = asyncio.create_task(
+            asyncio.wait_for(ev.stream_text(resolved_model.stream(prompt_messages, [])), timeout=effective_timeout)
         )
-    return result
+        active_llm_task[0] = child
+        try:
+            return None, await child
+        except asyncio.CancelledError:
+            if cancel_event.is_set():
+                return "cancelled", ""
+            raise
+        except Exception:  # noqa: BLE001
+            return "model_error", ""
+        finally:
+            active_llm_task[0] = None
+
+    try:
+        try:
+            if reservation is not None:
+                async with reservation.hold(shared_with_lead=shared, background=True):
+                    err_reason, reply = await _invoke_llm()
+            else:
+                err_reason, reply = await _invoke_llm()
+        finally:
+            if reservation is not None:
+                reservation.release()
+        if err_reason == "cancelled":
+            _finish("stopped", "已取消")
+            return ConsolidationResult(skipped_reason="cancelled", omitted_topics=omitted_topics, model=model_name)
+        if err_reason is not None:
+            _finish("failed", err_reason)
+            return ConsolidationResult(skipped_reason=err_reason, omitted_topics=omitted_topics, model=model_name)
+        data = _extract_json(reply)
+        if data is None:
+            _finish("failed", "invalid_response")
+            return ConsolidationResult(skipped_reason="invalid_response", omitted_topics=omitted_topics, model=model_name)
+        result = await asyncio.to_thread(_apply_consolidation_ops, store, data, pre_hashes, rel_by_lower, date_iso)
+        final_result = ConsolidationResult(
+            updated=result.updated, deleted=result.deleted, skipped_conflicts=result.skipped_conflicts,
+            skipped_unsafe=result.skipped_unsafe, skipped_reason=result.skipped_reason,
+            omitted_topics=omitted_topics, model=model_name,
+        )
+        mutated = bool(final_result.updated or final_result.deleted)
+        if mutated:
+            parts = ([f"更新 {len(final_result.updated)} 則"] if final_result.updated else []) + (
+                [f"刪除 {len(final_result.deleted)} 則"] if final_result.deleted else []
+            )
+            _finish("done", f"已{'、'.join(parts)}")
+        else:
+            _finish("done", "無需整合")
+        if mutated and callable(event_cb):
+            event_cb(ev.MemoryConsolidated(
+                updated=final_result.updated, deleted=final_result.deleted, trigger=trigger, model=model_name,
+            ))
+        return final_result
+    except asyncio.CancelledError:
+        _finish("stopped", "已取消")
+        raise
+    finally:
+        if not finished:
+            exc = sys.exc_info()[1]
+            _finish("failed", f"{type(exc).__name__}: {exc}"[:80] if exc is not None else "failed")
 
 
 def should_consolidate(
@@ -1453,6 +1437,8 @@ async def maybe_consolidate_project_store(
     model: ModelClient | None = None,
     timeout_s: float | None = None,
     today: str | None = None,
+    activity_registry: ActivityRegistry | None = None,
+    on_consolidated: Callable[[ev.MemoryConsolidated], None] | None = None,
 ) -> ConsolidationResult:
     """Run threshold- and lock-gated background consolidation on a project Memory Store."""
     if str(store.scope) != "project":
@@ -1482,6 +1468,9 @@ async def maybe_consolidate_project_store(
             timeout_s=timeout_s,
             workspace_root=workspace_root,
             today=today,
+            activity_registry=activity_registry,
+            trigger="auto",
+            on_consolidated=on_consolidated,
         )
         if not result.skipped_reason and not result.omitted_topics:
             save_state_ts = now_ts

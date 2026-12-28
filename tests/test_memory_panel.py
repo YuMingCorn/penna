@@ -499,3 +499,54 @@ def test_cmd_memory_interactive_opens_panel_and_wires_real_stores(tmp_path: Path
     res_panel = asyncio.run(cmd_memory(app, "panel"))
     assert res_panel is not None and not res_panel.error
     assert len(captured) == 2
+
+
+def test_memory_panel_surfaces_missing_indexed_files_explicitly() -> None:
+    missing_files: list[tuple[str, str]] = [("project", "topic_03.md")]
+
+    def _snap() -> MemorySnapshot:
+        return _sample_snapshot(
+            entries=(
+                MemoryEntry(scope="project", rel="arch.md", name="Architecture", type="project", integrity="ok"),
+            ),
+            missing=tuple(missing_files),
+        )
+
+    def _rehash() -> tuple[bool, str]:
+        missing_files.clear()
+        return True, "已重建雜湊（共 1 個檔案）"
+
+    panel = MemoryPanel(_snap, on_verify=_snap, on_rehash=_rehash, on_delete=lambda _e: True)
+    rendered = _plain(panel.render(100, 18))
+
+    # Missing indexed file is surfaced explicitly in the list with red 遺失 status matching footer count.
+    assert "topic_03.md" in rendered
+    assert "遺失" in rendered
+    assert any(e.rel == "topic_03.md" and e.integrity == "missing" for e in panel.entries)
+
+    # Focus the missing row: [刪除] is omitted, only [預覽] is available.
+    panel.handle("down")
+    selected = panel.selected_entry()
+    assert selected is not None and selected.rel == "topic_03.md"
+    assert [b.id for b in panel._entry_buttons()] == ["preview"]
+
+    # Preview explains the missing indexed file and guides user to [重建雜湊].
+    panel.handle("enter")
+    assert panel.preview_open
+    preview_txt = _plain(panel.render(100, 18))
+    assert "已從磁碟遺失" in preview_txt
+    assert "[重建雜湊]" in preview_txt
+    assert panel._toolbar_buttons() == ()
+
+    # Esc back to list, run verify -> banner matches visible missing row count (遺失 1).
+    panel.handle("escape")
+    _trigger_toolbar_action(panel, "verify")
+    verify_txt = _plain(panel.render(100, 18))
+    assert "遺失 1" in verify_txt
+    assert "topic_03.md" in verify_txt
+
+    # After rehash clears missing manifest entries, synthetic missing row disappears cleanly.
+    _trigger_toolbar_action(panel, "rehash")
+    after_rehash = _plain(panel.render(100, 18))
+    assert "topic_03.md" not in after_rehash
+    assert all(e.integrity != "missing" for e in panel.entries)

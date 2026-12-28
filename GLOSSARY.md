@@ -69,7 +69,7 @@ A detached shell process running outside the active turn and managed separately 
 _Avoid_: Background task, subagent task, foreground command
 
 **Background Activity**:
-An observable non-foreground operation surfaced in the status bar, tracked live in the **Live Task Dock** for long-lived work (**Background Subagent** and **Background Shell Job**) with a 5-second post-teardown retention window and direct unmount with zero blank height-hold padding, and inspectable in the on-demand **History Inspector** alongside transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
+An observable non-foreground operation surfaced in the status bar, tracked live in the **Live Task Dock** for long-lived work (**Background Subagent** and **Background Shell Job**) with a 5-second post-teardown retention window and direct unmount with zero blank height-hold padding, and inspectable in the on-demand **History Inspector** alongside transient system work (**Memory Recall**, **Memory Extraction**, **Memory Consolidation**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
 _Avoid_: Hidden job, silent worker, unnamed process
 
 **Permission Queue**:
@@ -269,15 +269,15 @@ A store-local SHA-256 manifest that records expected digests for every topic fil
 _Avoid_: Content cache
 
 **Memory Recall**:
-The mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification, adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix**.
-_Avoid_: Auto memory, memory summary, context dump
+The harness-driven mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification—adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix** or adding a model tool—and displays a compact inline status when entries are selected.
+_Avoid_: Memory tool, auto memory, memory summary, context dump
 
 **Memory Extraction**:
-An automated zero-tool background distillation pass that captures durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, and yielding mid-conversation batches on single-slot endpoints while preserving idle compaction and clean-exit capture.
+An automated zero-tool **Background Activity** that distills durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, yielding mid-conversation batches on single-slot endpoints while preserving idle compaction and clean-exit capture, and surfacing a concise status only when entries change.
 _Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
 
 **Memory Consolidation**:
-A manual or threshold-gated zero-tool maintenance pass over a **Memory Store** that uses deterministic disk-path, age, and index integrity checks to merge overlapping topic notes, resolve contradictions toward verified truth or newer decisions, and prune stale entries within index budget.
+A manual or threshold-gated zero-tool **Background Activity** over a **Memory Store** that uses deterministic disk-path, age, and index integrity checks to merge overlapping topic notes, resolve contradictions toward verified truth or newer decisions, and prune stale entries within index budget, surfacing a concise status only when entries change.
 _Avoid_: Blind overwrite, live prompt rewrite, auto dream
 
 ### Verification and benchmarking

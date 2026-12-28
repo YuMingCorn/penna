@@ -55,6 +55,37 @@ class JsonOutput:
             payload["error"] = err_msg
         self._emit(payload)
 
+    def _serialize_event(self, e: ev.Event) -> dict[str, object]:
+        if isinstance(e, ev.MemorySelected):
+            return {
+                "type": e.type,
+                "agent": e.agent,
+                "memories": [dict(m) for m in e.memories],
+                "candidates": e.candidates,
+                "method": e.method,
+            }
+        if isinstance(e, ev.MemoryExtracted):
+            return {
+                "type": e.type,
+                "agent": e.agent,
+                "created": list(e.created),
+                "updated": list(e.updated),
+                "deleted": list(e.deleted),
+                "boundary": e.boundary,
+                "skipped_reason": e.skipped_reason,
+                "model": e.model,
+            }
+        if isinstance(e, ev.MemoryConsolidated):
+            return {
+                "type": e.type,
+                "agent": e.agent,
+                "updated": list(e.updated),
+                "deleted": list(e.deleted),
+                "trigger": e.trigger,
+                "model": e.model,
+            }
+        return e.to_dict()
+
     def _emit(self, data: dict) -> None:
         self.write(json.dumps(data, ensure_ascii=False, default=str))
 
@@ -63,7 +94,7 @@ class JsonOutput:
             if isinstance(e, ev.Done) and self.defer_done:
                 self._pending_done = e
             else:
-                self._emit(e.to_dict())
+                self._emit(self._serialize_event(e))
             return
         if isinstance(e, ev.Error):
             if e.message:

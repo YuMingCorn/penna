@@ -37,6 +37,7 @@ from penna.utils.attachments import (
 from penna.web.projection import (
     attachment_url,
     cap_payload_text,
+    is_display_subagent_row,
     match_checkpoint_for_turn,
     project_messages_for_web,
     serialize_agent_row,
@@ -50,6 +51,7 @@ from penna.web.security import (
 )
 from penna.web.slash import (
     expand_web_skills,
+    format_compact_slash_result,
     format_skills_markdown,
     serialize_project_skills,
     serialize_slash_commands,
@@ -678,6 +680,31 @@ def broadcast_runtime_event(
     event: ev.Event,
 ) -> None:
     """Translate a typed runtime Event into a bounded WebSocket broadcast frame."""
+    if getattr(event, "agent", "lead") != "lead" and isinstance(
+        event,
+        (
+            ev.ThinkingDelta,
+            ev.TextDelta,
+            ev.ToolCallStart,
+            ev.ToolCallArgsDelta,
+            ev.ToolCall,
+            ev.ToolResult,
+            ev.ToolProgress,
+            ev.TurnStart,
+            ev.TurnEnd,
+            ev.StreamRestart,
+            ev.MemorySelected,
+            ev.MemoryExtracted,
+            ev.MemoryConsolidated,
+            ev.CompactionStarted,
+            ev.CompactionDone,
+            ev.SidecarStarted,
+            ev.SidecarReady,
+            ev.SidecarFailed,
+            ev.SidecarWaiting,
+        ),
+    ):
+        return
     pid = managed.project_id
     sid = managed.session_id
     base: dict[str, object] = {
@@ -753,7 +780,11 @@ def broadcast_runtime_event(
     elif isinstance(event, ev.Error):
         hub.broadcast("turn_error", {**base, "message": event.message}, droppable=False)
     elif isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
-        rows = [serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)]
+        rows = [
+            serialize_agent_row(r)
+            for r in managed.agent.services.agent_registry.snapshot(pause_eviction=True)
+            if is_display_subagent_row(r)
+        ]
         hub.broadcast("subagents_updated", {**base, "subagents": rows}, droppable=False)
     elif isinstance(event, ev.TaskChanged):
         tasks = _serialize_session_tasks(managed)
@@ -765,6 +796,114 @@ def broadcast_runtime_event(
                 "subject": event.subject,
                 "status": event.status,
                 "tasks": tasks,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.MemorySelected):
+        if not event.memories:
+            return
+        hub.broadcast(
+            "memory_selected",
+            {
+                **base,
+                "memories": [dict(m) for m in event.memories],
+                "candidates": event.candidates,
+                "method": event.method,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.MemoryExtracted):
+        if not (event.created or event.updated or event.deleted):
+            return
+        hub.broadcast(
+            "memory_extracted",
+            {
+                **base,
+                "created": list(event.created),
+                "updated": list(event.updated),
+                "deleted": list(event.deleted),
+                "boundary": event.boundary,
+                "model": event.model,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.MemoryConsolidated):
+        if not (event.updated or event.deleted):
+            return
+        hub.broadcast(
+            "memory_consolidated",
+            {
+                **base,
+                "updated": list(event.updated),
+                "deleted": list(event.deleted),
+                "trigger": event.trigger,
+                "model": event.model,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.CompactionStarted):
+        hub.broadcast(
+            "compaction_started",
+            {
+                **base,
+                "tokensBefore": event.tokens_before,
+                "reason": event.reason,
+                "stage": event.kind,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.CompactionDone):
+        hub.broadcast(
+            "compaction_done",
+            {
+                **base,
+                "tokensBefore": event.tokens_before,
+                "tokensAfter": event.tokens_after,
+                "stage": event.kind,
+                "detail": event.detail,
+                "applied": event.tokens_after < event.tokens_before,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.SidecarStarted):
+        hub.broadcast(
+            "sidecar_status",
+            {
+                **base,
+                "status": "started",
+                "tokensBefore": event.tokens_before,
+                "snapshot": event.snapshot,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.SidecarReady):
+        hub.broadcast(
+            "sidecar_status",
+            {
+                **base,
+                "status": "ready",
+                "snapshot": event.snapshot,
+                "seconds": round(event.seconds, 2),
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.SidecarFailed):
+        hub.broadcast(
+            "sidecar_status",
+            {
+                **base,
+                "status": "failed",
+                "error": event.error,
+            },
+            droppable=False,
+        )
+    elif isinstance(event, ev.SidecarWaiting):
+        hub.broadcast(
+            "sidecar_status",
+            {
+                **base,
+                "status": "waiting",
+                "tokensBefore": event.tokens_before,
             },
             droppable=False,
         )
@@ -963,6 +1102,19 @@ class SessionTurnMixin:
                     if session.persist:
                         session.reload_from_disk()
                     async for event in compact_now(managed.agent, extra=args.strip()):
+                        if isinstance(
+                            event,
+                            (
+                                ev.CompactionStarted,
+                                ev.CompactionDone,
+                                ev.SidecarStarted,
+                                ev.SidecarReady,
+                                ev.SidecarFailed,
+                                ev.SidecarWaiting,
+                                ev.MemoryExtracted,
+                            ),
+                        ):
+                            broadcast_runtime_event(self.hub, managed, event)
                         if isinstance(event, ev.Notice) and event.text:
                             notices.append(event.text)
                         elif isinstance(event, ev.Error) and event.message:
@@ -997,26 +1149,7 @@ class SessionTurnMixin:
                     },
                     droppable=False,
                 )
-            lines: list[str] = []
-            if done_event is not None:
-                lines.append(
-                    f"已完成脈絡壓縮（{done_event.kind}）：約 `{done_event.tokens_before:,}` → `{done_event.tokens_after:,}` tokens。"
-                )
-                if done_event.detail:
-                    lines.append(done_event.detail)
-            lines.extend(notices)
-            if errors:
-                lines.extend(f"錯誤：{msg}" for msg in errors)
-            notice_text = "\n".join(notices) if notices else (done_event.detail if done_event is not None else "")
-            md = "\n\n".join(lines) if lines else "脈絡壓縮已完成。"
-            return {
-                "ok": not errors,
-                "command": "/compact",
-                "title": "脈絡壓縮",
-                "markdown": md,
-                "notice": notice_text,
-                "refreshSession": True,
-            }
+            return format_compact_slash_result(done_event, notices, errors)
 
         raise ValueError(f"Unsupported server slash command: {cmd!r}")
 
