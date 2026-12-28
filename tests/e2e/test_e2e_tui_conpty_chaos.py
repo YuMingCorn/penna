@@ -227,7 +227,7 @@ def test_tui_plugins_panel_4_tab_navigation_and_esc_close(
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
             term.wait_for("[Installed]", 15)
-            term.wait_for("[檢視] [停用] [授權] [移除]", 10)
+            term.wait_for("[檢視] [停用] [授權] [更新] [移除]", 10)
             assert locate(term, "navpack") is not None, term.dump()
 
             # Move focus from body -> toolbar -> tabs via pure D-pad
@@ -267,7 +267,7 @@ def test_tui_plugins_panel_trust_toggle_and_detail_navigation(tmp_path: Path, ac
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
-            strip = "[檢視] [停用] [授權] [移除]"
+            strip = "[檢視] [停用] [授權] [更新] [移除]"
             term.wait_for(strip, 15)
             term.wait_stable(0.3)
 

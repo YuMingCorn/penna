@@ -542,20 +542,19 @@ def _check_base_inflation(
     overflow: bool,
     nine: bool,
 ) -> bool:
-    """Return True when the base compacted conversation (no rehydration) inflates >= original tokens."""
+    """Return True when the summary header alone inflates >= original conversation tokens."""
     before_msgs = estimate_tokens(agent.scope.session.messages)
     sanitized_tail = _sanitize_tail(agent, tail)
     base_header = _recovery_header(
         agent, summary, originals, sanitized_tail, cut, prompt, cfg,
         overflow=overflow, nine=nine, rehydrated="",
     )
-    raw_base = header_then_tail(base_header, sanitized_tail)
-    raw_tokens = estimate_tokens(raw_base)
-    if before_msgs > 0 and raw_tokens >= before_msgs:
+    header_tokens = estimate_tokens([base_header])
+    if before_msgs > 0 and header_tokens >= before_msgs:
         return True
     if not overflow and before > 0:
         sys_tokens = estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
-        if sys_tokens + raw_tokens >= before:
+        if sys_tokens + header_tokens >= before:
             return True
     return False
 
