@@ -69,6 +69,17 @@ CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 
 - **Startup and audit probes.** `scripts/startup_probe.py` enforces cold-start module and memory budgets. `scripts/harness_audit.py` checks H1 through H8 invariants across WAL, trace, TUI quiescence, render caches, CI, lazy barrels, and cross-OS behavior.
 - **Property and proof suites.** Hypothesis suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) test permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, Web UI protocols, and settings.
 
+## Run live pre-release dogfooding
+
+Reusable, self-contained dogfooding scripts live under `scripts/dogfood/` and exercise real `penna web`, PTY/ConPTY TUI, `penna -p`, and `ModelPool` flows against loopback OpenAI SSE servers without mocks. See [scripts/dogfood/README.md](../scripts/dogfood/README.md) for prerequisites and `--out-dir` options.
+
+```bash
+uv run python scripts/dogfood/exam_stress.py      # Deterministic 5-scenario stress harness
+uv run python scripts/dogfood/dogfood_web.py      # Live Playwright Web Studio E2E (requires browser extra)
+uv run python scripts/dogfood/dogfood_tui.py      # Live PTY/ConPTY TUI, CLI, overflow & Tier-1 routing
+uv run python scripts/dogfood/ui_previews.py      # Standalone Web + 2x TUI visual preview gallery
+```
+
 ## Run live benchmarks
 
 Run the deterministic benchmark suite against any local OpenAI-compatible server. See [the benchmark guide](../benchmarks/README.md) for all six tracks, Harbor presets, and three-tier ephemeral dependencies.

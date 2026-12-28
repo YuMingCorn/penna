@@ -45,9 +45,8 @@ from penna.cli.input_layer import Choice
 from penna.cli.render import Renderer as EventRenderer
 from penna.cli.render import render_approval_preview, status_line
 from penna.cli.screen import FullScreen
-from penna.cli.theme import set_theme
-from penna.runtime import events as ev
-from penna.runtime.agent_registry import DONE, MAIN, RUNNING, AgentRow
+from penna.utils import events as ev
+from penna.runtime.subagent.registry import DONE, MAIN, RUNNING, AgentRow
 
 # ---------------------------------------------------------------------------
 # Constants & Dark Terminal Palette
@@ -979,7 +978,6 @@ SCENES_BY_NAME: dict[str, SceneSpec] = {spec.name: spec for spec in SCENES}
 
 
 async def capture_scene(spec: SceneSpec, width: int) -> CapturedFrame:
-    set_theme("nebula")
     prev_kitty = os.environ.get("PENNA_KITTY_KEYS")
     os.environ["PENNA_KITTY_KEYS"] = "0"
     height = spec.height

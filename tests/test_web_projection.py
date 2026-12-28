@@ -236,6 +236,39 @@ def test_project_messages_for_web_status_notes_and_wal_preservation() -> None:
     assert raw_messages[3]["content"] == CUT_OFF_NOTE
 
 
+def test_project_messages_for_web_projects_wal_thinking_fallback() -> None:
+    raw_messages: list[dict[str, object]] = [
+        {"role": "user", "content": "check this"},
+        {"role": "assistant", "content": "done", "_thinking": "Let me check..."},
+        {
+            "role": "assistant",
+            "content": "both",
+            "reasoning_content": "primary reasoning",
+            "_thinking": "fallback thinking",
+        },
+        {
+            "role": "assistant",
+            "content": "empty primary",
+            "reasoning_content": "",
+            "_thinking": "from wal",
+        },
+        {
+            "role": "assistant",
+            "content": "list thinking",
+            "_thinking": ["step 1 ", {"type": "text", "text": "step 2"}],
+        },
+        {"role": "assistant", "content": "no thinking", "_thinking": ""},
+    ]
+    projected = project_messages_for_web("s_think", raw_messages)
+
+    assert projected[1]["thinking"] == "Let me check..."
+    assert projected[1]["thinkingTruncated"] is False
+    assert projected[2]["thinking"] == "primary reasoning"
+    assert projected[3]["thinking"] == "from wal"
+    assert projected[4]["thinking"] == "step 1 step 2"
+    assert "thinking" not in projected[5]
+
+
 class _RecordingHub(WsHub):
     def __init__(self) -> None:
         super().__init__()
