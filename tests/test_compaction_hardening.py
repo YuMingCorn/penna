@@ -299,10 +299,11 @@ def test_sub44_low_yield_or_above_75pct_clear_escalates_immediately_to_summary(t
     """When clear_outputs would save < min_reclaim (or leave >= 75% of window), skip clearing (no KV thrash)
     and escalate to LLMSummarizer in the SAME compaction cycle."""
     window = 64_000
-    # clear_at = 40_320, summarize_at = 47_600, clear_at_least = 6_400, 75% window = 48_000
+    # usable=56_000 -> clear_at=30_800 (0.55), summarize_at=47_600 (0.85),
+    # clear_at_least=min(max(16_000, 6_400), 30_800 // 3)=10_266, 75% window=48_000
     cfg = CompactionConfig.for_window(window, strategy="sync")
     assert cfg.clear_at < cfg.summarize_at
-    assert cfg.clear_at_least == max(4_000, window // 10)
+    assert cfg.clear_at_least == min(max(16_000, window // 10), max(1, cfg.clear_at // 3))
 
     # Case A: Low-yield clear (< min_reclaim=6_400). One tiny clearable old tool output (~300 tokens)
     # while bulk of 42_000 tokens is in assistant narrative (not clearable by Layer-1).
@@ -333,10 +334,10 @@ def test_sub44_low_yield_or_above_75pct_clear_escalates_immediately_to_summary(t
     assert calls_a == 1
 
     # Case B: Post-clear tokens stay >= 75% of window even when reclaimed >= min_reclaim.
-    # Window=128_000 -> usable=120_000 -> default clear_at=86_400, summarize_at=102_000,
-    # clear_at_least=12_800, 75% window = 96_000!
-    # With clear_ratio=0.72, summary_ratio=0.95 -> summarize_at=114_000.
-    # Build before ~ 111_000 with ~13_500 clearable old tool output -> est_post_clear ~ 97_500 >= 96_000 (75% window)!
+    # Window=128_000 -> usable=120_000 -> default clear_at=66_000 (0.55), summarize_at=102_000 (0.85),
+    # clear_at_least=16_000, 75% window = 96_000.
+    # With summary_ratio=0.95 -> summarize_at=114_000.
+    # Build before ~ 112_700 with ~16_250 clearable old tool output -> est_post_clear ~ 96_450 >= 96_000 (75% window)!
     async def _run_above_75() -> tuple[list[ev.Event], int]:
         w_b = 128_000
         cfg_b = CompactionConfig.for_window(w_b, summary_ratio=0.95, strategy="sync")
@@ -344,8 +345,8 @@ def test_sub44_low_yield_or_above_75pct_clear_escalates_immediately_to_summary(t
         agent = make_agent(tmp_path, model, compaction=cfg_b, session=Session.create(tmp_path, persist=False))
         agent.scope.session.messages = [
             {"role": "user", "content": "Run full verification."},
-            *_tool_round("old_big", "Bash", {"command": "pytest"}, "output token " * 4_200),  # ~13,650 tokens (>= 12,800)
-            {"role": "assistant", "content": "Huge reasoning " + ("omega theta sigma kappa " * 16_100)},  # ~96,600 tokens
+            *_tool_round("old_big", "Bash", {"command": "pytest"}, "output token " * 5_000),  # ~16,250 tokens (>= 16,000)
+            {"role": "assistant", "content": "Huge reasoning " + ("omega theta sigma kappa " * 15_950)},  # ~95,700 tokens
             *_tool_round("recent2", "Read", {"file_path": "b.py"}, "1\tx = 1\n"),
             *_tool_round("recent3", "Read", {"file_path": "c.py"}, "1\ty = 2\n"),
             *_tool_round("recent4", "Read", {"file_path": "d.py"}, "1\tz = 3\n"),
@@ -509,8 +510,15 @@ def test_inflated_summary_trips_compaction_health_breaker_after_three_failures(t
             tokens.next_compact_at = 0
             events = [e async for e in compact_context(agent, tokens, "Fix bug")]
             runs.append(events)
-            # Inflated summary must NEVER replace the conversation
-            assert agent.scope.session.messages == original_msgs, f"Inflated summary accepted on attempt {attempt + 1}"
+            # Inflated summary must NEVER be swapped into the conversation
+            assert all(
+                inflated not in str(m.get("content") or "")
+                for m in agent.scope.session.messages
+            ), f"Inflated summary accepted on attempt {attempt + 1}"
+            assert all(
+                "VERBOSE SUMMARY BLOAT" not in str(m.get("content") or "")
+                for m in agent.scope.session.messages
+            ), f"Inflated summary text leaked on attempt {attempt + 1}"
         return runs
 
     runs = asyncio.run(_run())
@@ -518,6 +526,11 @@ def test_inflated_summary_trips_compaction_health_breaker_after_three_failures(t
     assert tokens.summary_failures == 3
     assert tokens.auto_compact_disabled is True
     assert model.calls == 3, f"4th attempt must be skipped by disabled auto-compact, got {model.calls}"
+    # 1st attempt falls back to truncation + Context Pointers rather than accepting bloated summary
+    done_run1 = [e for e in runs[0] if isinstance(e, ev.CompactionDone)]
+    assert len(done_run1) == 1
+    assert done_run1[0].tokens_after < done_run1[0].tokens_before
+    assert "Context Pointer" in done_run1[0].detail
     # 3rd attempt emits the disablement Notice
     notices_run3 = [e.text for e in runs[2] if isinstance(e, ev.Notice)]
     assert any("連續失敗 3 次" in n and "暫停自動壓縮" in n for n in notices_run3), notices_run3
@@ -536,7 +549,7 @@ def test_precompute_config_has_clear_at_below_summarize_at() -> None:
     assert pre_cfg.clear_at < pre_cfg.summarize_at
     assert pre_cfg.clear_at == sync_cfg.clear_at
     assert pre_cfg.summarize_at == sync_cfg.summarize_at
-    assert pre_cfg.clear_at_least == max(4_000, 128_000 // 10)
+    assert pre_cfg.clear_at_least == max(16_000, 128_000 // 10)
 
     # Also holds when swap_cap lowers summarize_at below the uncapped clear_at
     capped = CompactionConfig.for_window(128_000, strategy="precompute", swap_cap=40_000)

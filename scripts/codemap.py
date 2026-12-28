@@ -262,6 +262,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Tool-output clearing with Context Pointers, background sharded Sidecar summary, LLM summarizer, read-only /recap",
         (
             "runtime/core/compaction.py",
+            "runtime/core/compaction_sidecar.py",
             "context/compact.py",
             "context/compact_clearing.py",
             "context/compact_incremental.py",

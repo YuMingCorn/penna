@@ -332,7 +332,7 @@ class CompactionConfig:
                 clear_at = min(summarize_at - 1, max(1, int(summarize_at * (eff_clear / eff_summary))))
             precompute_at = max(1, int(summarize_at * eff_precompute))
         eff_window = context_tokens if context_tokens > 0 else int_constant("DEFAULT_CONTEXT_WINDOW")
-        raw_min_reclaim = max(4_000, eff_window // 10)
+        raw_min_reclaim = max(int_constant("COMPACT_CLEAR_MIN_TOKENS"), eff_window // 10)
         clear_at_least = min(raw_min_reclaim, max(1, clear_at // 3)) if clear_at > 0 else raw_min_reclaim
         return cls(clear_at=clear_at, summarize_at=summarize_at, clear_at_least=clear_at_least,
                    policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens,

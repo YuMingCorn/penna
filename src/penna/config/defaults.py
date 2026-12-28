@@ -77,7 +77,7 @@ def _c(name: str, default: int | float, minimum: int | float, maximum: int | flo
 _ENTRIES: tuple[Constant, ...] = (
     # Context & compaction
     _c("DEFAULT_CONTEXT_WINDOW", 256_000, 1_024, 100_000_000, "context", "模型沒有回報視窗大小時假設的上下文視窗（token）", True),
-    _c("COMPACT_SOFT_RATIO", 0.72, 0.05, 1.0, "context", "上下文用量達此比例就清掉舊的工具輸出（視窗先扣掉預留的輸出 token；precompute 策略下不單獨執行）", True),
+    _c("COMPACT_SOFT_RATIO", 0.55, 0.05, 1.0, "context", "上下文用量達此比例就清掉舊的工具輸出（視窗先扣掉預留的輸出 token）", True),
     _c("COMPACT_HARD_RATIO", 0.85, 0.05, 1.0, "context", "上下文用量達此比例就做摘要壓縮（視窗先扣掉預留的輸出 token）", True),
     _c("COMPACT_RESERVE_OUTPUT_TOKENS", 8_000, 0, 1_000_000, "context", "算壓縮門檻時，視窗裡預留給模型輸出的 token", True),
     _c("COMPACT_MIN_REDUCTION_RATIO", 0.12, 0.0, 0.9, "context", "一次壓縮至少要省下的比例，否則視為沒有效果"),
@@ -91,8 +91,9 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("COMPACT_COOLDOWN_FLOOR_TOKENS", 2_000, 0, 10_000_000, "context", "壓縮後再次壓縮前，至少要再增加的 token"),
     _c("COMPACT_COOLDOWN_DIVISOR", 10, 1, 1_000, "context", "壓縮後冷卻量＝門檻除以此數（與上一項取大者）"),
     _c("COMPACT_IMAGE_TOKEN_ESTIMATE", 1_024, 1, 1_000_000, "context", "每張圖片估算的 token 數"),
-    _c("COMPACT_PRECOMPUTE_RATIO", 0.8, 0.05, 1.0, "context", "precompute 策略：用量到換手點的此比例就在背景開始寫摘要", True),
+    _c("COMPACT_PRECOMPUTE_RATIO", 0.82, 0.05, 1.0, "context", "precompute 策略：用量到換手點的此比例就在背景開始寫摘要", True),
     # Advanced compaction tuning (precompute)
+    _c("COMPACT_CLEAR_MIN_TOKENS", 16_000, 0, 1_000_000, "compaction", "批次清除舊工具輸出時，至少要回收的 token 下限，避免頻繁破壞前綴快取"),
     _c("COMPACT_SWAP_CAP_TOKENS", 0, 0, 10_000_000, "compaction", "預壓縮換手點的 token 上限（0 為不封頂，改依比例決定）", True),
     _c("COMPACT_SHARD_MIN_TOKENS", 100_000, 1_000, 10_000_000, "compaction", "對話達此 token 數才分三段同時寫摘要，否則一次寫完", True),
     _c("COMPACT_USER_MESSAGES_BUDGET", 8_000, 0, 1_000_000, "compaction", "摘要中保留使用者原文訊息的 token 上限", True),

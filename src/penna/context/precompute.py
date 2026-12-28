@@ -3,8 +3,11 @@
 The pieces here are mostly pure functions so they are easy to test:
 - Sidecar: one background attempt (a state machine: pending -> ready | failed | discarded; every move goes through
   Sidecar._move).
-- snapshot_boundary, prefix_hash: where the Summary stops, and a check that the messages before it did not change.
-- run_shards: write the nine-section Summary (three staggered requests that share one cached prefix, or one request).
+- SidecarCircuitBreaker: per-prefix-span failure breaker (2 consecutive failures -> 5-turn cooldown).
+- snapshot_boundary, prefix_hash, prefix_span_key: where the Summary stops and checks that covered messages held.
+- dynamic_sidecar_timeout_s: per-attempt timeout budget clamp(base + input_tokens / rate * 2.5, 60, 240).
+- run_shards: incremental Anchor + Masked Delta Sidecar (capped at 36k input tokens), with single-call Cache-Safe
+  Forking reserved for small first-pass deltas below threshold.
 - carry-forward of section 6 ("All user messages") from the previous Recovery Header to the next one.
 """
 
@@ -17,7 +20,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,10 +29,10 @@ from penna.config.defaults import int_constant
 from penna.context.compact import (
     ALL_USER_MESSAGES_TAG,
     RECOVERY_HEADER_END,
-    SHARD_SECTIONS,
     SUMMARY_SECTIONS,
     USER_MESSAGE_TAG,
     CompactionConfig,
+    clear_old_tool_outputs,
     estimate_text,
     estimate_tokens,
     externalize_tool_call_inputs,
@@ -37,9 +40,12 @@ from penna.context.compact import (
     join_instruction,
     precompute_instruction,
     read_summary_reply,
-    shard_instruction,
     shrink_for_summary,
     text_quarters,
+)
+from penna.context.compact_incremental import (
+    incremental_summary_instruction,
+    split_anchored_summary,
 )
 from penna.utils.attachments import extract_text_from_content
 from penna.utils.redact import redact
@@ -53,9 +59,91 @@ class SummaryModel(Protocol):
 
 
 UsageFn = Callable[[int, int, int], None]
+TimeoutForTokensFn = Callable[[int], float]
 SHORTENED_NOTE = "[shortened; the full message is in the Transcript]"
 USER_MESSAGES_REBUILT_NOTE = "摘要沒有照格式列出使用者訊息，已改由程式把先前與這段期間的使用者訊息照原文補進去"
 MIN_SNAPSHOT_MESSAGES = 2   # fewer messages than this before the Snapshot: nothing worth summarizing
+SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS = 36_000
+SIDECAR_TIMEOUT_BASE_S = 30.0
+SIDECAR_TIMEOUT_RATE_TPS = 500.0
+SIDECAR_TIMEOUT_MIN_S = 60.0
+SIDECAR_TIMEOUT_MAX_S = 240.0
+SIDECAR_BREAKER_FAILURE_THRESHOLD = 2
+SIDECAR_BREAKER_COOLDOWN_TURNS = 5
+
+
+def dynamic_sidecar_timeout_s(
+    input_tokens: int,
+    *,
+    base_s: float = SIDECAR_TIMEOUT_BASE_S,
+    rate_tps: float = SIDECAR_TIMEOUT_RATE_TPS,
+    min_s: float = SIDECAR_TIMEOUT_MIN_S,
+    max_s: float = SIDECAR_TIMEOUT_MAX_S,
+) -> float:
+    """Per-attempt Sidecar timeout budget: clamp(base + input_tokens / rate * 2.5, 60, 240)."""
+    eff_tokens = max(0, input_tokens)
+    eff_rate = rate_tps if rate_tps > 0 else SIDECAR_TIMEOUT_RATE_TPS
+    raw = base_s + (eff_tokens / eff_rate) * 2.5
+    return max(min_s, min(max_s, raw))
+
+
+@dataclass
+class SidecarCircuitBreaker:
+    """Per-prefix-span circuit breaker for background Sidecar attempts.
+
+    Two consecutive failures trip a 5-turn cooldown for the current prefix span;
+    advancing to a different prefix span or recording a success resets the breaker.
+    """
+
+    failure_threshold: int = SIDECAR_BREAKER_FAILURE_THRESHOLD
+    cooldown_turns: int = SIDECAR_BREAKER_COOLDOWN_TURNS
+    prefix_span_key: str = ""
+    consecutive_failures: int = 0
+    cooldown_remaining: int = 0
+    last_error: str = ""
+
+    @property
+    def is_open(self) -> bool:
+        return self.cooldown_remaining > 0
+
+    def allow(self, prefix_span_key: str) -> bool:
+        """Return True if a background Sidecar may start for `prefix_span_key`."""
+        if prefix_span_key != self.prefix_span_key:
+            self.reset(prefix_span_key)
+            return True
+        return not self.is_open
+
+    def record_failure(self, prefix_span_key: str, error: str = "") -> bool:
+        """Record a Sidecar failure for `prefix_span_key`. Returns True when the breaker trips."""
+        if prefix_span_key != self.prefix_span_key:
+            self.reset(prefix_span_key)
+        self.last_error = error
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= self.failure_threshold:
+            self.cooldown_remaining = self.cooldown_turns
+            return True
+        return False
+
+    def record_success(self, prefix_span_key: str = "") -> None:
+        """Reset failure and cooldown state after a healthy Sidecar completion."""
+        if not prefix_span_key or prefix_span_key == self.prefix_span_key:
+            self.reset(prefix_span_key or self.prefix_span_key)
+
+    def advance_turn(self, prefix_span_key: str | None = None) -> None:
+        """Tick down one turn of cooldown while staying on the same prefix span."""
+        if prefix_span_key is not None and prefix_span_key != self.prefix_span_key:
+            self.reset(prefix_span_key)
+            return
+        if self.cooldown_remaining > 0:
+            self.cooldown_remaining -= 1
+            if self.cooldown_remaining == 0:
+                self.consecutive_failures = 0
+
+    def reset(self, prefix_span_key: str = "") -> None:
+        self.prefix_span_key = prefix_span_key
+        self.consecutive_failures = 0
+        self.cooldown_remaining = 0
+        self.last_error = ""
 
 
 # ---- the Sidecar: one state machine, every transition in one place ---------------------------------------------------
@@ -234,6 +322,16 @@ def prefix_hash(messages: list[dict[str, Any]], end: int) -> str:
 
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def prefix_span_key(messages: Sequence[Mapping[str, object]], system_hash: str) -> str:
+    """Stable key identifying the current compaction prefix span (anchor message + system prompt).
+
+    Stays constant as new turns append to the conversation so consecutive Sidecar failures
+    accumulate and trip the cooldown, and changes automatically after compaction, swap, or rewind.
+    """
+    anchor = prefix_hash([dict(m) for m in messages[:1]], 1) if messages else ""
+    return text_hash(f"{system_hash}:{anchor}")
 
 
 # ---- the shard requests ----------------------------------------------------------------------------------------------
@@ -486,44 +584,109 @@ def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> l
     return None
 
 
-async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]], wanted: tuple[int, ...],
-                 on_usage: UsageFn | None, started: asyncio.Event | None,
-                 *, sampling: object | None = None) -> dict[int, str]:
-    """One shard, with one retry: a tool call, an empty or unparsable reply, or a request error counts as a failure."""
-    why = ""
-    try:
-        for _ in range(2):
-            try:
-                text, why = await read_summary_reply(model, request, tools, on_usage,
-                                                     started.set if started is not None else None,
-                                                     sampling=sampling)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:   # any request error: retry once
-                why = f"{type(exc).__name__}: {exc}"
-                continue
-            if not why:
-                sections = split_sections(text, wanted)
-                if sections is not None:
-                    return sections
-                why = "the reply did not contain its section headings"
-            else:
-                if is_cut_reason(why):   # the same request would be cut at the same place: do not send it again
-                    break
-        raise ShardFailed(why)
-    finally:
-        if started is not None:
-            started.set()   # whatever happened, never leave the next shards waiting for this one
+def _mask_delta_messages(
+    delta_messages: Sequence[Mapping[str, object]],
+    *,
+    keep_tool_results: int,
+    path_for: Callable[..., str] | None = None,
+) -> list[dict[str, object]]:
+    """Copy and mask oversized/old tool payloads in a Sidecar delta without mutating caller messages."""
+    masked = [dict(m) for m in delta_messages]
+    if not masked:
+        return []
+    masked, _ = externalize_tool_call_inputs(masked, failed_only=True)
+    clear_old_tool_outputs(masked, keep_tool_results, path_for, protect=())
+    return masked
 
 
-async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]],
-                  on_usage: UsageFn | None, *, sampling: object | None = None) -> str:
+def _build_incremental_sidecar_request(
+    main_messages: list[dict[str, Any]],
+    snapshot: int,
+    cfg: CompactionConfig,
+    *,
+    fits: bool,
+    window: int,
+    cold_budget: int,
+    local: bool,
+    carries_previous: bool,
+    extra: str,
+    input_cap_tokens: int,
+    path_for: Callable[..., str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Build a cold Anchor + Masked Delta Sidecar request capped at `input_cap_tokens`.
+
+    Returns (request_messages, estimated_input_tokens). Raises WindowTooSmallError when
+    the target model window cannot hold even an indivisible unit.
+    """
+    system_msg = dict(main_messages[0])
+    conv = main_messages[1:snapshot + 1]
+    prior_summary, delta_messages = split_anchored_summary(conv)
+    masked_delta = _mask_delta_messages(
+        delta_messages,
+        keep_tool_results=cfg.keep_tool_results,
+        path_for=path_for,
+    )
+    if prior_summary is not None:
+        instruction = incremental_summary_instruction(prior_summary, extra_instructions=extra)
+    else:
+        instruction = precompute_instruction(
+            extra=extra,
+            local=local,
+            carries_previous=carries_previous,
+            wrap_user_messages=True,
+        )
+    output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
+    overhead = estimate_tokens([system_msg]) + estimate_text(instruction)
+    cap_total = max(256, input_cap_tokens)
+    cap_delta = max(256, cap_total - overhead)
+    target_budget = cap_delta if cold_budget <= 0 else min(cap_delta, max(256, cold_budget))
+    if window > 0 and not fits:
+        available = window - overhead - output_reserve
+        target_budget = min(target_budget, available) if available > 0 else 0
+        adapted = adapt_summary_messages(masked_delta, target_budget)
+        if adapted is None:
+            raise WindowTooSmallError(f"summary input exceeds target model window ({window} tokens)")
+        body = adapted
+    else:
+        if window > 0:
+            available = window - overhead - output_reserve
+            if available > 0:
+                target_budget = min(target_budget, available)
+        body = shrink_for_summary(masked_delta, target_budget)
+    request = [system_msg, *join_instruction(body, instruction)]
+    return request, estimate_tokens(request)
+
+
+async def _single(
+    model: SummaryModel,
+    request: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    on_usage: UsageFn | None,
+    *,
+    sampling: object | None = None,
+    timeout_for_tokens: TimeoutForTokensFn | None = None,
+) -> str:
+    """Run one summary request with up to two attempts, each under its own dynamic timeout budget."""
     why = ""
-    for _ in range(2):
+    req_tokens = estimate_tokens(request) + (estimate_text(json.dumps(tools, ensure_ascii=False)) if tools else 0)
+    eff_timeout = (
+        timeout_for_tokens(req_tokens)
+        if timeout_for_tokens is not None
+        else dynamic_sidecar_timeout_s(req_tokens)
+    )
+    for attempt in range(2):
         try:
-            text, why = await read_summary_reply(model, request, tools, on_usage, sampling=sampling)
+            text, why = await asyncio.wait_for(
+                read_summary_reply(model, request, tools, on_usage, sampling=sampling),
+                timeout=eff_timeout,
+            )
         except asyncio.CancelledError:
             raise
+        except TimeoutError as exc:
+            why = f"sidecar summary timed out after {eff_timeout:g}s"
+            if attempt == 1:
+                raise TimeoutError(why) from exc
+            continue
         except Exception as exc:
             why = f"{type(exc).__name__}: {exc}"
             continue
@@ -534,77 +697,76 @@ async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: lis
     raise ShardFailed(why)
 
 
-async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                     snapshot: int, cfg: CompactionConfig, on_usage: UsageFn | None = None, *,
-                     shares_server: bool, window: int, cold_budget: int, explicit_cache: bool = False,
-                     local: bool = False, carries_previous: bool = False, extra: str = "",
-                     window_matches_lead: bool = True, sampling: object | None = None) -> str:
-    """Write the nine-section Summary of main_messages[1:snapshot + 1] (main_messages[0] is the system message).
+async def run_shards(
+    model: SummaryModel,
+    main_messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    snapshot: int,
+    cfg: CompactionConfig,
+    on_usage: UsageFn | None = None,
+    *,
+    shares_server: bool,
+    window: int,
+    cold_budget: int,
+    explicit_cache: bool = False,
+    local: bool = False,
+    carries_previous: bool = False,
+    extra: str = "",
+    window_matches_lead: bool = True,
+    sampling: object | None = None,
+    timeout_for_tokens: TimeoutForTokensFn | None = None,
+    path_for: Callable[..., str] | None = None,
+    input_cap_tokens: int = SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS,
+) -> str:
+    """Write the background Sidecar Summary for main_messages[1:snapshot + 1] (main_messages[0] is system).
 
-    - Staggered shards (the compact model is on the main model's server, windows match, and the prefix is at least
-      cfg.shard_min_tokens): shard A first; once A's stream gives its first event, B and C together. Each is one
-      request on the same prefix and tool list, so the server's cache entry written by A is read by B and C.
-    - Otherwise one request with all nine sections: on the main prefix when the compact model shares the server and it
-      fits the window, else a cold request (no tools, adapted to fit the worker window; raises WindowTooSmallError if
-      an indivisible unit still exceeds the worker window).
-    A shard that fails twice fails the whole call; a summary with missing shards is never returned (Q12)."""
+    - Small first-pass delta (no prior <conversation-summary>, same server/window, prefix + schemas within
+      `input_cap_tokens` and fitting the window): single-call Cache-Safe Forking on the main prefix.
+    - Otherwise (subsequent anchored passes, prefix above `input_cap_tokens`, or separate worker): cold
+      Anchor + Masked Delta request with `tools=[]`, capped at `input_cap_tokens` (default 36k tokens).
+      Raises WindowTooSmallError if an indivisible unit exceeds the target worker window.
+    Each retry attempt runs under its own dynamic per-attempt timeout budget.
+    """
+    conv = main_messages[1:snapshot + 1]
+    prior_summary, _delta = split_anchored_summary(conv)
     prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
     fits = window > 0 and shares_server and window_matches_lead
-    if fits and prefix_tokens >= cfg.shard_min_tokens:
-        longest = max(int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET"), cfg.user_messages_budget)
-        biggest = max(estimate_text(shard_instruction(k, local=local, carries_previous=carries_previous)) for k in "ABC")
-        if prefix_tokens + biggest + longest <= window:
-            return await _staggered(model, main_messages, tools, snapshot, on_usage, explicit_cache, local,
-                                    carries_previous, sampling=sampling)
-    instruction = precompute_instruction(extra=extra, local=local, carries_previous=carries_previous,
-                                         wrap_user_messages=True)
     output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
-    if fits and prefix_tokens + estimate_text(instruction) + output_reserve <= window:
-        request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
-        return await _single(model, request, tools, on_usage, sampling=sampling)
-    if window > 0 and not fits:
-        overhead = estimate_tokens([main_messages[0]]) + estimate_text(instruction) + output_reserve
-        available = window - overhead
-        target_budget = min(max(256, cold_budget), available) if available > 0 else 0
-        adapted = adapt_summary_messages(main_messages[1:snapshot + 1], target_budget)
-        if adapted is None:
-            raise WindowTooSmallError(f"summary input exceeds target model window ({window} tokens)")
-        return await _single(model, [main_messages[0], *join_instruction(adapted, instruction)], [], on_usage,
-                             sampling=sampling)
-    cold = shrink_for_summary(main_messages[1:snapshot + 1], max(2_000, cold_budget))
-    return await _single(model, [main_messages[0], *join_instruction(cold, instruction)], [], on_usage,
-                         sampling=sampling)
-
-
-async def _staggered(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                     snapshot: int, on_usage: UsageFn | None, explicit_cache: bool, local: bool,
-                     carries_previous: bool, *, sampling: object | None = None) -> str:
-    def make(key: str, started: asyncio.Event | None) -> "asyncio.Task[dict[int, str]]":
-        instruction = shard_instruction(key, local=local, carries_previous=carries_previous)
-        request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
-        return asyncio.ensure_future(_shard(model, request, tools, SHARD_SECTIONS[key], on_usage, started,
-                                            sampling=sampling))
-
-    a_started = asyncio.Event()
-    a = make("A", a_started)
-    b: asyncio.Task[dict[int, str]] | None = None
-    c: asyncio.Task[dict[int, str]] | None = None
-    try:
-        await a_started.wait()
-        if a.done():
-            a.result()   # A failed before it sent anything useful: raise now, B and C never start
-        b, c = make("B", None), make("C", None)
-        parts = await asyncio.gather(a, b, c)
-    except BaseException:
-        started = [t for t in (a, b, c) if t is not None]
-        for t in started:
-            t.cancel()
-        await asyncio.wait(started)
-        for t in started:
-            if not t.cancelled():
-                t.exception()   # mark a second failure as seen: no "exception was never retrieved" noise
-        raise
-    sections: dict[int, str] = {}
-    for part in parts:
-        sections.update(part)
-    return assemble_summary(sections)
+    if prior_summary is None and fits and prefix_tokens <= input_cap_tokens:
+        instruction = precompute_instruction(
+            extra=extra,
+            local=local,
+            carries_previous=carries_previous,
+            wrap_user_messages=True,
+        )
+        if prefix_tokens + estimate_text(instruction) + output_reserve <= window:
+            request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
+            return await _single(
+                model,
+                request,
+                tools,
+                on_usage,
+                sampling=sampling,
+                timeout_for_tokens=timeout_for_tokens,
+            )
+    request, _req_tokens = _build_incremental_sidecar_request(
+        main_messages,
+        snapshot,
+        cfg,
+        fits=fits,
+        window=window,
+        cold_budget=cold_budget,
+        local=local,
+        carries_previous=carries_previous,
+        extra=extra,
+        input_cap_tokens=input_cap_tokens,
+        path_for=path_for,
+    )
+    return await _single(
+        model,
+        request,
+        [],
+        on_usage,
+        sampling=sampling,
+        timeout_for_tokens=timeout_for_tokens,
+    )
