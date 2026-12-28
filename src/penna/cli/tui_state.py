@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 class Activity:
     label: str
     retry_until: float | None = None
+    thinking_chars: int = 0
+    thinking_started: float | None = None
+    thinking_omitted: bool = False
 
 
 @dataclass(frozen=True, slots=True)

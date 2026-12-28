@@ -157,13 +157,28 @@ def _format_id_range(entries: list[_TaskEntry], dash: str) -> str:
     return f"（{shown}{'…' if len(entries) > 3 else ''}）"
 
 
-def _doing(state: AppState, label: str, now: float, *, retry_until: float | None = None) -> AppState:
+def _doing(
+    state: AppState,
+    label: str,
+    now: float,
+    *,
+    retry_until: float | None = None,
+    thinking_chars: int = 0,
+    thinking_started: float | None = None,
+    thinking_omitted: bool = False,
+) -> AppState:
     """now 來自 Renderer._clock()：和 request_started、RunningTool.started 用同一個時鐘。"""
-    if (state.activity is not None and state.activity.label == label
-            and state.activity.retry_until == retry_until):
+    nxt = Activity(
+        label,
+        retry_until=retry_until,
+        thinking_chars=thinking_chars,
+        thinking_started=thinking_started,
+        thinking_omitted=thinking_omitted,
+    )
+    if state.activity == nxt:
         return state
     started = state.request_started if state.request_started is not None else now
-    return replace(state, activity=Activity(label, retry_until=retry_until), request_started=started)
+    return replace(state, activity=nxt, request_started=started)
 
 
 class Renderer:
@@ -287,6 +302,25 @@ class Renderer:
             "error": "bold #f43f5e",
         }.get(e.stop_reason, "bold #fde047")
         line.append(label, style=label_style)
+        dur = fmt_s(e.duration_s)
+        if self.card_sink is not None and not self.show_turn_telemetry:
+            if e.stop_reason == "end_turn":
+                line.append(" · ", style="dim")
+                if dur:
+                    line.append(dur, style="#94a3b8")
+                else:
+                    line.append(f"{e.turns} 輪", style="#a5b4fc")
+            else:
+                if e.turns:
+                    line.append(" · ", style="dim")
+                    line.append(f"{e.turns} 輪", style="#a5b4fc")
+                if dur:
+                    line.append(" · ", style="dim")
+                    line.append(dur, style="#94a3b8")
+                if e.stop_reason != "interrupted":
+                    line.append(f" · {e.stop_reason}", style="#fbbf24")
+            self.console.print(line, soft_wrap=True)
+            return
         line.append(" · ", style="dim")
         line.append(f"{e.turns} 輪", style="#a5b4fc")
         if u.get("prompt_tokens") or u.get("completion_tokens"):
@@ -295,7 +329,6 @@ class Renderer:
             line.append(" in / ", style="dim")
             line.append(fmt_k(u.get("completion_tokens", 0)), style="#c084fc")
             line.append(" out", style="dim")
-        dur = fmt_s(e.duration_s)
         if dur:
             line.append(" · ", style="dim")
             line.append(dur, style="#94a3b8")
@@ -743,40 +776,47 @@ class Renderer:
     def _on_thinking_delta(self, e: ev.ThinkingDelta) -> None:
         self._last_read_card_id = None
         self._reset_task_batch()
-        if self._kind != "thinking":
+        now = self._clock()
+        entered = self._kind != "thinking"
+        if entered:
             self.end_stream()
             self._kind = "thinking"
-            now = self._clock()
-            self.ui_store.update(lambda s: _doing(s, "思考中", now))
-            if self.thinking_display != "hidden":
-                self._thinking_started_at = now
-                self._thinking_omitted = False
-                if self.card_sink is not None:
-                    self._card_seq += 1
-                    self._thinking_id = f"think{self._card_seq}"
-                    self._thinking_put_at = float("-inf")
+            self._thinking_started_at = now
+            self._thinking_omitted = False
+            self._thinking_put_at = float("-inf")
+            if self.thinking_display != "hidden" and self.card_sink is not None:
+                self._card_seq += 1
+                self._thinking_id = f"think{self._card_seq}"
         if self.thinking_display == "hidden":
+            if entered:
+                self.ui_store.update(lambda s: _doing(s, "思考中", now, thinking_started=now))
             return
-        now = self._clock()
         if self._thinking_started_at is None:
             self._thinking_started_at = now
-        elapsed = max(0.0, now - self._thinking_started_at)
+        started = self._thinking_started_at
+        changed = False
         if e.text:
             self._thinking_omitted = False
             self._thinking_chars += len(e.text)
             self._thinking_parts.append(e.text)
-            if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
-                self._thinking_put_at = now
-                self._set_card(ThinkingCard(
-                    self._thinking_id, self._thinking_chars, done=False, duration_s=elapsed, omitted=False,
-                ))
+            changed = True
         elif e.omitted and self._thinking_chars == 0:
             self._thinking_omitted = True
-            if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
-                self._thinking_put_at = now
-                self._set_card(ThinkingCard(
-                    self._thinking_id, chars=0, done=False, duration_s=elapsed, omitted=True,
-                ))
+            changed = True
+        if entered or (changed and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S):
+            self._thinking_put_at = now
+            chars = self._thinking_chars
+            omitted = self._thinking_omitted
+            self.ui_store.update(
+                lambda s: _doing(
+                    s,
+                    "思考中",
+                    now,
+                    thinking_chars=chars,
+                    thinking_started=started,
+                    thinking_omitted=omitted,
+                )
+            )
 
     def _on_text_delta(self, e: ev.TextDelta) -> None:
         self._last_read_card_id = None

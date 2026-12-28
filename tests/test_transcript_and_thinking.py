@@ -18,7 +18,9 @@ from penna.cli.render import (
     shorten_path,
     thinking_text,
 )
-from penna.cli.tui_state import AgentCard, ThinkingCard, ToolCard
+from penna.cli.screen.overlays import activity_fragments
+from penna.cli.spinner import THINKING_VERBS, SpinnerSpec
+from penna.cli.tui_state import Activity, AgentCard, ThinkingCard, ToolCard
 from penna.utils import events as ev
 
 
@@ -354,7 +356,8 @@ def test_thinking_display_four_modes_for_local_raw_thinking():
 
 
 def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
-    # Card sink mode across collapsed / summary / full -> single-line status with duration, not collapsible
+    # Card sink mode across collapsed / summary / full -> live progress stays in activity bar,
+    # and end_stream commits a single non-collapsible done card.
     for mode in ("collapsed", "summary", "full"):
         con, _ = _make_console()
         blocks: dict[str, Text] = {}
@@ -363,12 +366,34 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
         r.card_sink = lambda k, t: blocks.__setitem__(k, t)
 
         r.handle(ev.ThinkingDelta(text="", omitted=True))
-        card_id = next(iter(blocks.keys()))
-        assert "思考中…" in blocks[card_id].plain
+        assert blocks == {}
+        assert r.ui_store.get().cards == ()
+        act = r.ui_store.get().activity
+        assert act is not None
+        assert act.label == "思考中"
+        assert act.thinking_chars == 0
+        assert act.thinking_started == 50.0
+        assert act.thinking_omitted is True
 
         clock.advance(1.2)
         r.handle(ev.ThinkingDelta(text="", omitted=True))
-        assert "思考中… (1.2s)" in blocks[card_id].plain
+        assert blocks == {}
+        frags = activity_fragments(
+            80,
+            activity=r.ui_store.get().activity,
+            tools=(),
+            request_started=r.ui_store.get().request_started,
+            spin=1,
+            spec=SpinnerSpec(reduced_motion=True),
+            encoding="utf-8",
+            now=clock(),
+            interruptible=True,
+            interrupt_hint="Esc 中斷",
+        )
+        plain = "".join(txt for _, txt in frags)
+        assert "思考中…" in plain
+        assert "0 字" not in plain
+        assert "(1.2s · Esc 中斷)" in plain
 
         clock.advance(2.0)  # total elapsed = 3.2s
         r.end_stream()
@@ -383,7 +408,7 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
         assert is_collapsible(card) is False
         assert r.toggle_all_cards() is False
 
-        done_plain = blocks[card_id].plain
+        done_plain = blocks[card.id].plain
         assert "思考完成 (3.2s)" in done_plain
         assert "Ctrl+O" not in done_plain
 
@@ -394,7 +419,8 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
     r_h = Renderer(con_h, clock=clock_h, thinking_display="hidden")
     r_h.card_sink = lambda k, t: blocks_h.__setitem__(k, t)
     r_h.handle(ev.ThinkingDelta(text="", omitted=True))
-    assert r_h.ui_store.get().activity is not None and r_h.ui_store.get().activity.label == "思考中"
+    act_h = r_h.ui_store.get().activity
+    assert act_h is not None and act_h.label == "思考中" and act_h.thinking_chars == 0
     clock_h.advance(3.2)
     r_h.end_stream()
     assert blocks_h == {}
@@ -414,3 +440,231 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
     assert thinking_text(con_in, ThinkingCard("t1", 10, "hi", done=True, duration_s=1.0), False, mode="hidden").plain == ""
     assert thinking_text(con_in, ThinkingCard("t1", 10, "hi", done=False), False).plain.startswith("❖ 思考中")
     assert thinking_text("ascii", ThinkingCard("t1", 10, "hi", done=False), False).plain.startswith("* 思考中")  # type: ignore[arg-type]
+
+
+# ---- 6. F12: Thinking progress merged into single activity bar & Option A done summary dedup -----------------------
+
+
+def test_f12_thinking_streams_only_in_activity_bar_and_commits_card_on_end():
+    con, _ = _make_console()
+    blocks: dict[str, Text] = {}
+    clock = _ManualClock(100.0)
+    r = Renderer(con, clock=clock, thinking_display="collapsed")
+    r.card_sink = lambda k, t: blocks.__setitem__(k, t)
+    r.begin_request()
+
+    # Simulate an earlier 10s tool turn so request_started != thinking_started.
+    clock.advance(10.0)
+    r.handle(ev.ThinkingDelta(text="a" * 120))
+    assert blocks == {}
+    assert r.ui_store.get().cards == ()
+    act = r.ui_store.get().activity
+    assert act is not None
+    assert act.label == "思考中"
+    assert act.thinking_chars == 120
+    assert act.thinking_started == 110.0
+
+    # Within THINKING_PUT_INTERVAL_S (0.1s), ui_store update is throttled.
+    clock.advance(0.05)
+    r.handle(ev.ThinkingDelta(text="b" * 80))
+    assert r.ui_store.get().activity is not None
+    assert r.ui_store.get().activity.thinking_chars == 120
+
+    # Once throttle window elapses, ui_store activity reflects accumulated chars.
+    clock.advance(27.95)  # total thinking elapsed = 28.0s (request elapsed = 38.0s)
+    r.handle(ev.ThinkingDelta(text="c" * 4105))
+    act2 = r.ui_store.get().activity
+    assert act2 is not None
+    assert act2.thinking_chars == 4305
+    assert act2.thinking_started == 110.0
+    assert blocks == {}
+    assert r.ui_store.get().cards == ()
+
+    # Activity bar uses phase-scoped timer (28s, not 38s), rotating spinner verb, and shimmer.
+    frags = activity_fragments(
+        100,
+        activity=act2,
+        tools=(),
+        request_started=r.ui_store.get().request_started,
+        spin=2,
+        spec=SpinnerSpec(preset="nib", shimmer=True, spinner_verbs=True),
+        encoding="utf-8",
+        now=clock(),
+        interruptible=True,
+        interrupt_hint="Esc 中斷",
+    )
+    plain = "".join(txt for _, txt in frags)
+    assert any(f"{verb}… 4305 字 (28s · Esc 中斷)" in plain for verb in THINKING_VERBS), plain
+    assert len(frags) > 3  # shimmer splits label into multiple fragments
+
+    # Transitioning to text commits a single collapsible done ThinkingCard whose duration matches 28s.
+    r.handle(ev.TextDelta(text="Final answer."))
+    cards = r.ui_store.get().cards
+    assert len(cards) == 1
+    card = cards[0]
+    assert isinstance(card, ThinkingCard)
+    assert card.done is True
+    assert card.chars == 4305
+    assert abs(card.duration_s - 28.0) < 1e-6
+    assert "❖ 思考 4305 字 (28s)（Ctrl+O 展開）" in blocks[card.id].plain
+    assert r.ui_store.get().activity is not None
+    assert r.ui_store.get().activity.label == "回覆中"
+    assert r.ui_store.get().activity.thinking_chars == 0
+
+
+def test_f12_activity_fragments_narrow_shedding_reduced_motion_and_ascii(monkeypatch):
+    from prompt_toolkit.utils import get_cwidth
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    act = Activity(label="思考中", thinking_chars=4305, thinking_started=10.0)
+
+    # 1. Narrow width sheds cancel hint first, then truncates verb while preserving count + elapsed.
+    for width in (34, 24, 16, 8):
+        frags = activity_fragments(
+            width,
+            activity=act,
+            tools=(),
+            request_started=0.0,
+            spin=1,
+            spec=SpinnerSpec(preset="nib", shimmer=False, spinner_verbs=True),
+            encoding="utf-8",
+            now=38.0,
+            interruptible=True,
+            interrupt_hint="Esc 中斷",
+        )
+        plain = "".join(txt for _, txt in frags)
+        assert get_cwidth(plain) <= width, (width, plain)
+        if width == 24:
+            assert "4305 字" in plain
+            assert "(28s)" in plain
+            assert "Esc 中斷" not in plain
+
+    # 2. reduced_motion & minimal freeze frame, disable shimmer/verbs, keep Chinese label + count + timer.
+    for spec in (SpinnerSpec(preset="nib", reduced_motion=True), SpinnerSpec(preset="nib", visual="minimal")):
+        frags = activity_fragments(
+            80,
+            activity=act,
+            tools=(),
+            request_started=0.0,
+            spin=5,
+            spec=spec,
+            encoding="utf-8",
+            now=38.0,
+            interruptible=True,
+            interrupt_hint="Esc 中斷",
+        )
+        plain = "".join(txt for _, txt in frags)
+        assert plain == "· 思考中… 4305 字 (28s · Esc 中斷)"
+        assert len(frags) == 3  # head, flat label (no shimmer), tail
+
+    # 3. ASCII encoding degrades spinner frame safely.
+    ascii_frags = activity_fragments(
+        80,
+        activity=act,
+        tools=(),
+        request_started=0.0,
+        spin=1,
+        spec=SpinnerSpec(preset="nib", reduced_motion=True),
+        encoding="ascii",
+        now=38.0,
+        interruptible=False,
+        interrupt_hint="Esc 中斷",
+    )
+    assert "".join(txt for _, txt in ascii_frags).startswith("- 思考中… 4305 字 (28s)")
+
+
+def test_done_summary_compact_in_fullscreen_and_full_in_headless_or_verbose():
+    done_normal = ev.Done(
+        final_text="ok",
+        stop_reason="end_turn",
+        turns=1,
+        duration_s=17.0,
+        usage={"prompt_tokens": 6800, "completion_tokens": 218},
+    )
+    done_interrupted = ev.Done(
+        final_text="",
+        stop_reason="interrupted",
+        turns=2,
+        duration_s=12.0,
+        usage={"prompt_tokens": 6800, "completion_tokens": 218},
+    )
+    done_zero_dur = ev.Done(final_text="ok", stop_reason="end_turn", turns=1, duration_s=0.0)
+
+    # 1. FullScreen default (card_sink attached, show_turn_telemetry=False): compact, no duplicate ctx/tokens.
+    con_fs, buf_fs = _make_console()
+    r_fs = Renderer(con_fs, window=32800, context_fn=lambda: 6800, show_turn_telemetry=False)
+    r_fs.card_sink = lambda _k, _t: None
+    r_fs.handle(done_normal)
+    out_fs = buf_fs.getvalue()
+    assert "完成 · 17s" in out_fs
+    assert "上下文" not in out_fs
+    assert "6.8k in" not in out_fs
+    assert "1 輪" not in out_fs
+
+    # Zero-duration end_turn still keeps "完成 ·" marker for E2E wait helpers.
+    con_z, buf_z = _make_console()
+    r_z = Renderer(con_z, window=32800, context_fn=lambda: 6800, show_turn_telemetry=False)
+    r_z.card_sink = lambda _k, _t: None
+    r_z.handle(done_zero_dur)
+    assert "完成 · 1 輪" in buf_z.getvalue()
+
+    # Abnormal stop keeps reason + turns + duration, still omits duplicate ctx bar.
+    con_int, buf_int = _make_console()
+    r_int = Renderer(con_int, window=32800, context_fn=lambda: 6800, show_turn_telemetry=False)
+    r_int.card_sink = lambda _k, _t: None
+    r_int.handle(done_interrupted)
+    out_int = buf_int.getvalue()
+    assert "已中斷" in out_int
+    assert "2 輪" in out_int
+    assert "12s" in out_int
+    assert "上下文" not in out_int
+
+    # 2. Non-fullscreen / headless (card_sink is None) keeps full summary.
+    con_hl, buf_hl = _make_console()
+    r_hl = Renderer(con_hl, window=32800, context_fn=lambda: 6800, show_turn_telemetry=False)
+    r_hl.handle(done_normal)
+    out_hl = buf_hl.getvalue()
+    assert "完成 · 1 輪 · 6.8k in / 218 out · 17s · 上下文 6.8k/32.8k" in out_hl
+
+    # 3. Verbose show_turn_telemetry=True in FullScreen keeps full summary.
+    con_v, buf_v = _make_console()
+    r_v = Renderer(con_v, window=32800, context_fn=lambda: 6800, show_turn_telemetry=True)
+    r_v.card_sink = lambda _k, _t: None
+    r_v.handle(done_normal)
+    assert "上下文 6.8k/32.8k" in buf_v.getvalue()
+
+
+def test_build_status_line_omits_last_request_s_in_fullscreen_to_avoid_done_summary_dup(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from penna.cli.interactive import build_status_line
+    from penna.context.session import Session
+
+    con, _ = _make_console(width=140)
+    snap = {"prompt_tokens": 6800, "completion_tokens": 218, "turns": 1, "last_request_s": 17.0}
+    fake_agent = SimpleNamespace(
+        effective_compaction=lambda: SimpleNamespace(clear_at=20000, summarize_at=28000),
+        services=SimpleNamespace(jobs=SimpleNamespace(live_count=lambda: 0), remote=None),
+        scope=SimpleNamespace(
+            usage=SimpleNamespace(snapshot=lambda: dict(snap), last_prompt_tokens=6800),
+            session=Session(tmp_path / "sess.jsonl"),
+            model=None,
+        ),
+        config=SimpleNamespace(mode="default"),
+        sidecar=None,
+        system_prompt=lambda: "",
+        window_tokens=lambda: 32800,
+    )
+    cfg = SimpleNamespace(context_tokens=32800)
+    interrupter = SimpleNamespace(request=None)
+    fake_screen = SimpleNamespace(status_reserved_cells=0)
+
+    fs_bar = build_status_line(con, cfg, fake_agent, interrupter, fake_screen, [], [])
+    assert fs_bar is not None
+    assert "上次 17s" not in fs_bar.plain
+    assert "↑6.8k ↓218" in fs_bar.plain
+    assert "1 輪" in fs_bar.plain
+
+    plain_bar = build_status_line(con, cfg, fake_agent, interrupter, None, [], [])
+    assert plain_bar is not None
+    assert "上次 17s" in plain_bar.plain

@@ -417,10 +417,13 @@ def build_status_line(
         elif active_agents > 0 or running_shells > 0:
             bits = [Text("背景執行中", style="cyan")]
     remote = getattr(agent.services, "remote", None)
+    usage = agent.scope.usage.snapshot()
+    if screen is not None:
+        usage = {k: v for k, v in usage.items() if k != "last_request_s"}
     return status_line(
         console,
         task_bits=bits,
-        usage=agent.scope.usage.snapshot(),
+        usage=usage,
         ctx_tokens=context_estimate(agent),
         window=effective_window(agent, cfg),
         clear_at=comp.clear_at,
