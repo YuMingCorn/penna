@@ -65,7 +65,7 @@
 | `/hooks` | 無 | 無 | 列出已載入的 Lifecycle Hooks 與設定錯誤。 |
 | `/mcp` | 無 | 無 | 檢視 MCP 伺服器狀態、執行 `/mcp reload` 全部重連，或執行 `/mcp reconnect <server>` 重連單一伺服器。 |
 | `/skills` | 無 | `[name\|add\|remove]` | 列出 Skill 來源、可用狀態與使用次數、印出 Skill 內文，或安裝與移除 Skill。 |
-| `/plugins` | `/plugin` | 無 | 開啟外掛面板，或執行 `list`、`reload`、`add`、`install`、`remove`、`enable`、`disable`、`trust`、`untrust`、`marketplace`。 |
+| `/plugins` | `/plugin` | 無 | 開啟外掛面板，或執行 `list`、`reload`、`add`、`install`、`update`（別名 `upgrade`）、`remove`、`enable`、`disable`、`trust`、`untrust`、`marketplace`。 |
 | `/memory` | 無 | 無 | 開啟記憶面板，或執行 `status`、`list`、`show`、`delete`、`verify`、`rehash`、`consolidate`。 |
 | `/agents` | 無 | 無 | 列出內建、使用者、專案與外掛定義的具名代理。 |
 | `/tasks` | 無 | 無 | 顯示本次工作階段的完整計畫任務清單。 |
@@ -124,15 +124,15 @@
 
 | 工具 | 延遲 | 用途 |
 |---|---|---|
-| `Read` | 否 | 讀取文字檔、指定行範圍、Office 與 PDF 文件、Jupyter Notebook，以及圖片（依 magic bytes 驗證並編碼為 base64）。 |
+| `Read` | 否 | 讀取文字檔、指定行範圍、Office（含 `.docs` 後援）與 PDF 文件（`%PDF-` magic bytes 偵測，預設讀取 20 頁並提供 `pages="21-40"` 接續提示）、Jupyter Notebook，以及圖片（依 magic bytes 驗證並編碼為 base64）。超長單行會附上 `[TRUNCATED: ...]` 截斷提示。 |
 | `Write` | 否 | 建立、覆寫或刪除工作區檔案，以及已設定記憶目錄中的主題筆記。 |
 | `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊、選用縮排容錯，以及暖機 LSP 編輯後錯誤診斷。 |
 | `Glob` | 否 | 以 glob 樣式搜尋檔案並按最新修改時間排序，略過忽略目錄與 `.env` 檔。 |
 | `Grep` | 否 | 執行正規表達式搜尋，支援 `content`、`files_with_matches` 與 `count` 模式。 |
 | `NotebookEdit` | 是 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
 | `Bash` | 否 | 於作用中 OS 沙盒內執行 shell 指令。設定 `--ssh` 時則透過 SSH 遠端管線執行。 |
-| `BashOutput` | 是 | 讀取背景 shell 工作的輸出。 |
-| `Monitor` | 否 | 將指令或背景 shell 工作的即時 stdout 新行串流為回合事件。 |
+| `BashOutput` | 是 | 讀取背景 shell 工作的單次輸出快照。請勿搭配 `sleep` 迴圈輪詢；事件驅動等待請改用 `Bash(run_in_background=true)` 或 `Monitor`。 |
+| `Monitor` | 否 | 將指令或背景 shell 工作的即時 stdout 新行串流為回合事件（取代 `sleep` 輪詢迴圈）。 |
 | `KillShell` | 否 | 終止執行中的背景 shell 工作。 |
 | `WebFetch` | 否 | 在 `WEB_FETCH_MAX_BYTES` 上限內抓取 HTTP 或 HTTPS 內容。 |
 | `AskUser` | 否 | 以結構化問題或選項選單詢問使用者。 |

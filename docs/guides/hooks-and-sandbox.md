@@ -89,6 +89,7 @@ Supported JSON output fields are `continue` (`false` stops execution with `stopR
 ### Trust gating
 
 - Project hooks in `.penna/settings.json` stay skipped until you trust the workspace with `/trust` or `--trust`.
+- When resuming a session in an untrusted workspace, Penna replays the recorded `permission_mode` from the session WAL (`src/penna/context/session_mode.py`), automatically clamps unprompted modes, and surfaces a Trust Downgrade notice in the TUI and `TrustDowngradeBanner` in Web Studio directing you to `/trust`.
 - Prompt hooks are disabled by default and require `llm_judges_enabled: true` in user-scoped `~/.penna/settings.json`. When disabled or without an available model, `before_tool` and `user_prompt_submit` fail closed and block.
 - Run `/hooks` to inspect active hooks and load errors.
 

@@ -117,7 +117,10 @@ Plugin Marketplace 是包含 `.claude-plugin/marketplace.json` 或 `marketplace.
 
 - `list` 與 `reload` 列出已探索套件、提醒與信任狀態。
 - `add <source>` 與 `install <source>` 從 Git URL、本機目錄或 `<plugin>@<marketplace>` 安裝套件。
+- `update [<prefix>|--all] [--scope user|project] [--source <source>]` 更新已安裝套件（別名 `upgrade`）。
 - `remove <name>` 移除使用者層已安裝套件。
 - `enable <name>` 與 `disable <name>` 啟用或停用套件而不刪除檔案。
 - `trust <prefix>` 與 `untrust <prefix>` 核准或撤銷 `<prefix>` 的可執行 Hooks 與 MCP 伺服器。
-- `marketplace [list|add|remove|update]` 管理快取的 Plugin Marketplaces。
+- `marketplace [list|add|remove|update]` 管理快取的 Plugin Marketplaces（`update` 別名 `refresh`）。
+
+安裝、移除與更新操作會顯示新對話提醒（`NEW_SESSION_NOTICE`），提醒你開啟新工作階段以套用更新後的外掛資產。在 Web Studio 中，`PluginsPanel` 提供相同的更新操作，並會為新工作階段接上已核准的外掛 hooks 與 MCP 伺服器。
