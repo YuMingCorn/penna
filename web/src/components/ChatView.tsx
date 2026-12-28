@@ -1,6 +1,6 @@
 /** AGY-proportioned Chat View with vertically centered calm welcome stage, structured tool-call spine, docked Approval Bar, and floating two-tier composer. */
 
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { ArrowDown, FolderOpen, Loader2, Trash2, Upload, X } from "lucide-react";
 import type { PendingAttachment, SessionLedgerEntry } from "../state/ledger";
 import type {
@@ -18,10 +18,12 @@ import { ApprovalBar } from "./chat/ApprovalBar";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import {
   AttachmentLightbox,
+  ExplorationToolGroup,
   LiveToolStep,
   SlashResultCard,
   ThinkingStep,
   TranscriptHistory,
+  groupLiveToolSteps,
 } from "./chat/TranscriptSteps";
 import { PERMISSION_MODES } from "./ComposerSelectMenu";
 import { PixelQuill } from "./PixelQuill";
@@ -184,6 +186,13 @@ export const ChatView = React.memo(
       const hasEntry = Boolean(entry);
       const hasStreamThinking = Boolean(entry?.streamThinking);
       const streamToolResultsCount = entry ? Object.keys(entry.streamToolResults).length : 0;
+      const pendingApprovalToolCallIds = useMemo(() => {
+        const ids = new Set<string>();
+        for (const a of approvals) {
+          if (a.toolCallId) ids.add(a.toolCallId);
+        }
+        return ids;
+      }, [approvals]);
 
       const setJumpVisible = useCallback((next: boolean) => {
         if (showJumpRef.current !== next) {
@@ -433,6 +442,7 @@ export const ChatView = React.memo(
                 <TranscriptHistory
                   messages={entry.messages}
                   modelNode={entry.modelNode}
+                  pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   onOpenLightbox={setLightboxItem}
                 />
 
@@ -459,13 +469,43 @@ export const ChatView = React.memo(
                             startTimeMs={thinkingStartMs}
                           />
                         )}
-                        {entry.streamToolCalls.map((tc) => (
-                          <LiveToolStep
-                            key={tc.id}
-                            tc={tc}
-                            res={entry.streamToolResults[tc.id]}
-                          />
-                        ))}
+                        {groupLiveToolSteps(
+                          entry.streamToolCalls,
+                          entry.streamToolResults,
+                          pendingApprovalToolCallIds
+                        ).map((node) => {
+                          if (node.kind === "single") {
+                            return (
+                              <LiveToolStep
+                                key={node.key}
+                                tc={node.item}
+                                res={entry.streamToolResults[node.item.id]}
+                              />
+                            );
+                          }
+                          const runningCount = node.items.filter(
+                            (tc) => !entry.streamToolResults[tc.id]
+                          ).length;
+                          return (
+                            <ExplorationToolGroup
+                              key={node.key}
+                              groupKind={node.groupKind}
+                              count={node.items.length}
+                              hasError={node.hasError}
+                              hasPendingApproval={node.hasPendingApproval}
+                              autoExpand={node.autoExpand}
+                              runningCount={runningCount}
+                            >
+                              {node.items.map((tc) => (
+                                <LiveToolStep
+                                  key={tc.id}
+                                  tc={tc}
+                                  res={entry.streamToolResults[tc.id]}
+                                />
+                              ))}
+                            </ExplorationToolGroup>
+                          );
+                        })}
                       </div>
                     )}
 

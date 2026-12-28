@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Bot, ChevronDown, ChevronRight, ListChecks, Loader2, RefreshCw, Square, Terminal } from "lucide-react";
 import { api } from "../api/client";
+import { formatTokensExact, formatTokensSI } from "../utils/format";
 import type {
   BackgroundJobInfo,
   SessionTaskInfo,
@@ -226,9 +227,11 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                       color: "var(--text-muted)",
                     }}
                   >
-                    <span>
-                      {row.model || row.kind} · {row.elapsedS.toFixed(1)}s · ↑{row.promptTokens} ↓
-                      {row.completionTokens}
+                    <span
+                      title={`Prompt ${formatTokensExact(row.promptTokens)} / Completion ${formatTokensExact(row.completionTokens)} tokens`}
+                    >
+                      {row.model || row.kind} · {row.elapsedS.toFixed(1)}s · ↑{formatTokensSI(row.promptTokens)} ↓
+                      {formatTokensSI(row.completionTokens)}
                     </span>
                     {row.stoppable && running && (
                       <button

@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { draftStore, type PendingAttachment, type SessionLedgerEntry } from "../../state/ledger";
+import { formatTokensExact, formatTokensSI } from "../../utils/format";
 import type {
   PermissionMode,
   ProjectEntry,
@@ -578,9 +579,11 @@ export const ChatComposer = React.memo(
 
             <div className="composer-context-right">
               {totalTokens > 0 && (
-                <span className="composer-usage" title="累計 Prompt / Completion tokens">
-                  ↑{usage.promptTokens.toLocaleString()} ↓
-                  {usage.completionTokens.toLocaleString()}
+                <span
+                  className="composer-usage"
+                  title={`Prompt ${formatTokensExact(usage.promptTokens)} / Completion ${formatTokensExact(usage.completionTokens)} tokens`}
+                >
+                  ↑{formatTokensSI(usage.promptTokens)} ↓{formatTokensSI(usage.completionTokens)}
                 </span>
               )}
               <button

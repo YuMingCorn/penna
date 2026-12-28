@@ -21,6 +21,23 @@ import type {
   WebToolCall,
 } from "../../types";
 import { MarkdownContent, VirtualizedBlock } from "../VirtualizedBlock";
+import {
+  ExplorationToolGroup,
+  groupTranscriptSteps,
+  type SpineEntry,
+} from "./ExplorationGroup";
+
+export {
+  classifyExplorationTool,
+  ExplorationToolGroup,
+  formatExplorationGroupLabel,
+  groupConsecutiveExploration,
+  groupLiveToolSteps,
+  groupTranscriptSteps,
+  type ExplorationGroupKind,
+  type GroupedSequenceItem,
+  type SpineEntry,
+} from "./ExplorationGroup";
 
 export const AttachmentLightbox: React.FC<{
   item: WebAttachment;
@@ -160,12 +177,7 @@ function summarizeToolIntent(
   return { tool: name, detail: "" };
 }
 
-type SpineEntry =
-  | { kind: "thinking"; key: string; text: string; durationS?: number }
-  | { kind: "paired_tool"; key: string; tc: WebToolCall; result?: WebMessage }
-  | { kind: "orphan_tool"; key: string; msg: WebMessage };
-
-function buildTurnSpineItems(messages: WebMessage[]): SpineEntry[] {
+export function buildTurnSpineItems(messages: WebMessage[]): SpineEntry[] {
   const resultByCallId = new Map<string, WebMessage>();
   for (const m of messages) {
     if (m.role === "tool" && m.toolCallId && !resultByCallId.has(m.toolCallId)) {
@@ -584,8 +596,9 @@ function groupMessages(messages: WebMessage[]): TranscriptBlock[] {
 export const TranscriptHistory: React.FC<{
   messages: WebMessage[];
   modelNode: string;
+  pendingApprovalToolCallIds?: ReadonlySet<string>;
   onOpenLightbox: (att: WebAttachment) => void;
-}> = React.memo(({ messages, modelNode, onOpenLightbox }) => {
+}> = React.memo(({ messages, modelNode, pendingApprovalToolCallIds, onOpenLightbox }) => {
   const blocks = useMemo(() => groupMessages(messages), [messages]);
   return (
     <>
@@ -641,9 +654,32 @@ export const TranscriptHistory: React.FC<{
         }
 
         const spineEntries = buildTurnSpineItems(block.messages);
+        const groupedEntries = groupTranscriptSteps(spineEntries, pendingApprovalToolCallIds);
         const proseMessages = block.messages.filter(
           (m) => m.role !== "tool" && Boolean(m.content)
         );
+
+        const renderSpineEntry = (item: SpineEntry) => {
+          if (item.kind === "thinking") {
+            return (
+              <ThinkingStep
+                key={item.key}
+                text={item.text}
+                durationS={item.durationS}
+              />
+            );
+          }
+          if (item.kind === "paired_tool") {
+            return (
+              <PairedToolStep
+                key={item.key}
+                tc={item.tc}
+                result={item.result}
+              />
+            );
+          }
+          return <ToolMessageCard key={item.key} msg={item.msg} />;
+        };
 
         return (
           <article key={block.slotId} className="assistant-turn">
@@ -656,28 +692,24 @@ export const TranscriptHistory: React.FC<{
               </span>
             </div>
 
-            {spineEntries.length > 0 && (
+            {groupedEntries.length > 0 && (
               <div className="spine">
-                {spineEntries.map((item) => {
-                  if (item.kind === "thinking") {
-                    return (
-                      <ThinkingStep
-                        key={item.key}
-                        text={item.text}
-                        durationS={item.durationS}
-                      />
-                    );
+                {groupedEntries.map((node) => {
+                  if (node.kind === "single") {
+                    return renderSpineEntry(node.item);
                   }
-                  if (item.kind === "paired_tool") {
-                    return (
-                      <PairedToolStep
-                        key={item.key}
-                        tc={item.tc}
-                        result={item.result}
-                      />
-                    );
-                  }
-                  return <ToolMessageCard key={item.key} msg={item.msg} />;
+                  return (
+                    <ExplorationToolGroup
+                      key={node.key}
+                      groupKind={node.groupKind}
+                      count={node.items.length}
+                      hasError={node.hasError}
+                      hasPendingApproval={node.hasPendingApproval}
+                      autoExpand={node.autoExpand}
+                    >
+                      {node.items.map(renderSpineEntry)}
+                    </ExplorationToolGroup>
+                  );
                 })}
               </div>
             )}
