@@ -134,6 +134,7 @@ export const App: React.FC = () => {
     wsRef: session.wsRef,
     clearSessionDeltaBufRef: session.clearSessionDeltaBufRef,
     tombstonesRef: session.tombstonesRef,
+    sessionFencesRef: session.sessionFencesRef,
     runningSessionsRef: session.runningSessionsRef,
     activeProjectRef: session.activeProjectRef,
     activeSessionRef: session.activeSessionRef,

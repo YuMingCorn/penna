@@ -2470,13 +2470,13 @@ pre,
   color: var(--text-primary);
 }
 
-/* ==================== Toasts (Top-Right, Never Obscures Composer) & Motion ==================== */
 .toast-stack {
   position: fixed;
-  top: 56px;
+  bottom: 20px;
   right: 20px;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
+  align-items: flex-end;
   gap: 8px;
   z-index: 80;
   pointer-events: none;
@@ -2491,8 +2491,8 @@ pre,
   color: var(--text-primary);
   font-size: 12.5px;
   box-shadow: var(--shadow-toast);
-  max-width: 380px;
-  transform-origin: top right;
+  max-width: min(380px, calc(100vw - 40px));
+  transform-origin: bottom right;
   animation: penna-enter-scale var(--dur-enter) var(--ease-out);
 }
 

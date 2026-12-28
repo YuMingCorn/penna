@@ -11,8 +11,12 @@ import {
 import {
   createEmptyEntry,
   draftStore,
+  getSessionFence,
   giveBackAttachments,
+  isSnapshotStale,
+  nextFenceTimestamp,
   reconcileSessionSnapshot,
+  recordSessionFence,
   toOptimisticWebAttachment,
   type PendingAttachment,
   type SessionLedgerEntry,
@@ -72,6 +76,7 @@ export function useSessionState({
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const tombstonesRef = useRef<Set<string>>(new Set());
+  const sessionFencesRef = useRef<Map<string, number>>(new Map());
   const promptedTrustIdsRef = useRef<Set<string>>(new Set());
   const wsRef = useRef<PennaWsClient | null>(null);
   const clearSessionDeltaBufRef = useRef<(sid: string) => void>(() => {});
@@ -88,6 +93,16 @@ export function useSessionState({
   activeTabRef.current = activeTab;
   ledgerRef.current = ledger;
   projectsRef.current = projects;
+
+  const setActiveProject = useCallback((projectId: string) => {
+    activeProjectRef.current = projectId;
+    setActiveProjectId(projectId);
+  }, []);
+
+  const setActiveSession = useCallback((sessionId: string) => {
+    activeSessionRef.current = sessionId;
+    setActiveSessionId(sessionId);
+  }, []);
 
   useEffect(() => {
     if (
@@ -130,9 +145,17 @@ export function useSessionState({
   const loadSessionDetail = useCallback(
     async (projectId: string, sessionId: string) => {
       if (!projectId || !sessionId || tombstonesRef.current.has(sessionId)) return;
-      const requestedAt = Date.now();
+      const requestedAt = nextFenceTimestamp();
       try {
         const detail = await api.getSession(projectId, sessionId);
+        if (tombstonesRef.current.has(sessionId)) return;
+        const stale = isSnapshotStale(
+          getSessionFence(sessionFencesRef.current, sessionId),
+          requestedAt
+        );
+        if (!stale) {
+          recordSessionFence(sessionFencesRef.current, sessionId, requestedAt);
+        }
         setLedger((prev) => {
           const next = reconcileSessionSnapshot(
             prev[sessionId],
@@ -143,6 +166,7 @@ export function useSessionState({
           if (!next) return prev;
           return { ...prev, [sessionId]: next };
         });
+        if (stale) return;
         if (detail.running) runningSessionsRef.current.add(sessionId);
         else runningSessionsRef.current.delete(sessionId);
         setRunningSessions((prev) => {
@@ -168,27 +192,27 @@ export function useSessionState({
 
   const handleSelectProject = useCallback(
     (projectId: string) => {
-      setActiveProjectId(projectId);
+      setActiveProject(projectId);
       const proj = projects.find((p) => p.id === projectId);
       maybePromptTrustForProject(proj);
       if (proj && proj.sessions.length > 0) {
         const sid = proj.sessions[0].id;
-        setActiveSessionId(sid);
+        setActiveSession(sid);
         void loadSessionDetail(projectId, sid);
       } else {
-        setActiveSessionId("");
+        setActiveSession("");
       }
     },
-    [loadSessionDetail, maybePromptTrustForProject, projects]
+    [loadSessionDetail, maybePromptTrustForProject, projects, setActiveProject, setActiveSession]
   );
 
   const handleSelectSession = useCallback(
     (projectId: string, sessionId: string) => {
-      setActiveProjectId(projectId);
-      setActiveSessionId(sessionId);
+      setActiveProject(projectId);
+      setActiveSession(sessionId);
       void loadSessionDetail(projectId, sessionId);
     },
-    [loadSessionDetail]
+    [loadSessionDetail, setActiveProject, setActiveSession]
   );
 
   const handleCreateSession = useCallback(
@@ -197,15 +221,15 @@ export function useSessionState({
       try {
         const res = await api.createSession(projectId);
         await refreshProjects();
-        setActiveProjectId(projectId);
-        setActiveSessionId(res.sessionId);
+        setActiveProject(projectId);
+        setActiveSession(res.sessionId);
         setActiveTab("chat");
         await loadSessionDetail(projectId, res.sessionId);
       } catch (err) {
         notify(err instanceof Error ? err.message : "無法建立對話", true);
       }
     },
-    [loadSessionDetail, notify, refreshProjects, setActiveTab]
+    [loadSessionDetail, notify, refreshProjects, setActiveProject, setActiveSession, setActiveTab]
   );
 
   const handleDeleteSession = useCallback(
@@ -227,10 +251,10 @@ export function useSessionState({
           const proj = updated.find((p) => p.id === projectId);
           const nextSess = proj?.sessions[0];
           if (nextSess) {
-            setActiveSessionId(nextSess.id);
+            setActiveSession(nextSess.id);
             await loadSessionDetail(projectId, nextSess.id);
           } else {
-            setActiveSessionId("");
+            setActiveSession("");
           }
         }
         notify("已刪除對話");
@@ -239,17 +263,17 @@ export function useSessionState({
         notify(err instanceof Error ? err.message : "刪除對話失敗", true);
       }
     },
-    [loadSessionDetail, notify, refreshProjects]
+    [loadSessionDetail, notify, refreshProjects, setActiveSession]
   );
 
   const handleAddProject = useCallback(
     async (path: string, name?: string) => {
       const res = await api.addProject(path, name);
       await refreshProjects();
-      setActiveProjectId(res.project.id);
+      setActiveProject(res.project.id);
       if (res.project.sessions.length > 0) {
         const sid = res.project.sessions[0].id;
-        setActiveSessionId(sid);
+        setActiveSession(sid);
         await loadSessionDetail(res.project.id, sid);
       } else {
         await handleCreateSession(res.project.id);
@@ -260,7 +284,7 @@ export function useSessionState({
         setTrustModalProjectId(res.project.id);
       }
     },
-    [handleCreateSession, loadSessionDetail, notify, refreshProjects]
+    [handleCreateSession, loadSessionDetail, notify, refreshProjects, setActiveProject, setActiveSession]
   );
 
   const handleDecideTrust = useCallback(
@@ -304,8 +328,8 @@ export function useSessionState({
           if (fallback) {
             handleSelectProject(fallback.id);
           } else {
-            setActiveProjectId("");
-            setActiveSessionId("");
+            setActiveProject("");
+            setActiveSession("");
           }
         }
         notify("已從工作區清單移除");
@@ -313,7 +337,7 @@ export function useSessionState({
         notify(err instanceof Error ? err.message : "移除專案失敗", true);
       }
     },
-    [handleSelectProject, notify, refreshProjects]
+    [handleSelectProject, notify, refreshProjects, setActiveProject, setActiveSession]
   );
 
   const {
@@ -413,7 +437,8 @@ export function useSessionState({
         .filter((x): x is string => Boolean(x));
       const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
       const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const now = Date.now();
+      const now = nextFenceTimestamp();
+      recordSessionFence(sessionFencesRef.current, sid, now);
 
       draftStore.clear(sid);
       setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
@@ -668,9 +693,9 @@ export function useSessionState({
     projects,
     setProjects,
     activeProjectId,
-    setActiveProjectId,
+    setActiveProjectId: setActiveProject,
     activeSessionId,
-    setActiveSessionId,
+    setActiveSessionId: setActiveSession,
     trustModalProjectId,
     setTrustModalProjectId,
     trustModalProject,
@@ -698,6 +723,7 @@ export function useSessionState({
     sessionApprovals,
     sessionQuestions,
     tombstonesRef,
+    sessionFencesRef,
     runningSessionsRef,
     activeProjectRef,
     activeSessionRef,

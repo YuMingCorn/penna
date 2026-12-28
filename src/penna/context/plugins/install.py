@@ -16,8 +16,11 @@ from penna.config.primitives import penna_home
 from penna.context.plugins.loader import load_manifest, load_plugin_pack
 from penna.context.plugins.marketplace import (
     async_clone_repo,
+    async_refresh_marketplace,
     clone_repo,
+    marketplace_name_for_spec,
     normalize_git_url,
+    refresh_marketplace,
     resolve_marketplace_entry,
     temp_clone_dir,
     validate_git_url,
@@ -533,14 +536,67 @@ def _installed_pack_prefixes(plugins_dir: Path) -> list[str]:
     return prefixes
 
 
-def update_plugin(
+def _ensure_marketplace_refreshed(
+    spec: str,
+    *,
+    home: Path | None,
+    refreshed: dict[str, str | None] | None,
+) -> None:
+    mkt_name = marketplace_name_for_spec(spec, home=home)
+    if mkt_name is None:
+        return
+    key = mkt_name.casefold()
+    if refreshed is not None and key in refreshed:
+        err = refreshed[key]
+        if err is not None:
+            raise PluginInstallError(err)
+        return
+    try:
+        refresh_marketplace(mkt_name, home=home)
+    except (PluginInstallError, ValueError, OSError) as exc:
+        msg = f"Failed to refresh marketplace {mkt_name!r}: {exc}"
+        if refreshed is not None:
+            refreshed[key] = msg
+        raise PluginInstallError(msg) from exc
+    if refreshed is not None:
+        refreshed[key] = None
+
+
+async def _async_ensure_marketplace_refreshed(
+    spec: str,
+    *,
+    home: Path | None,
+    timeout: float,
+    refreshed: dict[str, str | None] | None,
+) -> None:
+    mkt_name = await asyncio.to_thread(marketplace_name_for_spec, spec, home=home)
+    if mkt_name is None:
+        return
+    key = mkt_name.casefold()
+    if refreshed is not None and key in refreshed:
+        err = refreshed[key]
+        if err is not None:
+            raise PluginInstallError(err)
+        return
+    try:
+        await async_refresh_marketplace(mkt_name, home=home, timeout=timeout)
+    except (PluginInstallError, ValueError, OSError) as exc:
+        msg = f"Failed to refresh marketplace {mkt_name!r}: {exc}"
+        if refreshed is not None:
+            refreshed[key] = msg
+        raise PluginInstallError(msg) from exc
+    if refreshed is not None:
+        refreshed[key] = None
+
+
+def _update_plugin_impl(
     prefix: str,
     plugins_dir: Path,
     *,
     source: str | Path | None = None,
     home: Path | None = None,
+    refreshed: dict[str, str | None] | None = None,
 ) -> PluginUpdateOutcome:
-    """Atomically update a single installed Plugin Pack, revoking exec approval if hooks/MCP change."""
     cleaned = prefix.strip()
     if not valid_plugin_prefix(cleaned):
         raise PluginInstallError(f"Invalid plugin prefix: {prefix!r}")
@@ -560,6 +616,7 @@ def update_plugin(
         )
 
     try:
+        _ensure_marketplace_refreshed(resolved_src_spec, home=home, refreshed=refreshed)
         entry = resolve_marketplace_entry(resolved_src_spec, home=home)
         if entry is not None:
             label = f"{entry.name}@{entry.marketplace}"
@@ -597,26 +654,39 @@ def update_plugin(
         return PluginUpdateOutcome(prefix=cleaned, status="error", source=resolved_src_spec, message=str(exc))
 
 
-async def async_update_plugin(
+def update_plugin(
+    prefix: str,
+    plugins_dir: Path,
+    *,
+    source: str | Path | None = None,
+    home: Path | None = None,
+) -> PluginUpdateOutcome:
+    """Atomically update a single installed Plugin Pack, revoking exec approval if hooks/MCP change."""
+    return _update_plugin_impl(prefix, plugins_dir, source=source, home=home)
+
+
+async def _async_update_plugin_impl(
     prefix: str,
     plugins_dir: Path,
     *,
     source: str | Path | None = None,
     home: Path | None = None,
     timeout: float = 120.0,
+    refreshed: dict[str, str | None] | None = None,
 ) -> PluginUpdateOutcome:
-    """Non-blocking, cancellable update for a single installed Plugin Pack (ADR 0006)."""
     cleaned = prefix.strip()
     if not valid_plugin_prefix(cleaned):
         raise PluginInstallError(f"Invalid plugin prefix: {prefix!r}")
-    target = _find_installed_entry(plugins_dir, cleaned)
+    target = await asyncio.to_thread(_find_installed_entry, plugins_dir, cleaned)
     if target is None:
         return PluginUpdateOutcome(
             prefix=cleaned,
             status="error",
             message=f"Plugin pack {cleaned!r} is not installed in {plugins_dir}.",
         )
-    resolved_src_spec = _resolve_update_source(target, cleaned, explicit_source=source, home=home)
+    resolved_src_spec = await asyncio.to_thread(
+        _resolve_update_source, target, cleaned, explicit_source=source, home=home
+    )
     if not resolved_src_spec:
         return PluginUpdateOutcome(
             prefix=cleaned,
@@ -625,7 +695,10 @@ async def async_update_plugin(
         )
 
     try:
-        entry = resolve_marketplace_entry(resolved_src_spec, home=home)
+        await _async_ensure_marketplace_refreshed(
+            resolved_src_spec, home=home, timeout=timeout, refreshed=refreshed
+        )
+        entry = await asyncio.to_thread(resolve_marketplace_entry, resolved_src_spec, home=home)
         if entry is not None:
             label = f"{entry.name}@{entry.marketplace}"
             if entry.local_root is not None:
@@ -686,10 +759,23 @@ async def async_update_plugin(
         return PluginUpdateOutcome(prefix=cleaned, status="error", source=resolved_src_spec, message=str(exc))
 
 
+async def async_update_plugin(
+    prefix: str,
+    plugins_dir: Path,
+    *,
+    source: str | Path | None = None,
+    home: Path | None = None,
+    timeout: float = 120.0,
+) -> PluginUpdateOutcome:
+    """Non-blocking, cancellable update for a single installed Plugin Pack (ADR 0006)."""
+    return await _async_update_plugin_impl(prefix, plugins_dir, source=source, home=home, timeout=timeout)
+
+
 def update_all_plugins(plugins_dir: Path, *, home: Path | None = None) -> PluginUpdateResult:
     """Synchronously update all installed Plugin Packs in `plugins_dir`."""
+    refreshed: dict[str, str | None] = {}
     outcomes = tuple(
-        update_plugin(prefix, plugins_dir, home=home)
+        _update_plugin_impl(prefix, plugins_dir, home=home, refreshed=refreshed)
         for prefix in _installed_pack_prefixes(plugins_dir)
     )
     notice = NEW_SESSION_NOTICE if any(o.requires_new_session for o in outcomes) else ""
@@ -704,9 +790,11 @@ async def async_update_all_plugins(
 ) -> PluginUpdateResult:
     """Asynchronously update all installed Plugin Packs in `plugins_dir` (ADR 0006)."""
     prefixes = await asyncio.to_thread(_installed_pack_prefixes, plugins_dir)
-    outcomes: list[PluginUpdateOutcome] = []
-    for prefix in prefixes:
-        outcomes.append(await async_update_plugin(prefix, plugins_dir, home=home, timeout=timeout))
+    refreshed: dict[str, str | None] = {}
+    outcomes = [
+        await _async_update_plugin_impl(prefix, plugins_dir, home=home, timeout=timeout, refreshed=refreshed)
+        for prefix in prefixes
+    ]
     notice = NEW_SESSION_NOTICE if any(o.requires_new_session for o in outcomes) else ""
     return PluginUpdateResult(outcomes=tuple(outcomes), notice=notice)
 

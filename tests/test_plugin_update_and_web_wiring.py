@@ -110,9 +110,25 @@ def _run_penna(args: list[str], *, cwd: Path, home: Path, timeout: float = 20.0)
     )
 
 
-def _write_marketplace(root: Path, *, name: str, plugin_name: str, version: str, plugin_rel: str = "plugins/demo") -> Path:
+def _write_marketplace(
+    root: Path,
+    *,
+    name: str,
+    plugin_name: str,
+    version: str,
+    plugin_rel: str = "plugins/demo",
+    hooks: dict[str, object] | None = None,
+    mcp_servers: dict[str, object] | None = None,
+) -> Path:
     plugin_dir = root / plugin_rel
-    _write_pack(plugin_dir, name=plugin_name, version=version, skill_body=f"Market v{version}")
+    _write_pack(
+        plugin_dir,
+        name=plugin_name,
+        version=version,
+        skill_body=f"Market v{version}",
+        hooks=hooks,
+        mcp_servers=mcp_servers,
+    )
     mp_meta = root / ".claude-plugin"
     mp_meta.mkdir(parents=True, exist_ok=True)
     (mp_meta / "marketplace.json").write_text(
@@ -263,6 +279,171 @@ def test_update_all_plugins_returns_new_session_notice(tmp_path: Path) -> None:
 
 
 # ---- 3. Sync CLI marketplace update + plugin update + TUI panel -------------------------------------------------
+
+
+def test_update_plugin_refreshes_marketplace_automatically_and_revokes_approval(tmp_path: Path) -> None:
+    from penna.context.plugins import add_marketplace
+
+    home = tmp_path / "home"
+    plugins_dir = default_plugins_dir(home)
+    hooks_v1: dict[str, object] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo v1"}]}]}
+    hooks_v2: dict[str, object] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo v2"}]}]}
+    mkt_dir = _write_marketplace(
+        tmp_path / "mkt",
+        name="auto-mkt",
+        plugin_name="automktpack",
+        version="1.0.0",
+        hooks=hooks_v1,
+    )
+    add_marketplace(mkt_dir, home=home)
+    install_plugin_pack("automktpack@auto-mkt", plugins_dir, home=home)
+    set_plugin_exec_approved("automktpack", True, home=home)
+    assert "automktpack" in (_read_settings(home).get("approvedPluginExec") or [])
+
+    _write_marketplace(
+        mkt_dir,
+        name="auto-mkt",
+        plugin_name="automktpack",
+        version="1.1.0",
+        hooks=hooks_v2,
+    )
+    outcome = update_plugin("automktpack", plugins_dir, home=home)
+    assert outcome.status == "updated"
+    assert outcome.previous_version == "1.0.0"
+    assert outcome.new_version == "1.1.0"
+    assert outcome.hooks_changed
+    assert outcome.exec_approval_revoked
+    assert outcome.requires_new_session
+    approved_after = _read_settings(home).get("approvedPluginExec")
+    assert not approved_after or "automktpack" not in approved_after
+
+    again = update_plugin("automktpack", plugins_dir, home=home)
+    assert again.status == "unchanged"
+
+
+def test_async_update_plugin_refreshes_marketplace_automatically_and_revokes_approval(tmp_path: Path) -> None:
+    from penna.context.plugins import add_marketplace
+
+    home = tmp_path / "home"
+    plugins_dir = default_plugins_dir(home)
+    hooks_v1: dict[str, object] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo a1"}]}]}
+    hooks_v2: dict[str, object] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo a2"}]}]}
+    mkt_dir = _write_marketplace(
+        tmp_path / "mkt_async",
+        name="async-mkt",
+        plugin_name="asyncmktpack",
+        version="1.0.0",
+        hooks=hooks_v1,
+    )
+    add_marketplace(mkt_dir, home=home)
+    install_plugin_pack("asyncmktpack@async-mkt", plugins_dir, home=home)
+    set_plugin_exec_approved("asyncmktpack", True, home=home)
+
+    _write_marketplace(
+        mkt_dir,
+        name="async-mkt",
+        plugin_name="asyncmktpack",
+        version="1.1.0",
+        hooks=hooks_v2,
+    )
+    outcome = asyncio.run(async_update_plugin("asyncmktpack", plugins_dir, home=home))
+    assert outcome.status == "updated"
+    assert outcome.previous_version == "1.0.0"
+    assert outcome.new_version == "1.1.0"
+    assert outcome.hooks_changed
+    assert outcome.exec_approval_revoked
+    assert outcome.requires_new_session
+    approved_after = _read_settings(home).get("approvedPluginExec")
+    assert not approved_after or "asyncmktpack" not in approved_after
+
+
+def test_update_all_plugins_refreshes_each_marketplace_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import penna.context.plugins.marketplace as mkt_mod
+
+    home = tmp_path / "home"
+    plugins_dir = default_plugins_dir(home)
+    mkt_dir = tmp_path / "multi_mkt"
+    _write_pack(mkt_dir / "plugins" / "one", name="packone", version="1.0.0", skill_body="one v1")
+    _write_pack(mkt_dir / "plugins" / "two", name="packtwo", version="1.0.0", skill_body="two v1")
+    (mkt_dir / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (mkt_dir / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "name": "multi-mkt",
+                "plugins": [
+                    {"name": "packone", "version": "1.0.0", "source": "plugins/one"},
+                    {"name": "packtwo", "version": "1.0.0", "source": "plugins/two"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mkt_mod.add_marketplace(mkt_dir, home=home)
+    install_plugin_pack("packone@multi-mkt", plugins_dir, home=home)
+    install_plugin_pack("packtwo@multi-mkt", plugins_dir, home=home)
+
+    _write_pack(mkt_dir / "plugins" / "one", name="packone", version="1.1.0", skill_body="one v2")
+    _write_pack(mkt_dir / "plugins" / "two", name="packtwo", version="1.1.0", skill_body="two v2")
+
+    real_add = mkt_mod.add_marketplace
+    sync_calls: list[str] = []
+
+    def _counting_add(
+        source: str | Path, *, home: Path | None = None, force: bool = False
+    ) -> mkt_mod.PluginMarketplace:
+        sync_calls.append(str(source))
+        return real_add(source, home=home, force=force)
+
+    monkeypatch.setattr(mkt_mod, "add_marketplace", _counting_add)
+    res = update_all_plugins(plugins_dir, home=home)
+    assert res.updated_count == 2
+    assert len(sync_calls) == 1
+
+    real_async_add = mkt_mod.async_add_marketplace
+    async_calls: list[str] = []
+
+    async def _counting_async_add(
+        source: str | Path,
+        *,
+        home: Path | None = None,
+        force: bool = False,
+        timeout: float = 120.0,
+    ) -> mkt_mod.PluginMarketplace:
+        async_calls.append(str(source))
+        return await real_async_add(source, home=home, force=force, timeout=timeout)
+
+    monkeypatch.setattr(mkt_mod, "async_add_marketplace", _counting_async_add)
+    _write_pack(mkt_dir / "plugins" / "one", name="packone", version="1.2.0", skill_body="one v3")
+    async_res = asyncio.run(async_update_all_plugins(plugins_dir, home=home))
+    assert async_res.updated_count == 1
+    assert len(async_calls) == 1
+
+
+def test_update_plugin_handles_sourceless_marketplace_and_missing_source_error(tmp_path: Path) -> None:
+    import shutil
+
+    from penna.context.plugins import add_marketplace, default_marketplaces_dir
+
+    home = tmp_path / "home"
+    plugins_dir = default_plugins_dir(home)
+
+    synth_dir = default_marketplaces_dir(home) / "synth-mkt"
+    _write_marketplace(synth_dir, name="synth-mkt", plugin_name="synthpack", version="1.0.0")
+    install_plugin_pack("synthpack@synth-mkt", plugins_dir, home=home)
+    _write_marketplace(synth_dir, name="synth-mkt", plugin_name="synthpack", version="1.1.0")
+    outcome = update_plugin("synthpack", plugins_dir, home=home)
+    assert outcome.status == "updated"
+    assert outcome.new_version == "1.1.0"
+
+    gone_mkt = _write_marketplace(tmp_path / "gone_mkt", name="gone-mkt", plugin_name="gonepack", version="1.0.0")
+    add_marketplace(gone_mkt, home=home)
+    install_plugin_pack("gonepack@gone-mkt", plugins_dir, home=home)
+    shutil.rmtree(gone_mkt)
+    err_outcome = update_plugin("gonepack", plugins_dir, home=home)
+    assert err_outcome.status == "error"
+    assert "gone-mkt" in err_outcome.message
 
 
 def test_cli_marketplace_update_and_plugin_update(tmp_path: Path) -> None:

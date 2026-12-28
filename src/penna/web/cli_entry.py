@@ -106,7 +106,7 @@ def run_web_cli(argv: Sequence[str] | None = None) -> int:
         port=port,
         log_level="warning",
         access_log=False,
-        ws="websockets",
+        ws="websockets-sansio",
     )
     server = uvicorn.Server(config)
     try:

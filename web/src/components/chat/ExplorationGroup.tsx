@@ -1,7 +1,7 @@
 /** Consecutive read/search exploration tool grouping helpers and collapsible group component. */
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, Loader2, XCircle } from "lucide-react";
 import type { SessionLedgerEntry } from "../../state/ledger";
 import type { WebMessage, WebToolCall } from "../../types";
 
@@ -206,7 +206,7 @@ export const ExplorationToolGroup: React.FC<{
             <ChevronRight size={13} color="var(--text-muted)" />
           )}
           {hasError ? (
-            <CheckCircle2 size={13} color="var(--rose)" />
+            <XCircle size={13} color="var(--rose)" />
           ) : hasPendingApproval ? (
             <span className="spine-group-dot is-warn" aria-hidden="true" />
           ) : runningCount > 0 ? (

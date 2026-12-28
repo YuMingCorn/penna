@@ -392,6 +392,7 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
         )
         plain = "".join(txt for _, txt in frags)
         assert "思考中…" in plain
+        assert "已省略" in plain
         assert "0 字" not in plain
         assert "(1.2s · Esc 中斷)" in plain
 
@@ -571,6 +572,51 @@ def test_f12_activity_fragments_narrow_shedding_reduced_motion_and_ascii(monkeyp
         interrupt_hint="Esc 中斷",
     )
     assert "".join(txt for _, txt in ascii_frags).startswith("- 思考中… 4305 字 (28s)")
+
+
+def test_activity_fragments_thinking_omitted_indicator_and_narrow_width():
+    from prompt_toolkit.utils import get_cwidth
+
+    for chars in (0, 120):
+        act = Activity(label="思考中", thinking_chars=chars, thinking_started=10.0, thinking_omitted=True)
+        wide = "".join(
+            txt for _, txt in activity_fragments(
+                80,
+                activity=act,
+                tools=(),
+                request_started=0.0,
+                spin=1,
+                spec=SpinnerSpec(reduced_motion=True),
+                encoding="utf-8",
+                now=15.0,
+                interruptible=True,
+                interrupt_hint="Esc 中斷",
+            )
+        )
+        assert wide == "· 思考中… 已省略 (5.0s · Esc 中斷)"
+        assert f"{chars} 字" not in wide
+
+    act_zero = Activity(label="思考中", thinking_chars=0, thinking_started=10.0, thinking_omitted=True)
+    for width in (30, 24, 14, 8):
+        plain = "".join(
+            txt for _, txt in activity_fragments(
+                width,
+                activity=act_zero,
+                tools=(),
+                request_started=0.0,
+                spin=1,
+                spec=SpinnerSpec(reduced_motion=True),
+                encoding="utf-8",
+                now=15.0,
+                interruptible=True,
+                interrupt_hint="Esc 中斷",
+            )
+        )
+        assert get_cwidth(plain) <= width, (width, plain)
+        if width == 24:
+            assert "已省略" in plain
+            assert "(5.0s)" in plain
+            assert "Esc 中斷" not in plain
 
 
 def test_done_summary_compact_in_fullscreen_and_full_in_headless_or_verbose():

@@ -271,3 +271,34 @@ def test_run_web_cli_banner_for_zero_project_existing_and_normal(
     assert rc == 0
     out_normal = capsys.readouterr().out
     assert f"(project: {repo.resolve()})" in out_normal
+
+
+def test_run_web_cli_uses_websockets_sansio_without_deprecation_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import warnings
+
+    cfg = tmp_path / "ws_cfg"
+    cfg.mkdir()
+    repo = tmp_path / "ws_proj"
+    repo.mkdir()
+    monkeypatch.setenv("PENNA_HOME", str(cfg))
+
+    captured: list[uvicorn.Config] = []
+
+    def _capture(self: uvicorn.Server) -> None:
+        captured.append(self.config)
+
+    monkeypatch.setattr(uvicorn.Server, "run", _capture)
+
+    rc = run_web_cli(["--workdir", str(repo), "--no-browser", "--port", "8795"])
+    assert rc == 0
+    assert len(captured) == 1
+    config = captured[0]
+    assert config.ws == "websockets-sansio"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config.load()
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert dep_warnings == []

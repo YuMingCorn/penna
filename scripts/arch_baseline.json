@@ -148,7 +148,7 @@
     "runtime/core/compaction.py": 35,
     "runtime/core/executor.py": 39,
     "runtime/core/hooks.py": 27,
-    "runtime/core/loop.py": 24,
+    "runtime/core/loop.py": 22,
     "runtime/core/loop_guard.py": 15,
     "runtime/core/replay.py": 26,
     "runtime/subagent/policy.py": 17,

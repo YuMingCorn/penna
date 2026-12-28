@@ -109,6 +109,7 @@ def _status_agents_seg(
     sep: str,
     *,
     agents: int,
+    queued_agents: int = 0,
     shells: int,
     activities: int,
     panel_rows: int,
@@ -121,6 +122,9 @@ def _status_agents_seg(
     if agents > 0:
         bg_parts.append(f"{agents} agent" if agents == 1 else f"{agents} agents")
         compact_bg_parts.append(f"{agents}a")
+    if queued_agents > 0:
+        bg_parts.append(f"{queued_agents} queued")
+        compact_bg_parts.append(f"{queued_agents}q")
     if shells > 0:
         bg_parts.append(f"{shells} shell" if shells == 1 else f"{shells} shells")
         compact_bg_parts.append(f"{shells}s")
@@ -134,9 +138,11 @@ def _status_agents_seg(
     if bg_parts:
         full_txt = sep.join(bg_parts)
         compact_txt = " ".join(compact_bg_parts)
+        queued_only = queued_agents > 0 and agents == 0 and shells == 0 and not clean_tags and activities == 0
+        seg_style = theme.status_warn if queued_only else theme.info
         return (
-            Text(safe(console, full_txt), style=theme.info, no_wrap=True),
-            Text(safe(console, compact_txt), style=theme.info, no_wrap=True),
+            Text(safe(console, full_txt), style=seg_style, no_wrap=True),
+            Text(safe(console, compact_txt), style=seg_style, no_wrap=True),
         )
     if panel_rows > 0:
         return (
@@ -156,6 +162,7 @@ def _build_status_segments(
     mode: str | None,
     background: str | None,
     agents: int,
+    queued_agents: int = 0,
     shells: int,
     activities: int,
     panel_rows: int,
@@ -189,6 +196,7 @@ def _build_status_segments(
         console,
         sep,
         agents=agents,
+        queued_agents=queued_agents,
         shells=shells,
         activities=activities,
         panel_rows=panel_rows,
@@ -352,8 +360,8 @@ def _fit_status_line(
 def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
-                background: str | None = None, agents: int = 0, shells: int = 0,
-                activities: int = 0, panel_rows: int = 0,
+                background: str | None = None, agents: int = 0, queued_agents: int = 0,
+                shells: int = 0, activities: int = 0, panel_rows: int = 0,
                 activity_tags: Sequence[str] = (),
                 keybind_hint: str | None = None,
                 remote: str | None = None,
@@ -370,6 +378,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         mode=mode,
         background=background,
         agents=agents,
+        queued_agents=queued_agents,
         shells=shells,
         activities=activities,
         panel_rows=panel_rows,

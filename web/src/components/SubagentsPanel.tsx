@@ -21,6 +21,10 @@ interface SubagentsPanelProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+export function isActiveSubagentStatus(status: SubagentRow["status"]): boolean {
+  return status === "running" || status === "queued" || status === "waiting";
+}
+
 const renderTimelineItem = (item: TimelineItem, idx: number): React.ReactNode => {
   const kind = String(item.kind || "event");
   const text =
@@ -185,7 +189,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
             </div>
           ) : (
             rows.map((row) => {
-              const running = row.status === "running" || row.status === "waiting";
+              const running = isActiveSubagentStatus(row.status);
               return (
                 <div
                   key={row.id}
@@ -427,7 +431,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                         <Terminal size={12} /> Raw Log ({detail.log.length})
                       </button>
                     </div>
-                    {detail.stoppable && detail.status === "running" && (
+                    {detail.stoppable && isActiveSubagentStatus(detail.status) && (
                       <button
                         type="button"
                         className="btn btn-danger"

@@ -72,7 +72,15 @@ def activity_fragments(
         if verb is not None:
             raw_label = verb
     label = raw_label if raw_label.endswith("…") else f"{raw_label}…"
-    count_suffix = f" {activity.thinking_chars} 字" if is_thinking and activity.thinking_chars > 0 else ""
+    if is_thinking:
+        if activity.thinking_omitted:
+            count_suffix = " 已省略"
+        elif activity.thinking_chars > 0:
+            count_suffix = f" {activity.thinking_chars} 字"
+        else:
+            count_suffix = ""
+    else:
+        count_suffix = ""
 
     if tools and tools[-1].started is not None:
         started = tools[-1].started

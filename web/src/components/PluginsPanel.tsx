@@ -10,7 +10,36 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
-import type { PluginsPayload } from "../types";
+import type { PluginPackInfo, PluginsPayload } from "../types";
+
+export function isPackExecApproved(
+  pack: Pick<PluginPackInfo, "hasHooks" | "hasMcp" | "hooksApproved" | "mcpApproved">
+): boolean {
+  if (!pack.hasHooks && !pack.hasMcp) return false;
+  return (!pack.hasHooks || pack.hooksApproved) && (!pack.hasMcp || pack.mcpApproved);
+}
+
+interface PluginExecApprovalButtonProps {
+  pack: Pick<PluginPackInfo, "prefix" | "hasHooks" | "hasMcp" | "hooksApproved" | "mcpApproved">;
+  onToggle: (prefix: string, approved: boolean) => void | Promise<void>;
+}
+
+export function PluginExecApprovalButton({
+  pack,
+  onToggle,
+}: PluginExecApprovalButtonProps): React.ReactElement | null {
+  if (!pack.hasHooks && !pack.hasMcp) return null;
+  const allExecApproved = isPackExecApproved(pack);
+  return (
+    <button
+      type="button"
+      className={`btn${allExecApproved ? " btn-ok" : ""}`}
+      onClick={() => void onToggle(pack.prefix, !allExecApproved)}
+    >
+      <ShieldCheck size={13} /> {allExecApproved ? "已核准執行" : "核准 Hooks/MCP"}
+    </button>
+  );
+}
 
 interface PluginsPanelProps {
   projectId: string;
@@ -75,13 +104,17 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         res.outcomes.length === 1
           ? res.outcomes[0].message || res.outcomes[0].status
           : `已更新 ${res.updatedCount} 個套件` + (res.errorCount ? `，${res.errorCount} 個失敗` : "");
-      if (res.requiresNewSession) {
-        setRestartNotice(res.notice || "Start a new session to apply updated plugins.");
+      const notice = res.requiresNewSession
+        ? res.notice || "Start a new session to apply updated plugins."
+        : "";
+      if (notice) {
+        setRestartNotice(notice);
       }
       const revokeSuffix = revoked.length
         ? `（已撤銷 Hooks/MCP 核准：${revoked.join(", ")}，請重新核准）`
         : "";
-      onNotify(`${summary}${revokeSuffix}`, res.errorCount > 0 && res.updatedCount === 0);
+      const noticeSuffix = notice ? ` ${notice}` : "";
+      onNotify(`${summary}${revokeSuffix}${noticeSuffix}`, res.errorCount > 0 && res.updatedCount === 0);
       onPluginsChanged?.();
       await load();
     } catch (err) {
@@ -295,21 +328,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                       >
                         {pack.enabled ? "停用" : "啟用"}
                       </button>
-                      {(pack.hasHooks || pack.hasMcp) && (
-                        <button
-                          type="button"
-                          className={`btn${pack.hooksApproved || pack.mcpApproved ? " btn-ok" : ""}`}
-                          onClick={() =>
-                            void handleApproveExec(
-                              pack.prefix,
-                              !(pack.hooksApproved && pack.mcpApproved)
-                            )
-                          }
-                        >
-                          <ShieldCheck size={13} />{" "}
-                          {pack.hooksApproved && pack.mcpApproved ? "已核准執行" : "核准 Hooks/MCP"}
-                        </button>
-                      )}
+                      <PluginExecApprovalButton pack={pack} onToggle={handleApproveExec} />
                       {pack.removable && (
                         <button
                           type="button"

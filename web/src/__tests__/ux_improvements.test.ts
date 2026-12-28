@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   ExplorationToolGroup,
+  LiveToolStep,
+  PairedToolStep,
   TranscriptHistory,
   buildTurnSpineItems,
   formatExplorationGroupLabel,
@@ -10,7 +12,7 @@ import {
   groupTranscriptSteps,
 } from "../components/chat/TranscriptSteps";
 import { ChatComposer } from "../components/chat/ChatComposer";
-import { SubagentsPanel } from "../components/SubagentsPanel";
+import { SubagentsPanel, isActiveSubagentStatus } from "../components/SubagentsPanel";
 import type { SessionLedgerEntry } from "../state/ledger";
 import type { SubagentRow, WebMessage, WebToolCall } from "../types";
 import { formatTokensExact, formatTokensSI } from "../utils/format";
@@ -137,6 +139,47 @@ describe("F6: SI humanize token formatting", () => {
     );
     expect(html).toContain("↑2.1M ↓27.0K");
     expect(html).toContain('title="Prompt 2,147,538 / Completion 27,049 tokens"');
+  });
+
+  it("treats queued subagents as active with spinner, badge-info, and stop button", () => {
+    expect(isActiveSubagentStatus("running")).toBe(true);
+    expect(isActiveSubagentStatus("queued")).toBe(true);
+    expect(isActiveSubagentStatus("waiting")).toBe(true);
+    expect(isActiveSubagentStatus("done")).toBe(false);
+    expect(isActiveSubagentStatus("failed")).toBe(false);
+    expect(isActiveSubagentStatus("stopped")).toBe(false);
+
+    const queuedRow: SubagentRow = {
+      id: "sub-q",
+      name: "queued-worker",
+      title: "Queued Worker",
+      description: "Waiting in queue",
+      model: "test-model",
+      background: true,
+      status: "queued",
+      activity: "",
+      sinceWall: 0,
+      elapsedS: 0.4,
+      promptTokens: 0,
+      completionTokens: 0,
+      stoppable: true,
+      kind: "agent",
+      longLived: true,
+      blockedReason: "",
+      error: "",
+    };
+    const html = renderToStaticMarkup(
+      React.createElement(SubagentsPanel, {
+        projectId: "p1",
+        sessionId: "s1",
+        liveRows: [queuedRow],
+        onNotify: () => {},
+      })
+    );
+    expect(html).toContain("badge-info");
+    expect(html).not.toContain("badge-ok");
+    expect(html).toContain("spin");
+    expect(html).toContain("停止");
   });
 });
 
@@ -332,5 +375,89 @@ describe("F5: collapsed read/search exploration groups", () => {
       { kind: "single" },
       { kind: "single" },
     ]);
+  });
+
+  it("renders XCircle instead of CheckCircle2 for errors in ExplorationToolGroup, PairedToolStep, and LiveToolStep", () => {
+    const errMessages: WebMessage[] = [
+      ...makeToolPair("r1", "Read", { path: "a.ts" }),
+      {
+        slotId: "call-r2",
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "r2", name: "Read", args: { path: "missing.ts" } }],
+      },
+      {
+        slotId: "res-r2",
+        role: "tool",
+        toolCallId: "r2",
+        toolName: "Read",
+        content: "ENOENT",
+        isError: true,
+        exitCode: 2,
+        outputPath: "/tmp/out.log",
+      },
+    ];
+    const spine = buildTurnSpineItems(errMessages);
+    const grouped = groupTranscriptSteps(spine);
+    expect(grouped[0].kind).toBe("group");
+    if (grouped[0].kind === "group") {
+      expect(grouped[0].hasError).toBe(true);
+      expect(grouped[0].autoExpand).toBe(true);
+    }
+
+    const histHtml = renderToStaticMarkup(
+      React.createElement(TranscriptHistory, {
+        messages: errMessages,
+        modelNode: "test-model",
+        onOpenLightbox: () => {},
+      })
+    );
+    expect(histHtml).toContain('aria-expanded="true"');
+    expect(histHtml).toContain("[error]");
+    expect(histHtml).toContain("[err · exit 2]");
+    expect(histHtml).toContain("lucide-circle-x");
+    expect(histHtml).toContain("lucide-circle-check");
+
+    const errGroupOnly = renderToStaticMarkup(
+      React.createElement(ExplorationToolGroup, {
+        groupKind: "read",
+        count: 2,
+        hasError: true,
+        hasPendingApproval: false,
+        autoExpand: true,
+        children: React.createElement("div", null, "child"),
+      })
+    );
+    expect(errGroupOnly).toContain("lucide-circle-x");
+    expect(errGroupOnly).not.toContain("lucide-circle-check");
+
+    const errPairedHtml = renderToStaticMarkup(
+      React.createElement(PairedToolStep, {
+        tc: { id: "r2", name: "Read", args: { path: "missing.ts" } },
+        result: errMessages[3],
+      })
+    );
+    expect(errPairedHtml).toContain("lucide-circle-x");
+    expect(errPairedHtml).not.toContain("lucide-circle-check");
+    expect(errPairedHtml).toContain("[err · exit 2]");
+
+    const liveErrHtml = renderToStaticMarkup(
+      React.createElement(LiveToolStep, {
+        tc: { id: "r2", name: "Read", args: { path: "missing.ts" } },
+        res: { content: "ENOENT", isError: true },
+      })
+    );
+    expect(liveErrHtml).toContain("lucide-circle-x");
+    expect(liveErrHtml).not.toContain("lucide-circle-check");
+    expect(liveErrHtml).toContain("[error]");
+
+    const liveOkHtml = renderToStaticMarkup(
+      React.createElement(LiveToolStep, {
+        tc: { id: "r1", name: "Read", args: { path: "a.ts" } },
+        res: { content: "ok", isError: false },
+      })
+    );
+    expect(liveOkHtml).toContain("lucide-circle-check");
+    expect(liveOkHtml).not.toContain("lucide-circle-x");
   });
 });

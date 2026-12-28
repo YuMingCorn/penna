@@ -10,6 +10,7 @@ import {
   Loader2,
   Wand2,
   X,
+  XCircle,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { formatByteSize } from "../../api/imagePrep";
@@ -361,10 +362,11 @@ export const PairedToolStep: React.FC<{ tc: WebToolCall; result?: WebMessage }> 
               )
             ) : null}
             {result ? (
-              <CheckCircle2
-                size={13}
-                color={result.isError ? "var(--rose)" : "var(--emerald)"}
-              />
+              result.isError ? (
+                <XCircle size={13} color="var(--rose)" />
+              ) : (
+                <CheckCircle2 size={13} color="var(--emerald)" />
+              )
             ) : (
               <span
                 aria-hidden="true"
@@ -528,7 +530,11 @@ export const LiveToolStep: React.FC<{
             <ChevronRight size={13} color="var(--text-muted)" />
           )}
           {res ? (
-            <CheckCircle2 size={13} color={res.isError ? "var(--rose)" : "var(--emerald)"} />
+            res.isError ? (
+              <XCircle size={13} color="var(--rose)" />
+            ) : (
+              <CheckCircle2 size={13} color="var(--emerald)" />
+            )
           ) : (
             <Loader2 size={13} className="spin" color="var(--accent)" />
           )}

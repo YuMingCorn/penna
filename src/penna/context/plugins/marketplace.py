@@ -342,6 +342,55 @@ def remove_marketplace(name: str, *, home: Path | None = None) -> bool:
     return True
 
 
+def _find_marketplace(name: str, *, home: Path | None = None) -> PluginMarketplace | None:
+    target = name.strip().casefold()
+    if not target:
+        return None
+    return next((m for m in list_marketplaces(home) if m.name.casefold() == target), None)
+
+
+def marketplace_name_for_spec(spec: str, *, home: Path | None = None) -> str | None:
+    """Return the marketplace name referenced by `<plugin>@<marketplace>` or an unambiguous `<plugin>`."""
+    raw = spec.strip()
+    if not raw or "://" in raw or raw.startswith(("/", ".", "~")):
+        return None
+    if "@" in raw and "/" not in raw:
+        _, _, mname = raw.partition("@")
+        cleaned = mname.strip()
+        return cleaned or None
+    if "/" not in raw and valid_plugin_prefix(raw):
+        matches = [
+            e.marketplace
+            for m in list_marketplaces(home)
+            for e in m.entries
+            if e.name.casefold() == raw.casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def refresh_marketplace(name: str, *, home: Path | None = None) -> PluginMarketplace | None:
+    """Refresh a single installed marketplace from its recorded source, or return None if missing/sourceless."""
+    mkt = _find_marketplace(name, home=home)
+    if mkt is None or not mkt.source:
+        return None
+    return add_marketplace(mkt.source, home=home, force=True)
+
+
+async def async_refresh_marketplace(
+    name: str,
+    *,
+    home: Path | None = None,
+    timeout: float = 60.0,
+) -> PluginMarketplace | None:
+    """Asynchronously refresh a single installed marketplace from its recorded source."""
+    mkt = await asyncio.to_thread(_find_marketplace, name, home=home)
+    if mkt is None or not mkt.source:
+        return None
+    return await async_add_marketplace(mkt.source, home=home, force=True, timeout=timeout)
+
+
 def refresh_marketplaces(home: Path | None = None) -> tuple[list[str], list[str]]:
     """Synchronously refresh all installed marketplaces from their recorded sources."""
     refreshed: list[str] = []

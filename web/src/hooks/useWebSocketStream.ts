@@ -3,7 +3,13 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, PennaWsClient, type WsStatus } from "../api/client";
-import { createEmptyEntry, type SessionLedgerEntry } from "../state/ledger";
+import {
+  createEmptyEntry,
+  nextFenceTimestamp,
+  reconcileRunningSnapshotEntry,
+  recordSessionFence,
+  type SessionLedgerEntry,
+} from "../state/ledger";
 import type {
   LoadedSkillRef,
   PendingApproval,
@@ -63,12 +69,13 @@ export interface UseWebSocketStreamOptions {
   wsRef: React.MutableRefObject<PennaWsClient | null>;
   clearSessionDeltaBufRef: React.MutableRefObject<(sid: string) => void>;
   tombstonesRef: React.MutableRefObject<Set<string>>;
+  sessionFencesRef: React.MutableRefObject<Map<string, number>>;
   runningSessionsRef: React.MutableRefObject<Set<string>>;
   activeProjectRef: React.MutableRefObject<string>;
   activeSessionRef: React.MutableRefObject<string>;
   setProjects: React.Dispatch<React.SetStateAction<ProjectEntry[]>>;
-  setActiveProjectId: React.Dispatch<React.SetStateAction<string>>;
-  setActiveSessionId: React.Dispatch<React.SetStateAction<string>>;
+  setActiveProjectId: (projectId: string) => void;
+  setActiveSessionId: (sessionId: string) => void;
   setLedger: React.Dispatch<React.SetStateAction<Record<string, SessionLedgerEntry>>>;
   setRunningSessions: React.Dispatch<React.SetStateAction<Set<string>>>;
   setStoppingSessions: React.Dispatch<React.SetStateAction<Set<string>>>;
@@ -86,6 +93,7 @@ export function useWebSocketStream({
   wsRef,
   clearSessionDeltaBufRef,
   tombstonesRef,
+  sessionFencesRef,
   runningSessionsRef,
   activeProjectRef,
   activeSessionRef,
@@ -229,6 +237,16 @@ export function useWebSocketStream({
         });
         setApprovals(snap.pendingApprovals ?? []);
         setQuestions(snap.pendingQuestions ?? []);
+        for (const bufSid of Object.keys(deltaBufRef.current.text)) {
+          if (!runSet.has(bufSid)) delete deltaBufRef.current.text[bufSid];
+        }
+        for (const bufSid of Object.keys(deltaBufRef.current.thinking)) {
+          if (!runSet.has(bufSid)) delete deltaBufRef.current.thinking[bufSid];
+        }
+        if (!hasBufferedDeltas() && deltaRafRef.current !== null) {
+          window.cancelAnimationFrame(deltaRafRef.current);
+          deltaRafRef.current = null;
+        }
         setLedger((prev) => {
           const next = { ...prev };
           for (const [sid, rows] of Object.entries(snap.subagentsBySession ?? {})) {
@@ -242,10 +260,7 @@ export function useWebSocketStream({
             }
           }
           for (const sid of Object.keys(next)) {
-            const isRun = runSet.has(sid);
-            if (next[sid].running !== isRun) {
-              next[sid] = { ...next[sid], running: isRun };
-            }
+            next[sid] = reconcileRunningSnapshotEntry(next[sid], runSet.has(sid));
           }
           return next;
         });
@@ -383,7 +398,8 @@ export function useWebSocketStream({
 
       if (type === "session_running") {
         const running = Boolean(frame.running);
-        const now = Date.now();
+        const now = nextFenceTimestamp();
+        recordSessionFence(sessionFencesRef.current, sid, now);
         const serverMessages = Array.isArray(frame.messages)
           ? (frame.messages as WebMessage[])
           : null;
@@ -657,6 +673,7 @@ export function useWebSocketStream({
       activeProjectRef,
       activeSessionRef,
       clearSessionDeltaBuf,
+      hasBufferedDeltas,
       loadSessionDetail,
       notify,
       queueDelta,
@@ -670,17 +687,20 @@ export function useWebSocketStream({
       setRunningSessions,
       setSlashCatalogVersion,
       setStoppingSessions,
+      sessionFencesRef,
       tombstonesRef,
     ]
   );
 
   useEffect(() => {
+    let cancelled = false;
     const client = new PennaWsClient(handleWsFrame, setWsStatus);
     wsRef.current = client;
     client.connect();
 
     void (async () => {
       const list = await refreshProjects();
+      if (cancelled) return;
       if (list.length > 0) {
         const firstProj = list[0];
         setActiveProjectId(firstProj.id);
@@ -692,7 +712,9 @@ export function useWebSocketStream({
         } else {
           try {
             const created = await api.createSession(firstProj.id);
+            if (cancelled) return;
             await refreshProjects();
+            if (cancelled) return;
             setActiveSessionId(created.sessionId);
             await loadSessionDetail(firstProj.id, created.sessionId);
           } catch {
@@ -702,11 +724,15 @@ export function useWebSocketStream({
     })();
 
     return () => {
+      cancelled = true;
       if (deltaRafRef.current !== null) {
         window.cancelAnimationFrame(deltaRafRef.current);
         deltaRafRef.current = null;
       }
       client.close();
+      if (wsRef.current === client) {
+        wsRef.current = null;
+      }
     };
   }, [
     handleWsFrame,
