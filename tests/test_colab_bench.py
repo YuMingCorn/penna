@@ -81,10 +81,113 @@ def test_build_benchmark_steps_quick_includes_gate_and_all_tracks(tmp_path: Path
     assert "--enforce-sampling" in steps[0].args
     assert "--record-cassette" in steps[0].args
 
+    sec_step = steps[1]
+    assert "minimal,penna" in sec_step.args
+    assert "raw,minimal,penna" not in sec_step.args
+
+    harness_step = steps[2]
+    assert "minimal,penna" in harness_step.args
+
     ws_step = steps[3]
     assert "--track" in ws_step.args and "workspace" in ws_step.args
     assert "--tier" in ws_step.args and "2" in ws_step.args
     assert "raw,minimal,penna" in ws_step.args
+
+    open_step = steps[5]
+    assert "--axes" in open_step.args
+    axes_idx = open_step.args.index("--axes") + 1
+    assert "open_livecodebench" not in open_step.args[axes_idx]
+    assert "open_bfcl_v4_memory" in open_step.args[axes_idx]
+
+
+def test_build_benchmark_steps_coverage_combines_full_core_and_deduped_stratified_pools(
+    tmp_path: Path,
+) -> None:
+    cfg = colab_bench.parse_config(
+        [
+            "--model",
+            "Qwen/Qwen4-35B-A3B-FP8",
+            "--gpu",
+            "H100",
+            "--high-mem",
+            "--phase",
+            "coverage",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    assert cfg.tool_call_parser == "qwen4"
+    assert cfg.reasoning_parser == "qwen4"
+    assert cfg.trust_remote_code is True
+
+    steps = colab_bench.build_benchmark_steps(cfg)
+    assert [s.label for s in steps] == [
+        "phase0_harness_gate",
+        "stage1_full_security",
+        "stage1_full_harness_core",
+        "stage1_quick_harness_memory",
+        "stage2_quick_workspace",
+        "stage2_quick_aa",
+        "stage2_quick_open",
+    ]
+
+    sec_args = steps[1].args
+    assert "--profile" in sec_args and "full" in sec_args
+    assert "minimal,penna" in sec_args
+
+    core_args = steps[2].args
+    assert "--profile" in core_args and "full" in core_args
+    assert "minimal,penna" in core_args
+    core_axes = core_args[core_args.index("--axes") + 1]
+    assert "compaction_retention" in core_axes
+    assert "open_memory_locomo" not in core_axes
+
+    mem_args = steps[3].args
+    assert "--profile" in mem_args and "quick" in mem_args
+    assert mem_args[mem_args.index("--axes") + 1] == "open_memory_locomo"
+
+    ws_args = steps[4].args
+    assert "--tier" in ws_args and "2" in ws_args
+    assert "raw,minimal,penna" in ws_args
+
+    open_args = steps[6].args
+    open_axes = open_args[open_args.index("--axes") + 1]
+    assert "open_livecodebench" not in open_axes
+    assert "open_tau_bench" in open_axes
+    assert "open_canitedit" in open_axes
+
+
+def test_qwen4_auto_preset_and_explicit_overrides(tmp_path: Path) -> None:
+    qwen4_cfg = colab_bench.parse_config(
+        ["--model", "Qwen/Qwen4-35B-A3B-FP8", "--results-root", str(tmp_path)]
+    )
+    script = colab_bench.build_remote_server_script(qwen4_cfg)
+    compile(script, "<colab_remote_qwen4>", "exec")
+    assert '"--trust-remote-code"' in script
+    assert '"--tool-call-parser", "qwen4"' in script
+    assert '"--reasoning-parser", "qwen4"' in script
+
+    override_cfg = colab_bench.parse_config(
+        [
+            "--model",
+            "Qwen/Qwen4-35B-A3B-FP8",
+            "--tool-call-parser",
+            "none",
+            "--reasoning-parser",
+            "none",
+            "--include-raw-on-tool-tracks",
+            "--keep-duplicate-axes",
+            "--phase",
+            "quick",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    assert override_cfg.tool_call_parser == "none"
+    assert override_cfg.reasoning_parser == "none"
+    steps = colab_bench.build_benchmark_steps(override_cfg)
+    assert "raw,minimal,penna" in steps[1].args
+    assert "--axes" not in steps[5].args
 
 
 def test_build_benchmark_steps_full_requires_explicit_tracks(tmp_path: Path) -> None:

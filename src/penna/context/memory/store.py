@@ -202,7 +202,10 @@ class _HeaderCacheEntry(NamedTuple):
 
 _MAX_STORE_CACHE_ENTRIES = 64
 _MAX_TOKEN_CACHE_ENTRIES = 4096
-_RACY_MTIME_WINDOW_NS = 20_000_000
+# Windows NTFS default timer interrupt period is ~15.6 ms; keep a 100 ms racy
+# mtime window so rapid same-size overwrites still re-verify the head digest
+# under CI scheduling stalls while warm files older than 100 ms stay zero-I/O.
+_RACY_MTIME_WINDOW_NS = 100_000_000
 
 _HEADERS_FILE_CACHE: dict[str, dict[str, _HeaderCacheEntry]] = {}
 _HEADER_TOKENS_CACHE: dict[tuple[str, str, str], _TokenPair] = {}

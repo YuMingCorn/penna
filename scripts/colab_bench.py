@@ -46,9 +46,26 @@ DEFAULT_GATE_MANIFEST = REPO_ROOT / "benchmarks" / "manifests" / "harness_gate_v
 
 SUPPORTED_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
 SUPPORTED_ENGINES: tuple[str, ...] = ("vllm", "llamacpp")
-SUPPORTED_PHASES: tuple[str, ...] = ("gate", "quick", "full", "single", "serve-only")
+SUPPORTED_PHASES: tuple[str, ...] = ("gate", "quick", "coverage", "full", "single", "serve-only")
 QUICK_TRACK_ORDER: tuple[str, ...] = ("security", "harness", "workspace", "aa", "open")
 FULL_VALID_TRACKS: tuple[str, ...] = ("security", "harness", "workspace", "aa", "open")
+TOOL_MANDATORY_TRACKS: frozenset[str] = frozenset({"security", "harness"})
+HARNESS_CORE_AXES: tuple[str, ...] = (
+    "compaction_retention",
+    "memory_cross_session",
+    "subagent_collab",
+    "edit_protocol",
+    "tool_scaling",
+    "compaction_probes",
+)
+HARNESS_MEMORY_AXES: tuple[str, ...] = ("open_memory_locomo",)
+OPEN_DEDUP_AXES: tuple[str, ...] = (
+    "open_bfcl_v4_memory",
+    "open_bfcl_v4_irr",
+    "open_tau_bench",
+    "open_canitedit",
+    "open_refactorbench",
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +104,7 @@ class ColabBenchConfig:
     gpu_memory_utilization: float
     tool_call_parser: str
     reasoning_parser: str
+    trust_remote_code: bool
     extra_server_args: tuple[str, ...]
     hf_token_env: str
     local_port: int
@@ -101,7 +119,48 @@ class ColabBenchConfig:
     reuse_session: bool
     dry_run: bool
     record_cassette: bool = True
+    include_raw_on_tool_tracks: bool = False
+    keep_duplicate_axes: bool = False
     extra_bench_args: tuple[str, ...] = field(default_factory=tuple)
+
+
+def resolve_vllm_server_settings(
+    model: str,
+    *,
+    tool_call_parser: str,
+    reasoning_parser: str,
+    trust_remote_code: bool,
+) -> tuple[str, str, bool]:
+    """Resolve model-aware vLLM parser and remote-code defaults without clobbering overrides."""
+    is_qwen4 = "qwen4" in model.lower()
+    raw_tool = tool_call_parser.strip()
+    raw_reasoning = reasoning_parser.strip()
+
+    if raw_tool.lower() == "auto":
+        resolved_tool = "qwen4" if is_qwen4 else "hermes"
+    else:
+        resolved_tool = raw_tool
+
+    if raw_reasoning.lower() == "auto":
+        resolved_reasoning = "qwen4" if is_qwen4 else ""
+    else:
+        resolved_reasoning = raw_reasoning
+
+    resolved_trust = bool(trust_remote_code or is_qwen4)
+    return resolved_tool, resolved_reasoning, resolved_trust
+
+
+def harnesses_for_track(
+    track: str,
+    harnesses: tuple[str, ...],
+    *,
+    include_raw_on_tool_tracks: bool = False,
+) -> tuple[str, ...]:
+    """Drop tool-less ``raw`` baseline on tool-mandatory tracks unless explicitly kept."""
+    if track not in TOOL_MANDATORY_TRACKS or include_raw_on_tool_tracks:
+        return harnesses
+    filtered = tuple(h for h in harnesses if h != "raw")
+    return filtered or harnesses
 
 
 def sanitize_slug(raw: str) -> str:
@@ -264,6 +323,8 @@ def build_remote_server_script(config: ColabBenchConfig) -> str:
             f"{config.gpu_memory_utilization:.2f}",
             "--enable-prefix-caching",
         ]
+        if config.trust_remote_code and "--trust-remote-code" not in config.extra_server_args:
+            server_cmd.append("--trust-remote-code")
         if config.tool_call_parser and config.tool_call_parser.lower() != "none":
             server_cmd.extend(
                 [
@@ -424,6 +485,43 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
         ]
         steps.append(BenchStep(label="phase0_harness_gate", results_dir=gate_dir, args=tuple(gate_args)))
 
+    def _append_track_step(
+        *,
+        label: str,
+        track: str,
+        profile: str | None = None,
+        tier: int | None = None,
+        axes: str = "",
+    ) -> None:
+        out_dir = config.results_root / label
+        track_harnesses = harnesses_for_track(
+            track,
+            config.harnesses,
+            include_raw_on_tool_tracks=config.include_raw_on_tool_tracks,
+        )
+        track_args: list[str] = ["--track", track]
+        if tier is not None:
+            track_args.extend(["--tier", str(tier)])
+        elif profile is not None:
+            track_args.extend(["--profile", profile])
+        if axes:
+            track_args.extend(["--axes", axes])
+        if config.trials > 1:
+            track_args.extend(["--trials", str(config.trials)])
+        if config.limit is not None:
+            track_args.extend(["--limit", str(config.limit)])
+        track_args.extend(
+            [
+                "--harnesses",
+                ",".join(track_harnesses),
+                *common,
+                *_with_cassette(out_dir),
+                "--results-dir",
+                str(out_dir),
+            ]
+        )
+        steps.append(BenchStep(label=label, results_dir=out_dir, args=tuple(track_args)))
+
     if config.phase == "serve-only":
         return steps
 
@@ -431,33 +529,53 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
         add_gate_step()
         return steps
 
+    if config.phase == "coverage":
+        if not config.skip_gate:
+            add_gate_step()
+        tracks = config.tracks or QUICK_TRACK_ORDER
+        dedup_open = ("aa" in tracks and "open" in tracks) and not config.keep_duplicate_axes
+        for track in tracks:
+            if track == "security":
+                _append_track_step(label="stage1_full_security", track="security", profile="full")
+            elif track == "harness":
+                _append_track_step(
+                    label="stage1_full_harness_core",
+                    track="harness",
+                    profile="full",
+                    axes=",".join(HARNESS_CORE_AXES),
+                )
+                _append_track_step(
+                    label="stage1_quick_harness_memory",
+                    track="harness",
+                    profile="quick",
+                    axes=",".join(HARNESS_MEMORY_AXES),
+                )
+            elif track == "workspace":
+                _append_track_step(label="stage2_quick_workspace", track="workspace", tier=2)
+            elif track == "aa":
+                _append_track_step(label="stage2_quick_aa", track="aa", profile="quick")
+            elif track == "open":
+                _append_track_step(
+                    label="stage2_quick_open",
+                    track="open",
+                    profile="quick",
+                    axes=",".join(OPEN_DEDUP_AXES) if dedup_open else "",
+                )
+        return steps
+
     if config.phase == "quick":
         if not config.skip_gate:
             add_gate_step()
-        harnesses_csv = ",".join(config.harnesses)
         tracks = config.tracks or QUICK_TRACK_ORDER
+        dedup_open = ("aa" in tracks and "open" in tracks) and not config.keep_duplicate_axes
         for track in tracks:
-            out_dir = config.results_root / f"phase1_quick_{track}"
-            track_args: list[str] = ["--track", track]
-            if track == "workspace":
-                track_args.extend(["--tier", "2"])
-            else:
-                track_args.extend(["--profile", "quick"])
-            if config.trials > 1:
-                track_args.extend(["--trials", str(config.trials)])
-            if config.limit is not None:
-                track_args.extend(["--limit", str(config.limit)])
-            track_args.extend(
-                [
-                    "--harnesses",
-                    harnesses_csv,
-                    *common,
-                    *_with_cassette(out_dir),
-                    "--results-dir",
-                    str(out_dir),
-                ]
+            _append_track_step(
+                label=f"phase1_quick_{track}",
+                track=track,
+                tier=2 if track == "workspace" else None,
+                profile=None if track == "workspace" else "quick",
+                axes=",".join(OPEN_DEDUP_AXES) if (track == "open" and dedup_open) else "",
             )
-            steps.append(BenchStep(label=f"phase1_quick_{track}", results_dir=out_dir, args=tuple(track_args)))
         return steps
 
     if config.phase == "full":
@@ -466,56 +584,26 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
                 "--phase full requires explicit --tracks (for example: --tracks harness or --tracks workspace) "
                 "so each long track runs cleanly within one Colab session."
             )
-        harnesses_csv = ",".join(config.harnesses)
+        dedup_open = ("aa" in config.tracks and "open" in config.tracks) and not config.keep_duplicate_axes
         for track in config.tracks:
-            out_dir = config.results_root / f"phase2_full_{track}"
-            track_args = ["--track", track]
-            if track == "workspace":
-                track_args.extend(["--tier", "3"])
-            else:
-                track_args.extend(["--profile", "full"])
-            if config.trials > 1:
-                track_args.extend(["--trials", str(config.trials)])
-            if config.limit is not None:
-                track_args.extend(["--limit", str(config.limit)])
-            track_args.extend(
-                [
-                    "--harnesses",
-                    harnesses_csv,
-                    *common,
-                    *_with_cassette(out_dir),
-                    "--results-dir",
-                    str(out_dir),
-                ]
+            _append_track_step(
+                label=f"phase2_full_{track}",
+                track=track,
+                tier=3 if track == "workspace" else None,
+                profile=None if track == "workspace" else "full",
+                axes=",".join(OPEN_DEDUP_AXES) if (track == "open" and dedup_open) else "",
             )
-            steps.append(BenchStep(label=f"phase2_full_{track}", results_dir=out_dir, args=tuple(track_args)))
         return steps
 
     # phase == "single"
     track = config.single_track
-    out_dir = config.results_root / f"single_{track}_{config.single_profile}"
-    track_args = ["--track", track]
-    if config.single_tier is not None:
-        track_args.extend(["--tier", str(config.single_tier)])
-    else:
-        track_args.extend(["--profile", config.single_profile])
-    if config.axes:
-        track_args.extend(["--axes", config.axes])
-    if config.trials > 1:
-        track_args.extend(["--trials", str(config.trials)])
-    if config.limit is not None:
-        track_args.extend(["--limit", str(config.limit)])
-    track_args.extend(
-        [
-            "--harnesses",
-            ",".join(config.harnesses),
-            *common,
-            *_with_cassette(out_dir),
-            "--results-dir",
-            str(out_dir),
-        ]
+    _append_track_step(
+        label=f"single_{track}",
+        track=track,
+        tier=config.single_tier,
+        profile=None if config.single_tier is not None else config.single_profile,
+        axes=config.axes,
     )
-    steps.append(BenchStep(label=f"single_{track}", results_dir=out_dir, args=tuple(track_args)))
     return steps
 
 
@@ -766,12 +854,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--high-mem", action="store_true", help="Pass --high-mem to colab new.")
     parser.add_argument("--session", default="penna-eval", help="Colab session name (default: penna-eval).")
     parser.add_argument("--engine", choices=SUPPORTED_ENGINES, default="vllm", help="Remote inference server engine (default: vllm).")
-    parser.add_argument("--phase", choices=SUPPORTED_PHASES, default="gate", help="Execution phase: gate, quick, full, single, serve-only.")
-    parser.add_argument("--harnesses", default="raw,minimal,penna", help="Comma-separated harnesses for quick/full/single (default: raw,minimal,penna).")
+    parser.add_argument(
+        "--phase",
+        choices=SUPPORTED_PHASES,
+        default="gate",
+        help="Execution phase: gate, quick, coverage (full core + deduped stratified pools), full, single, serve-only.",
+    )
+    parser.add_argument("--harnesses", default="raw,minimal,penna", help="Comma-separated harnesses for quick/coverage/full/single (default: raw,minimal,penna).")
     parser.add_argument("--gate-harnesses", default="penna", help="Comma-separated harnesses for Phase 0 gate (default: penna).")
     parser.add_argument("--gate-manifest", type=Path, default=DEFAULT_GATE_MANIFEST, help="Path to standard gate manifest JSON.")
-    parser.add_argument("--skip-gate", action="store_true", help="Skip Phase 0 gate when running --phase quick.")
-    parser.add_argument("--tracks", default="", help="Comma-separated track subset for quick/full (security,harness,workspace,aa,open).")
+    parser.add_argument("--skip-gate", action="store_true", help="Skip Phase 0 gate when running --phase quick or coverage.")
+    parser.add_argument("--include-raw-on-tool-tracks", action="store_true", help="Keep tool-less 'raw' baseline on security/harness tracks instead of auto-skipping it.")
+    parser.add_argument("--keep-duplicate-axes", action="store_true", help="Keep open_livecodebench when both aa and open tracks are scheduled together.")
+    parser.add_argument("--tracks", default="", help="Comma-separated track subset for quick/coverage/full (security,harness,workspace,aa,open).")
     parser.add_argument("--track", default="harness", help="Track name when --phase single.")
     parser.add_argument("--profile", default="quick", choices=("smoke", "quick", "full"), help="Profile when --phase single.")
     parser.add_argument("--tier", type=int, choices=(1, 2, 3), default=None, help="Workspace tier override when --phase single.")
@@ -781,8 +876,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=None, help="Parallel workers (default: 4 for vllm, 1 for llamacpp).")
     parser.add_argument("--max-model-len", type=int, default=65536, help="Context length for remote server (default: 65536).")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization (default: 0.90).")
-    parser.add_argument("--tool-call-parser", default="hermes", help="vLLM --tool-call-parser value, or 'none' to disable (default: hermes).")
-    parser.add_argument("--reasoning-parser", default="", help="Optional vLLM --reasoning-parser value (for example: qwen3, deepseek_r1).")
+    parser.add_argument("--tool-call-parser", default="auto", help="vLLM --tool-call-parser value, 'auto' (qwen4 for Qwen4, hermes otherwise), or 'none'.")
+    parser.add_argument("--reasoning-parser", default="auto", help="vLLM --reasoning-parser value, 'auto' (qwen4 for Qwen4, disabled otherwise), or 'none'.")
+    parser.add_argument("--trust-remote-code", action="store_true", help="Pass --trust-remote-code to vLLM (auto-enabled for Qwen4 models).")
     parser.add_argument("--vllm-arg", action="append", default=[], help="Extra flag forwarded verbatim to the remote server (repeatable).")
     parser.add_argument("--hf-token-env", default="HF_TOKEN", help="Local env var name to forward as HF_TOKEN into Colab (default: HF_TOKEN).")
     parser.add_argument("--local-port", type=int, default=18000, help="Local tunneled OpenAI port (default: 18000).")
@@ -836,6 +932,13 @@ def parse_config(argv: list[str] | None = None) -> ColabBenchConfig:
         else REPO_ROOT / "benchmarks" / "results" / f"colab_{stamp}_{sanitize_slug(served_name)}"
     )
 
+    tool_call_parser, reasoning_parser, trust_remote_code = resolve_vllm_server_settings(
+        args.model.strip(),
+        tool_call_parser=args.tool_call_parser,
+        reasoning_parser=args.reasoning_parser,
+        trust_remote_code=bool(args.trust_remote_code),
+    )
+
     return ColabBenchConfig(
         model=args.model.strip(),
         served_model_name=served_name,
@@ -858,8 +961,9 @@ def parse_config(argv: list[str] | None = None) -> ColabBenchConfig:
         workers=workers,
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
-        tool_call_parser=args.tool_call_parser.strip(),
-        reasoning_parser=args.reasoning_parser.strip(),
+        tool_call_parser=tool_call_parser,
+        reasoning_parser=reasoning_parser,
+        trust_remote_code=trust_remote_code,
         extra_server_args=tuple(args.vllm_arg),
         hf_token_env=args.hf_token_env.strip(),
         local_port=args.local_port,
@@ -874,6 +978,8 @@ def parse_config(argv: list[str] | None = None) -> ColabBenchConfig:
         reuse_session=bool(args.reuse_session),
         dry_run=bool(args.dry_run),
         record_cassette=not bool(args.no_record_cassette),
+        include_raw_on_tool_tracks=bool(args.include_raw_on_tool_tracks),
+        keep_duplicate_axes=bool(args.keep_duplicate_axes),
         extra_bench_args=tuple(args.bench_arg),
     )
 
