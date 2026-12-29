@@ -26,12 +26,17 @@ from penna.cli.commands.registry import (
     settings_reload_inputs,
     sync_slash_commands,
 )
-from penna.cli.render import data_table, kv_table, section
+from penna.cli.render import data_table, diagnostic_warning, kv_table, section
 from penna.cli.tui_state import Choice
 from penna.cli.views import project_shell_rows
 from penna.config.modes import MODES, normalize_mode
 from penna.config.rules import Rule, parse_rule
-from penna.permission.engine import MODE_LABELS, mode_table
+from penna.permission.engine import (
+    CLASSIFIER_DISABLED_JUDGES_REASON,
+    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+    MODE_LABELS,
+    mode_table,
+)
 from penna.permission.trust import TrustStore, normalize_dir, scan_workspace_risks
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import MAIN
@@ -329,6 +334,28 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
     return None
 
 
+def _auto_classifier_notice(app: App) -> str:
+    perms = getattr(app.agent.services, "permissions", None)
+    if perms is None or getattr(perms, "classifier", None) is not None:
+        return ""
+    reason = str(getattr(perms, "classifier_disabled_reason", "") or "").strip()
+    if reason:
+        return reason
+    judges_on = bool(
+        getattr(getattr(app, "cfg", None), "llm_judges_enabled", False)
+        or getattr(getattr(app.agent, "config", None), "llm_judges_enabled", False)
+    )
+    return CLASSIFIER_DISABLED_JUDGES_REASON if not judges_on else CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+
+
+def _print_auto_classifier_notice(app: App, mode: str) -> None:
+    if mode != "auto":
+        return
+    notice = _auto_classifier_notice(app)
+    if notice:
+        app.console.print(diagnostic_warning(notice, console=app.console), soft_wrap=True)
+
+
 @command("/mode", "", "切換權限模式", "perm")
 async def cmd_mode(app: App, args: str) -> Result | None:
     c = app.console
@@ -342,6 +369,7 @@ async def cmd_mode(app: App, args: str) -> Result | None:
                 return Result()
         else:
             c.print(f"目前權限模式：{app.agent.config.mode}")
+            _print_auto_classifier_notice(app, app.agent.config.mode)
             c.print(mode_table())
             return Result()
     try:
@@ -356,6 +384,7 @@ async def cmd_mode(app: App, args: str) -> Result | None:
     if callable(invalidate):
         invalidate()
     c.print(f"權限模式：{app.agent.config.mode}")
+    _print_auto_classifier_notice(app, app.agent.config.mode)
     return None
 
 
@@ -365,6 +394,7 @@ def cmd_permissions(app: App, args: str) -> Result | None:
     mode = app.agent.config.mode
     c.print(f"權限模式：{mode}")
     c.print(Text(f"  {MODE_LABELS[mode]}", style="dim"))
+    _print_auto_classifier_notice(app, mode)
     for label, rules in (
         ("allow", p.allow),
         ("本次對話 allow", p.session_allow),

@@ -33,8 +33,14 @@ from penna.context.memory.store import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from penna.context.memory.extract import ConsolidationResult, ExtractionStatus
-    from penna.context.memory.store import FileMemoryStore, MemoryIntegrityReport
+    from penna.context.memory.store import (
+        FileMemoryStore,
+        MemoryHeader,
+        MemoryIntegrityReport,
+    )
     from penna.context.project import ProjectContext
     from penna.model.client import ModelClient
 
@@ -49,6 +55,11 @@ def _parse_memory_args(rest: str) -> list[str]:
             raise ValueError("--scope 參數已移除；Penna 僅支援單一專案範圍記憶")
         words.append(tok)
     return words
+
+def _sort_headers_for_display(headers: Sequence[MemoryHeader]) -> list[MemoryHeader]:
+    """Sort topic headers deterministically by path for display without mtime jitter."""
+    return sorted(headers, key=lambda h: (h.scope, h.rel.lower(), h.rel))
+
 
 def _memory_integrity_label(report: MemoryIntegrityReport) -> Text:
     bits: list[str] = []
@@ -71,7 +82,7 @@ def _find_memory_targets(stores: list[FileMemoryStore], target: str, scope: str 
     chosen = [s for s in stores if scope is None or s.scope == scope]
     matches: list[tuple[FileMemoryStore, str, str]] = []
     for store in chosen:
-        headers = store.headers()
+        headers = _sort_headers_for_display(store.headers())
         hit = next((h for h in headers if h.rel.lower() in (low, low_md)), None)
         if hit is None:
             hit = next((h for h in headers if h.name.lower() == low), None)
@@ -189,7 +200,7 @@ def _build_memory_panel(app: App, project: ProjectContext | None) -> MemoryPanel
             untracked_set = {x.lower() for x in report.untracked}
             for rel in report.missing:
                 missing.append((store.scope, rel))
-            for h in store.headers():
+            for h in _sort_headers_for_display(store.headers()):
                 low = h.rel.lower()
                 integrity = "modified" if low in mod_set else ("untracked" if low in untracked_set else "ok")
                 entries.append(MemoryEntry(
@@ -282,7 +293,7 @@ def _cmd_memory_list(app: App, stores: list[FileMemoryStore]) -> Result:
     parts = [section(c, "記憶運作狀態", kv_table(_memory_status_rows(app)))]
     for store in stores:
         label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
-        headers = store.headers()
+        headers = _sort_headers_for_display(store.headers())
         report = verify_memory_hashes(store)
         mod_set = {x.lower() for x in report.modified}
         untracked_set = {x.lower() for x in report.untracked}

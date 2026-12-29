@@ -151,13 +151,14 @@ class MemoryPanel:
         self.status = snap.status
         entries = list(snap.entries)
         present_keys = {_entry_key(e) for e in entries}
-        for scope, rel in snap.missing:
+        sorted_missing = tuple(sorted(snap.missing, key=lambda item: (item[0], item[1].lower(), item[1])))
+        for scope, rel in sorted_missing:
             key = (scope, rel.lower())
             if key not in present_keys:
                 entries.append(MemoryEntry(scope=scope, rel=rel, name=rel, integrity="missing"))
                 present_keys.add(key)
         self.entries = entries
-        self.missing = tuple(snap.missing)
+        self.missing = sorted_missing
         if not self.entries:
             self.cursor = 0
             self._selected_key = None
