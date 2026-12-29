@@ -74,6 +74,19 @@ def rich_fragments(console: Console, text: Text) -> Fragments:
     return ansi_fragments(cap.get())
 
 
+def _is_generic_waiting(activity: Activity, tools: Sequence[object]) -> bool:
+    return (
+        not tools
+        and activity.retry_until is None
+        and activity.label.rstrip("…") in ("處理中", "Processing")
+    )
+
+
+def can_consolidate_memory_activity(state: AppState) -> bool:
+    """Return True when the main activity line is in the generic pre-LLM waiting state."""
+    return state.activity is not None and _is_generic_waiting(state.activity, state.tools)
+
+
 def activity_fragments(
     width: int,
     *,
@@ -86,10 +99,11 @@ def activity_fragments(
     now: float,
     interruptible: bool,
     interrupt_hint: str,
+    memory_labels: Sequence[str] = (),
 ) -> Fragments:
     """Build spinner + activity label + thinking progress + elapsed/retry countdown fragments."""
     head = f"{frame_at(spec, spin, encoding=encoding)} "
-    raw_label = activity.label
+    raw_label = " · ".join(memory_labels) if (memory_labels and _is_generic_waiting(activity, tools)) else activity.label
     is_thinking = not tools and activity.retry_until is None and raw_label.rstrip("…") in ("思考中", "Thinking")
     thinking_origin = activity.thinking_started if activity.thinking_started is not None else request_started
     if is_thinking:
@@ -700,6 +714,7 @@ def render_activity_bar(
     now: float,
     interruptible: bool,
     interrupt_hint: str,
+    memory_labels: Sequence[str] = (),
 ) -> Fragments:
     """Render the live activity bar or an empty fragment list when idle."""
     if state.activity is None:
@@ -715,6 +730,7 @@ def render_activity_bar(
         now=now,
         interruptible=interruptible,
         interrupt_hint=interrupt_hint,
+        memory_labels=memory_labels,
     )
 
 
