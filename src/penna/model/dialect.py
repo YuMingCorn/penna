@@ -34,6 +34,20 @@ class EngineDialect:
     slots_key: str = ""
     context_caveat: str = ""
     context_fix_template: str = ""
+    kv_isolated_slots: bool = True
+
+
+def dialect_kv_isolated(model: object, endpoint: object = None) -> bool:
+    """Return False when a model or endpoint uses fixed/shared local KV slots that aux calls can evict."""
+    dialect = getattr(model, "dialect", None)
+    if dialect is not None:
+        flag = getattr(dialect, "kv_isolated_slots", None)
+        if isinstance(flag, bool):
+            return flag
+    detected = getattr(endpoint, "detected_dialect", None)
+    if isinstance(detected, str) and detected in DIALECTS:
+        return DIALECTS[detected].kv_isolated_slots
+    return True
 
 
 DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
@@ -43,16 +57,19 @@ DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
     EngineDialect("sglang", 8, ("models",), owned_by=("sglang",),
                   native_path="/get_model_info", native_keys=("model_path",),
                   context_fix_template="啟動 SGLang 時加上 --context-length {n}，然後重新啟動它。"),
-    EngineDialect("llamacpp", 2, ("props", "models"), owned_by=("llamacpp", "llama.cpp"), native_path="/props",
+    EngineDialect("llamacpp", 2, ("props", "models"), owned_by=("llamacpp", "llama.cpp", "strata"), native_path="/props",
                   native_keys=("default_generation_settings", "n_ctx", "total_slots"), slots_key="total_slots",
-                  context_fix_template="啟動 llama.cpp（llama-server）時加上 -c {n}，然後重新啟動它。"),
+                  context_fix_template="啟動 llama.cpp（llama-server）時加上 -c {n}，然後重新啟動它。",
+                  kv_isolated_slots=False),
     # Ollama：/api/ps 回報實際載入的視窗（模型還沒載入時是空的）；/api/show 只有訓練上限（除非 Modelfile 設了 num_ctx）
     EngineDialect("ollama", 2, ("models", "ps", "show"), native_path="/api/tags", native_keys=("models",),
-                  context_caveat=_OLLAMA_CAVEAT, context_fix_template=_OLLAMA_CONTEXT_FIX_TEMPLATE),
+                  context_caveat=_OLLAMA_CAVEAT, context_fix_template=_OLLAMA_CONTEXT_FIX_TEMPLATE,
+                  kv_isolated_slots=False),
     EngineDialect("lmstudio", 1, ("lmstudio_models", "models"),
                   owned_by=("lmstudio", "lm-studio", "lm studio"),
                   native_path="/api/v1/models", native_keys=("models",),
-                  context_fix_template="在 LM Studio 載入模型時調整 Context Length 為 {n}，然後重新載入模型。"),
+                  context_fix_template="在 LM Studio 載入模型時調整 Context Length 為 {n}，然後重新載入模型。",
+                  kv_isolated_slots=False),
     EngineDialect("generic", 2, ("models",)),
 )}
 

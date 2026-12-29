@@ -575,6 +575,7 @@ def test_slot_policy_matrix_zero_single_multi_and_tier2(tmp_path: Path) -> None:
     assert p1_idx.single_slot_limited is True and p1_idx.resolved_recall == "index_only"
     assert p1_auto.disabled_turn_batch_extraction is True
     assert p1_auto.disabled_memory_extraction is False
+    assert p1_auto.disabled_llm_compaction is True
     assert p1_auto.warning == SINGLE_SLOT_MEMORY_WARNING
 
     # _apply_slot_memory_policy preserves index_only and memory_extraction on 1-slot
@@ -699,13 +700,11 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
             "body": "Tags use `vX.Y.Z`.",
         }],
     })
-    # 3 chat turns + 1 pre_compact extraction + 1 compaction summary + 1 chat turn + 1 clean session_end extraction
+    # 3 chat turns + 0 compact/pre_compact calls (1-slot keeps main conversation) + 1 chat turn + 1 clean session_end
     lead_model = _ScriptedFakeModel(
         fake_text("r1"),
         fake_text("r2"),
         fake_text("r3"),
-        fake_text(extract_reply),  # pre_compact extraction on 1-slot via lead fallback
-        fake_text("compacted summary of turn 1"),  # deterministic compaction summary
         fake_text("r4"),
         fake_text(exit_reply),     # clean /exit session_end extraction on 1-slot via lead fallback
         slots=1,
@@ -742,12 +741,13 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
     assert len(lead_model.recorded_calls) == 3
     assert not (store.root / "ci_rule.md").exists()
 
-    # pre_compact DOES fire on 1-slot via lead fallback, followed by compaction summary
-    async for _ in compact_now(agent):
-        pass
-    assert len(lead_model.recorded_calls) == 5
-    assert (store.root / "ci_rule.md").is_file()
-    assert "[CI Rule](ci_rule.md)" in (store.root / INDEX_NAME).read_text(encoding="utf-8")
+    # 1-slot maintains lead conversation directly: compact_now makes ZERO LLM calls (no summary, no pre_compact)
+    before_msgs = list(agent.scope.session.messages)
+    compact_events = [e async for e in compact_now(agent)]
+    assert len(lead_model.recorded_calls) == 3
+    assert agent.scope.session.messages == before_msgs
+    assert not (store.root / "ci_rule.md").exists()
+    assert any(type(e).__name__ == "CompactionDone" and "單槽模式" in getattr(e, "detail", "") for e in compact_events)
 
     # Another turn then clean /exit teardown -> session_end DOES fire on 1-slot via lead fallback
     async for _ in query("tags use vX.Y.Z", agent):
@@ -761,7 +761,7 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         asyncio.get_running_loop(), None, None, [],
         print_mode=False, interactive_tty=False, startup_notices=None,
     )
-    assert len(lead_model.recorded_calls) == 7
+    assert len(lead_model.recorded_calls) == 5
     assert (store.root / "release_note.md").is_file()
 
     # Forced Ctrl+C teardown skips session_end extraction completely

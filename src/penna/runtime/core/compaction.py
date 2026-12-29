@@ -72,9 +72,12 @@ from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
 from penna.runtime.core.compaction_sidecar import (
     apply_window_override,
+    clear_reclamation_floor,
     compute_summary_budget_limit,
     effective_window_cap,
+    handle_single_slot_summary_stage,
     header_then_tail,
+    is_single_slot_llm_compaction_blocked,
     known_secrets,
     read_deny_filter,
     resolve_summary_timeout_s,
@@ -83,6 +86,7 @@ from penna.runtime.core.compaction_sidecar import (
     shrink_messages_for_worker,
     sidecar_news,
     start_sidecar,
+    update_refill_thrash,
     worker_prompt_budget,
 )
 from penna.runtime.core.executor import workdir_relative_path
@@ -448,10 +452,11 @@ async def _dispatch_summary(
     )
 
 
-def _rebased(agent: Agent, tokens: Tokens) -> int:
-    """The messages changed under the prefix cache, so it is empty anyway: take a fresh system prompt, forget the
-    token counts and measure the conversation again."""
-    agent.refresh_system_prompt()
+def _rebased(agent: Agent, tokens: Tokens, *, refresh_prompt: bool = True) -> int:
+    """The messages changed under the prefix cache: optionally refresh the system prompt (full compaction/swap),
+    forget the token counts, and measure the conversation again."""
+    if refresh_prompt:
+        agent.refresh_system_prompt()
     tokens.reset()
     return tokens.current(agent.system_prompt(), agent.scope.session.model_messages())
 
@@ -835,15 +840,6 @@ class CompactionPipeline:
                 return
 
 
-def _clear_reclamation_floor(cfg: CompactionConfig, window: int) -> int:
-    if cfg.clear_at_least > 0:
-        return cfg.clear_at_least
-    base_floor = int_constant("COMPACT_CLEAR_MIN_TOKENS")
-    if window > 0:
-        return min(max(base_floor, window // 10), max(1, cfg.clear_at // 3))
-    return min(base_floor, max(1, cfg.clear_at // 3))
-
-
 def _record_summary_failure(
     agent: Agent,
     tokens: Tokens,
@@ -892,7 +888,7 @@ class ToolOutputClearer:
                 # Never clear tool outputs underneath a valid in-flight or ready Sidecar.
                 return
         window = p.effective_window if p.effective_window > 0 else agent.window_tokens()
-        min_reclaim = _clear_reclamation_floor(cfg, window)
+        min_reclaim = clear_reclamation_floor(cfg, window)
         high_watermark = min(cfg.summarize_at, int(window * 0.75)) if window > 0 else cfg.summarize_at
         candidate = list(session.messages)
         cleared = clear_old_tool_outputs(
@@ -904,7 +900,11 @@ class ToolOutputClearer:
             session_path=_session_path_str(agent),
             lazy_spill=_lazy_spill_for(agent),
         )
+        single_slot = is_single_slot_llm_compaction_blocked(agent)
         if not cleared:   # 沒有可清的舊輸出：sync 模式下高於 75% 水位則升級摘要；precompute 模式交給 Sidecar
+            if single_slot:
+                p.done = True
+                return
             if is_precompute:
                 if before < cfg.precompute_at:
                     p.done = True
@@ -920,12 +920,15 @@ class ToolOutputClearer:
         est_post_clear = max(0, before - reclaimed)
         if is_precompute:
             if reclaimed < min_reclaim:
-                if before < cfg.precompute_at:
+                if single_slot or before < cfg.precompute_at:
                     p.done = True
                 return
         elif reclaimed < min_reclaim or est_post_clear >= high_watermark:
-            # 省下的 token 不足或清除後仍高於 75%／summarize_at：不破壞前綴快取，同一輪立即升級為摘要
-            p.escalate = True
+            # 省下的 token 不足或清除後仍高於 75%／summarize_at：不破壞前綴快取，同一輪立即升級為摘要（單槽除外）
+            if single_slot:
+                p.done = True
+            else:
+                p.escalate = True
             return
         modified_non_tool = any(
             candidate[i] is not session.messages[i] and candidate[i].get("role") != "tool"
@@ -945,20 +948,20 @@ class ToolOutputClearer:
             agent.discard_sidecar("tool outputs cleared")
         if session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
-        # 舊的工具輸出被改寫，前綴快取從第一筆被清掉的開始就要重算：這時才換新的系統提示（接著要做摘要時，摘要請求仍用 p.system）
-        after = _rebased(agent, tokens)
+        # 舊的工具輸出被改寫，但系統提示前綴保持凍結以維持快取命中；只有完整摘要 / Swap 才換新的系統提示
+        after = _rebased(agent, tokens, refresh_prompt=False)
         tokens.next_compact_at = min(_cooldown(after, cfg.clear_at), cfg.summarize_at)
         usage.set_context_tokens(after)
         yield ev.CompactionDone(kind="clear", tokens_before=before, tokens_after=after,
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
         tokens.low_yield_clears = 0
         if is_precompute:
-            if after < cfg.precompute_at:
+            if single_slot or after < cfg.precompute_at:
                 p.done = True
                 return
             p.before = after
             return
-        if after < high_watermark:
+        if single_slot or after < high_watermark:
             p.done = True
             return
         p.before = after
@@ -975,6 +978,8 @@ class SidecarSummarizer:
         return True   # every pass: a Sidecar that finished in the background is announced even when nothing else happens
 
     async def run(self, p: Pass, env: Env) -> AsyncIterator[ev.Event]:
+        if is_single_slot_llm_compaction_blocked(env.agent):
+            return
         async for e in run_sidecar_stage(
             p,
             env.agent,
@@ -1233,39 +1238,6 @@ async def _execute_summary_call(
             reservation.release()
 
 
-def _update_refill_thrash(
-    tokens: Tokens,
-    *,
-    forced: bool,
-    originals: list[dict[str, Any]],
-    shortened: list[dict[str, Any]],
-    system: str,
-    before: int,
-) -> None:
-    """Track consecutive immediate post-summary context refills and set compaction_thrash_stop when tripped."""
-    if not forced:
-        if tokens.last_summary_msg_count > 0 and (len(originals) - tokens.last_summary_msg_count) <= 4:
-            tokens.refill_thrash_streak += 1
-        else:
-            tokens.refill_thrash_streak = 0
-        tokens.last_summary_msg_count = len(shortened)
-        if tokens.refill_thrash_streak >= MAX_IMMEDIATE_REFILL_THRASH:
-            sys_tok = estimate_tokens([{"role": "system", "content": system}])
-            tool_tok = estimate_tokens([m for m in originals if m.get("role") == "tool"])
-            msg_tok = max(0, before - sys_tok - tool_tok)
-            biggest = max(
-                (("system_prompt", sys_tok), ("tool_results", tool_tok), ("messages", msg_tok)),
-                key=lambda kv: kv[1],
-            )
-            tokens.compaction_thrash_stop = (
-                f"連續 {tokens.refill_thrash_streak} 次摘要壓縮後立即再次填滿上下文（refill thrash），"
-                f"最大佔用來源為 {biggest[0]}（約 {biggest[1]} tokens）；已停止以避免空轉。"
-            )
-    else:
-        tokens.refill_thrash_streak = 0
-        tokens.last_summary_msg_count = len(shortened)
-
-
 @dataclass(frozen=True)
 class LLMSummarizer:
     """Layer 2: ask the compact model for a Summary and replace the old messages with it. nine=True is the precompute
@@ -1280,6 +1252,22 @@ class LLMSummarizer:
         session, usage, name = agent.scope.session, agent.scope.usage, agent.scope.name
         system, extra, prompt, reason = p.system, p.extra, env.prompt, p.reason
         before, shown_before = p.before, p.shown_before
+        if is_single_slot_llm_compaction_blocked(agent):
+            for ev_item in handle_single_slot_summary_stage(
+                agent,
+                reason=reason,
+                before=before,
+                shown_before=shown_before,
+                summarize_at=cfg.summarize_at,
+                cooldown_fn=_cooldown,
+                set_next_compact_at=lambda nxt: setattr(tokens, "next_compact_at", nxt),
+                fallback_truncate_fn=lambda: _fallback_truncate_with_pointers(
+                    agent, session.model_messages(), cfg, before=before, overflow=True,
+                ),
+                rebase_fn=lambda: _rebased(agent, tokens, refresh_prompt=False),
+            ):
+                yield ev_item
+            return
         yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
         usage.compaction()
         originals = session.model_messages()   # Skill 全文與 AskUser 回答要從原始訊息取（下面的清除與截短會動到副本）
@@ -1400,8 +1388,9 @@ class LLMSummarizer:
         after = tokens.current(agent.system_prompt(), session.model_messages())
         tokens.next_compact_at = min(_cooldown(after, cfg.summarize_at), cfg.summarize_at)
         usage.set_context_tokens(after)
-        _update_refill_thrash(
-            tokens, forced=p.forced, originals=originals, shortened=shortened, system=system, before=before,
+        update_refill_thrash(
+            tokens, forced=p.forced, originals=originals, shortened=shortened,
+            system=system, before=before, max_streak=MAX_IMMEDIATE_REFILL_THRASH,
         )
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
@@ -1442,7 +1431,11 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
         yield e
         if isinstance(e, ev.CompactionStarted) and first_before is None:
             first_before = e.tokens_before
-            if agent.config.memory_extraction and not agent.config.memory_read_only:
+            if (
+                agent.config.memory_extraction
+                and not agent.config.memory_read_only
+                and not is_single_slot_llm_compaction_blocked(agent)
+            ):
                 try:
                     with bind_auxiliary_retry():
                         await asyncio.wait_for(

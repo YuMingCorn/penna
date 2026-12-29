@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import re
 import sys
+import zlib
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import Literal, NamedTuple
 
 from penna.config.primitives import PROJECT_DIR_NAME, penna_home, project_dir
 from penna.context.frontmatter import parse_simple_frontmatter, strip_frontmatter
@@ -26,10 +27,8 @@ from penna.context.plugins import (
     plugin_stamp_paths,
     resolve_contained,
 )
+from penna.context.skills.usage import SkillUse, append_use, read_totals, usage_path
 from penna.utils.gitroot import git_repo_root, project_scan_roots, project_trust_root
-
-if TYPE_CHECKING:
-    from penna.context.skills.usage import SkillUse
 
 INSTRUCTION_NAMES = (f"{PROJECT_DIR_NAME}/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
@@ -835,19 +834,16 @@ class ProjectContext:
         return tuple(sorted(unique.values(), key=lambda p: os.path.normcase(str(p))))
 
     def skill_usage_file(self, source: str) -> Path:
-        from penna.context.skills.usage import usage_path
-
         use_project = source == "project" and self.remote_workdir is None
         return usage_path(project_dir(self.workdir) if use_project else penna_home(self.home))
 
     def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
-        from penna.context.skills.usage import append_use
+        try:
+            append_use(self.skill_usage_file(skill.source), skill.name, via)
+        except (OSError, zlib.error):
+            return
 
-        append_use(self.skill_usage_file(skill.source), skill.name, via)
-
-    def skill_usage(self, source: str) -> dict[str, "SkillUse"]:
-        from penna.context.skills.usage import read_totals
-
+    def skill_usage(self, source: str) -> dict[str, SkillUse]:
         return read_totals(self.skill_usage_file(source))
 
     def rescan_memories(self) -> list["MemoryHeader"]:

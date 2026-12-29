@@ -461,6 +461,7 @@ class Agent:
                     proj_store,
                     self.services.model_pool,
                     workspace_root=self.scope.workdir,
+                    session=self.scope.session,
                 )
             except asyncio.CancelledError:
                 raise
@@ -495,6 +496,7 @@ class Agent:
             boundary=boundary,
             existing_headers=headers,
             workdir=self.scope.workdir,
+            session=self.scope.session,
         )
         if boundary != "session_end":
             self._schedule_post_extraction_consolidation(res)
@@ -514,6 +516,7 @@ class Agent:
             existing_headers=headers,
             workdir=self.scope.workdir,
             on_written=None if boundary == "session_end" else self._schedule_post_extraction_consolidation,
+            session=self.scope.session,
         )
 
     def _recorded(self, events: list[ev.HookRan]) -> list[ev.HookRan]:
