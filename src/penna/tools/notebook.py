@@ -1,4 +1,4 @@
-"""Deferred NotebookEdit tool for cell-level editing of Jupyter (.ipynb) files locally and over Remote SSH."""
+"""NotebookEdit tool for cell-level editing of Jupyter (.ipynb) files locally and over Remote SSH."""
 
 from __future__ import annotations
 
@@ -567,8 +567,8 @@ def _dispatch_notebook_tool(
     return run
 
 
-def notebook_tools(*, defer: bool = True) -> list[Tool]:
-    """Build the deferred NotebookEdit tool for local and remote SSH workspaces."""
+def notebook_tools(*, defer: bool = False) -> list[Tool]:
+    """Build the NotebookEdit tool for local and remote SSH workspaces."""
     return [
         Tool(
             name="NotebookEdit",

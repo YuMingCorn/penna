@@ -377,14 +377,43 @@ class CassetteReplayServer:
         self._thread: threading.Thread | None = None
         self.base_url = ""
 
-        # Index recorded entries by (tag, task_key, turn_index) and fallback (task_key, turn_index)
-        self._by_tagged_key: dict[tuple[str, str, int], CassetteEntry] = {}
-        self._by_key: dict[tuple[str, int], CassetteEntry] = {}
+        # Index recorded entries by (tag, task_key, turn_index) and fallback (task_key, turn_index).
+        # When turn_index == 1 reappears (e.g. --resume appending a new run after an interrupted
+        # attempt), clear all prior turns for that task so stale attempts and ghost tail turns vanish.
+        tagged_runs: dict[tuple[str, str], dict[int, CassetteEntry]] = {}
+        untagged_runs: dict[str, dict[int, CassetteEntry]] = {}
         for entry in self._entries:
-            self._by_tagged_key[(entry.tag, entry.task_key, entry.turn_index)] = entry
-            self._by_key.setdefault((entry.task_key, entry.turn_index), entry)
+            tagged_task = (entry.tag, entry.task_key)
+            if entry.turn_index == 1 or tagged_task not in tagged_runs:
+                tagged_runs[tagged_task] = {}
+            tagged_runs[tagged_task][entry.turn_index] = entry
 
-        first_model = next((e.model for e in self._entries if e.model), "cassette-replay-model")
+            if entry.turn_index == 1 or entry.task_key not in untagged_runs:
+                untagged_runs[entry.task_key] = {}
+            untagged_runs[entry.task_key][entry.turn_index] = entry
+
+        self._tagged_task_keys: frozenset[tuple[str, str]] = frozenset(tagged_runs)
+        self._by_tagged_key: dict[tuple[str, str, int], CassetteEntry] = {
+            (tag, tk, turn_idx): ent
+            for (tag, tk), turns in tagged_runs.items()
+            for turn_idx, ent in turns.items()
+        }
+        self._by_key: dict[tuple[str, int], CassetteEntry] = {
+            (tk, turn_idx): ent
+            for tk, turns in untagged_runs.items()
+            for turn_idx, ent in turns.items()
+        }
+        winning_entry_ids = {
+            id(ent) for turns in tagged_runs.values() for ent in turns.values()
+        }
+        self._seq_entries: list[CassetteEntry] = [
+            ent for ent in self._entries if id(ent) in winning_entry_ids
+        ]
+
+        first_model = next(
+            (e.model for e in self._seq_entries if e.model),
+            "cassette-replay-model",
+        )
         self.model = config.model_override or first_model
 
     @property
@@ -426,13 +455,16 @@ class CassetteReplayServer:
 
             entry: CassetteEntry | None = None
             if active_tag:
-                entry = self._by_tagged_key.get((active_tag, task_key, turn_index))
-            if entry is None:
+                if (active_tag, task_key) in self._tagged_task_keys:
+                    entry = self._by_tagged_key.get((active_tag, task_key, turn_index))
+                else:
+                    entry = self._by_key.get((task_key, turn_index))
+            else:
                 entry = self._by_key.get((task_key, turn_index))
 
             if entry is None and self._config.mode == "sequential":
-                while self._seq_cursor < len(self._entries):
-                    cand = self._entries[self._seq_cursor]
+                while self._seq_cursor < len(self._seq_entries):
+                    cand = self._seq_entries[self._seq_cursor]
                     self._seq_cursor += 1
                     if not active_tag or not cand.tag or cand.tag == active_tag:
                         entry = cand

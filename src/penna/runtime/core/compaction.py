@@ -332,7 +332,7 @@ def _record_sources(agent: Agent) -> str:
     parts: list[str] = []
     if session.persist:
         parts.append(
-            "Use ToolSearch to load ReadSessionArchive when you need to inspect or search "
+            "Use ReadSessionArchive when you need to inspect or search "
             "original pre-compaction conversation turns."
         )
     if session.trace is not None:

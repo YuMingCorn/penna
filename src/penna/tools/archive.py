@@ -529,8 +529,8 @@ def _resolve_output_limit(ctx: ToolContext, *, tool_name: str, max_output: int) 
     return max_output or int_constant("TOOL_MAX_OUTPUT")
 
 
-def read_session_archive_tool(*, defer: bool = True, max_output: int = 0) -> Tool:
-    """Create the deferred read-only ReadSessionArchive tool over the Session WAL."""
+def read_session_archive_tool(*, defer: bool = False, max_output: int = 0) -> Tool:
+    """Create the read-only ReadSessionArchive tool over the Session WAL."""
     def _read_and_render(path: Path, spec: ArchiveQuery, known_secrets: tuple[str, ...]) -> ToolOutput:
         if not path.is_file():
             return ToolOutput(f"Error: session archive file not found: {path}", is_error=True)
@@ -580,7 +580,7 @@ def read_session_archive_tool(*, defer: bool = True, max_output: int = 0) -> Too
     )
 
 
-def archive_tools(*, defer: bool = True) -> list[Tool]:
+def archive_tools(*, defer: bool = False) -> list[Tool]:
     """Return the session archive tool suite."""
     return [read_session_archive_tool(defer=defer)]
 

@@ -259,8 +259,10 @@ def test_plan_mode_prompts_and_shell_guidance(tmp_path: Path) -> None:
     assert "Chain independent commands with ;" in ps51_guide
 
     assert "Glob, Grep, Read" in EXPLORE_PROMPT
+    assert "ToolSearch" not in EXPLORE_PROMPT
     assert "python/jq/sed/awk" in EXPLORE_PROMPT
-    assert "Glob, Grep, and Read" in PLAN_PROMPT
+    assert "Glob, Grep, Read, SymbolOutline, and RepoMap" in PLAN_PROMPT
+    assert "ToolSearch" not in PLAN_PROMPT
 
     lead = make_agent(tmp_path, FakeModel(), mode="plan")
     child = lead.spawn_child("explore-1", mode="plan")

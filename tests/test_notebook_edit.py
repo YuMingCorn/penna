@@ -157,25 +157,17 @@ async def test_registration_tool_search_and_edit_permission_inheritance(tmp_path
         reg = default_tools(is_remote=is_remote)
         nb_tool = reg.get("NotebookEdit")
         assert nb_tool is not None
-        assert nb_tool.defer is True
+        assert nb_tool.defer is False
         assert nb_tool.kind == "edit"
         assert nb_tool.read_only is False
         assert nb_tool.path_arg == "notebook_path"
         assert "NotebookEdit" in reg.edit_names()
 
         initial_names = {s["function"]["name"] for s in reg.schemas(include_deferred=False)}
-        assert "NotebookEdit" not in initial_names
+        assert "NotebookEdit" in initial_names
+        assert "ToolSearch" not in initial_names
 
-        search = reg.get("ToolSearch")
-        assert search is not None
-        res = await search.run({"query": "notebook"}, _make_local_ctx(tmp_path))
-        assert not _is_err(res)
-        assert "NotebookEdit" in _text_of(res)
-
-        after_names = {s["function"]["name"] for s in reg.schemas(include_deferred=False)}
-        assert "NotebookEdit" in after_names
-
-    nb_tool = notebook_tools(defer=True)[0]
+    nb_tool = notebook_tools()[0]
     engine = PermissionEngine.from_strings(
         allow=("Edit(notebooks/**)",),
         deny=("Edit(notebooks/locked.ipynb)",),

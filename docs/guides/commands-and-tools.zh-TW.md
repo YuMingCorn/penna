@@ -119,7 +119,7 @@
 
 ## 內建、延遲與選配工具
 
-標示為 **延遲**（Deferred）的工具在初始系統提示中省略完整 JSON Schema，待模型透過 `ToolSearch` 按需載入。
+所有內建工具於 Turn 0 常駐載入，使非 MCP 工作階段的 `tools[]` 全程不變以保護 KV-cache 前綴命中；透過 `ToolSearch` 的 **延遲**（Deferred）載入僅保留給外部 MCP 工具，且在沒有可見延遲工具時自動省略 `ToolSearch`。
 
 ### `default_tools()` 核心工具
 
@@ -130,21 +130,21 @@
 | `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊、選用縮排容錯，以及暖機 LSP 編輯後錯誤診斷。 |
 | `Glob` | 否 | 以 glob 樣式搜尋檔案並按最新修改時間排序，略過忽略目錄與 `.env` 檔。 |
 | `Grep` | 否 | 執行正規表達式搜尋，支援 `content`、`files_with_matches` 與 `count` 模式。 |
-| `NotebookEdit` | 是 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
+| `NotebookEdit` | 否 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
 | `Bash` | 否 | 於作用中 OS 沙盒內執行 shell 指令。設定 `--ssh` 時則透過 SSH 遠端管線執行。 |
-| `BashOutput` | 是 | 讀取背景 shell 工作的單次輸出快照。請勿搭配 `sleep` 迴圈輪詢；事件驅動等待請改用 `Bash(run_in_background=true)` 或 `Monitor`。 |
+| `BashOutput` | 否 | 讀取背景 shell 工作的單次輸出快照。請勿搭配 `sleep` 迴圈輪詢；事件驅動等待請改用 `Bash(run_in_background=true)` 或 `Monitor`。 |
 | `Monitor` | 否 | 將指令或背景 shell 工作的即時 stdout 新行串流為回合事件（取代 `sleep` 輪詢迴圈）。 |
 | `KillShell` | 否 | 終止執行中的背景 shell 工作。 |
 | `WebFetch` | 否 | 在 `WEB_FETCH_MAX_BYTES` 上限內抓取 HTTP 或 HTTPS 內容。 |
 | `AskUser` | 否 | 以結構化問題或選項選單詢問使用者。 |
-| `ToolSearch` | 否 | 搜尋並按需啟用延遲工具的完整 Schema。 |
+| `ToolSearch` | 否（僅 MCP） | 搜尋並按需啟用延遲 MCP 工具的完整 Schema；無可見延遲工具時自動省略。 |
 | `WriteArtifact` | 否 | 在 Session Bundle 內建立或更新版本化工作階段產出物（plan、spec、design、report、walkthrough、diagram、visual、data 或 note），不碰工作區檔案；`plan` 模式與未信任工作區皆可使用（僅主代理可用）。 |
 | `ReadArtifact` | 否 | 列出工作階段產出物或讀取指定產出物（最新版或歷史版本），主代理與子代理皆可使用。 |
-| `ReadSessionArchive` | 是 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
-| `SymbolOutline` | 是 | 於本機工作區擷取 AST 符號大綱（SSH 遠端模式省略）。 |
-| `RepoMap` | 是 | 於本機工作區產生精簡儲存庫符號地圖（SSH 遠端模式省略）。 |
-| `LspQuery` | 是 | 於本機工作區按需查詢語言伺服器（`definition`、`references`、`hover`、`diagnostics` 或 `document_symbols`，SSH 遠端模式省略）。 |
-| `WebSearch` | 是 | 選配網頁搜尋工具，僅在設定搜尋供應商時啟用。 |
+| `ReadSessionArchive` | 否 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
+| `SymbolOutline` | 否 | 於本機工作區擷取 AST 符號大綱（SSH 遠端模式省略）。 |
+| `RepoMap` | 否 | 於本機工作區產生精簡儲存庫符號地圖（SSH 遠端模式省略）。 |
+| `LspQuery` | 否 | 於本機工作區按需查詢語言伺服器（`definition`、`references`、`hover`、`diagnostics` 或 `document_symbols`，SSH 遠端模式省略）。 |
+| `WebSearch` | 否 | 選配網頁搜尋工具，僅在設定搜尋供應商時啟用。 |
 
 ### `WebSearch` 供應商設定
 

@@ -1,4 +1,4 @@
-"""On-demand pure-stdlib async JSON-RPC 2.0 LSP client, manager, and deferred LspQuery tool."""
+"""On-demand pure-stdlib async JSON-RPC 2.0 LSP client, manager, and LspQuery tool."""
 
 from __future__ import annotations
 
@@ -1348,8 +1348,8 @@ async def _run_lsp_query(args: dict[str, object], ctx: ToolContext) -> ToolOutpu
     return ToolOutput(text, is_error=text.startswith("Error:"))
 
 
-def lsp_tools(*, defer: bool = True) -> list[Tool]:
-    """Return the deferred read-only LspQuery tool."""
+def lsp_tools(*, defer: bool = False) -> list[Tool]:
+    """Return the read-only LspQuery tool."""
     return [
         Tool(
             name="LspQuery",

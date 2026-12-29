@@ -144,6 +144,9 @@ TOP_LEVEL_RESULT_FILES: tuple[str, ...] = (
     "summary.json",
     "scorecard.md",
     "chart.svg",
+    "gate_report.json",
+    "proxy_ledger.jsonl",
+    "trajectories.atif.jsonl",
 )
 _RUN_METRICS_FIELDS: frozenset[str] = frozenset(f.name for f in fields(RunMetrics))
 _REQUIRED_RUN_METRICS_KEYS: frozenset[str] = frozenset({
@@ -462,11 +465,17 @@ def pack_results_bundle(
         raise FileNotFoundError(f"No benchmark result files found in {results_dir}")
 
     if include_raw:
-        raw_root = src_dir / "raw"
-        if raw_root.is_dir():
-            for fp in sorted(p for p in raw_root.rglob("*") if p.is_file() and not p.name.endswith(".part")):
-                rel = fp.relative_to(src_dir).as_posix()
-                collected.append((rel, fp))
+        for subdir_name in ("raw", "cassettes"):
+            sub_root = src_dir / subdir_name
+            if sub_root.is_dir() and not sub_root.is_symlink():
+                sub_files = sorted(
+                    p
+                    for p in sub_root.rglob("*")
+                    if not p.is_symlink() and p.is_file() and not p.name.endswith(".part")
+                )
+                for fp in sub_files:
+                    rel = fp.relative_to(src_dir).as_posix()
+                    collected.append((rel, fp))
 
     entries: list[BundleFileEntry] = []
     for rel, fp in collected:

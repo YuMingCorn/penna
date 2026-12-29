@@ -265,13 +265,17 @@ def test_h8_importing_penna_tools_keeps_lsp_lazy() -> None:
     assert proc.stdout.strip() == "False"
 
 
-def test_default_tools_registers_deferred_lsp_only_locally() -> None:
+def test_default_tools_registers_eager_lsp_only_locally() -> None:
     local_reg = default_tools(is_remote=False)
     tool = local_reg.get("LspQuery")
     assert tool is not None
-    assert tool.defer is True
+    assert tool.defer is False
     assert tool.read_only is True
     assert tool.kind == "read"
+    local_names = {s["function"]["name"] for s in local_reg.schemas(include_deferred=False)}
+    assert "LspQuery" in local_names
+    assert "ToolSearch" not in local_names
+    assert lsp_tools(defer=True)[0].defer is True
 
     remote_reg = default_tools(is_remote=True)
     assert remote_reg.get("LspQuery") is None

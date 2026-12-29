@@ -7,6 +7,19 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-30
+
+### Changed
+
+- Loaded all built-in tools eagerly on Turn 0 (`SymbolOutline`, `RepoMap`, `LspQuery`, `NotebookEdit`, `ReadSessionArchive`, `BashOutput`, `WebSearch`, `EnterWorktree`, `ExitWorktree`) and removed `-p` print-mode built-in deferral (`defer_in_print`), eliminating mid-session Token-0 `tools[]` mutations and KV-cache busts in non-MCP sessions (`src/penna/tools/`, `src/penna/cli/app.py`, `src/penna/context/prompt.py`, `src/penna/runtime/agent/defs.py`, `src/penna/runtime/core/compaction.py`).
+- Reserved `ToolSearch` and `<deferred-tools>` strictly for external MCP tools and automatically omitted `ToolSearch` from `ToolRegistry.schemas(include_deferred=False)` whenever no visible deferred tools exist (`src/penna/tools/base.py`).
+- Updated English and Traditional Chinese tool reference guides (`docs/guides/commands-and-tools.md`, `docs/guides/commands-and-tools.zh-TW.md`).
+
+### Fixed
+
+- Omitted `--high-mem` for single-shape Colab GPUs (`L4`, `G4`, `H100`) that reject `shape=hm` with HTTP 400, enforced `vllm>=0.36.0`, and supported reusing an already-running remote model server (`scripts/colab_bench.py`, `tests/test_colab_bench.py`).
+- Hardened benchmark offline cassette replay (`--resume` stale-attempt turn eviction), `CanItEdit` uninstalled-package filtering with cap backfill, multi-session trace retention, and v1 result bundle packaging (`benchmarks/core/cassette_replay.py`, `benchmarks/core/metering_proxy.py`, `benchmarks/run_bench.py`, `benchmarks/runners.py`, `benchmarks/suites/coding_ext.py`, `tests/test_cassette_replay.py`, `tests/test_bench_packaging_and_traces.py`).
+
 ## [0.14.1] - 2026-12-29
 
 ### Added

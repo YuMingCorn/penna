@@ -90,23 +90,64 @@ _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
 _DEFAULT_UPSTREAM_TIMEOUT_S = 600.0
 _STREAM_CHUNK_SIZE = 4096
 
-_EPHEMERAL_SANDBOX_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/][^\s\"'<>|]*?|/(?:tmp|var/folders|private/var/folders)[^\s\"'<>|]*?)"
-    r"penna_bench_[A-Za-z0-9_-]+"
+_VOLATILE_USER_BLOCK_RE = re.compile(
+    r"<(?P<tag>system-reminder|memory-context|selected-memories)\b[^>]*>.*?</(?P=tag)>",
+    re.DOTALL | re.IGNORECASE,
 )
-_SANDBOX_TOKEN_RE = re.compile(r"penna_bench_[A-Za-z0-9_-]+")
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+_OS_TEMP_ROOT_RE = re.compile(
+    r"(?:"
+    r"(?://\?/)?[A-Za-z]:/Users/[^\r\n\"'`<>|:/]+/AppData/Local/Temp"
+    r"|(?://\?/)?[A-Za-z]:/(?:Windows/)?[Tt]emp"
+    r"|/private/var/folders/[^/\s\"'`<>|]+/[^/\s\"'`<>|]+/T"
+    r"|/var/folders/[^/\s\"'`<>|]+/[^/\s\"'`<>|]+/T"
+    r"|/private/tmp"
+    r"|/var/tmp"
+    r"|/tmp"
+    r")(?=/|$|[\s\"'`<>|,;:.])"
+)
+
+_BENCH_RUNNER_TOKEN_PATTERN = (
+    r"(?:(?:penna|raw|minimal|mcode|peer)_bench|mcode_provider_tpl)"
+    r"_[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+)
+
+_BENCH_SANDBOX_PATH_RE = re.compile(
+    r"(?:<TMPDIR>/|(?:(?://\?/)?[A-Za-z]:)?/[^\s\"'`<>|:=,]*?/)?"
+    + _BENCH_RUNNER_TOKEN_PATTERN
+)
+
+_SYSTEM_EPHEMERAL_SANDBOX_RE = re.compile(
+    r"(?:(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s\"'`<>|]*?[\\/]|/[^\s\"'`<>|:=,]*?/)?"
+    + _BENCH_RUNNER_TOKEN_PATTERN
+)
 
 
 def _normalize_cassette_text(text: str) -> str:
-    """Normalize ephemeral temp sandbox paths so cassette fingerprints match across runs."""
-    out = _EPHEMERAL_SANDBOX_RE.sub("<PENNA_SANDBOX>", text)
-    return _SANDBOX_TOKEN_RE.sub("<PENNA_SANDBOX>", out)
+    """Normalize volatile reminder/memory blocks, OS path formats, and temp sandboxes for task_key."""
+    normalized_newlines = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = _VOLATILE_USER_BLOCK_RE.sub("", normalized_newlines)
+    stripped = _EXCESS_BLANK_LINES_RE.sub("\n\n", stripped).strip()
+    if not stripped and normalized_newlines.strip():
+        candidate = normalized_newlines.strip()
+    else:
+        candidate = stripped
+    slash_norm = candidate.replace("\\", "/")
+    tmp_norm = _OS_TEMP_ROOT_RE.sub("<TMPDIR>", slash_norm)
+    return _BENCH_SANDBOX_PATH_RE.sub("<BENCH_SANDBOX>", tmp_norm)
 
 
-def _message_text_for_hash(msg: Mapping[str, object]) -> str:
+def _normalize_system_prompt_text(text: str) -> str:
+    """Normalize only ephemeral runner sandbox paths so full system-prompt drift stays observable."""
+    normalized_newlines = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _SYSTEM_EPHEMERAL_SANDBOX_RE.sub("<BENCH_SANDBOX>", normalized_newlines)
+
+
+def _extract_raw_message_text(msg: Mapping[str, object]) -> str:
     content = msg.get("content")
     if isinstance(content, str):
-        return _normalize_cassette_text(content)
+        return content
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
@@ -114,8 +155,15 @@ def _message_text_for_hash(msg: Mapping[str, object]) -> str:
                 parts.append(str(item["text"]))
             else:
                 parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
-        return _normalize_cassette_text("\n".join(parts))
-    return _normalize_cassette_text(json.dumps(content, sort_keys=True, ensure_ascii=False))
+        return "\n".join(parts)
+    return json.dumps(content, sort_keys=True, ensure_ascii=False)
+
+
+def _message_text_for_hash(msg: Mapping[str, object], *, strip_volatile: bool = True) -> str:
+    raw_text = _extract_raw_message_text(msg)
+    if strip_volatile:
+        return _normalize_cassette_text(raw_text)
+    return _normalize_system_prompt_text(raw_text)
 
 
 def extract_cassette_fingerprint(body: Mapping[str, object]) -> dict[str, object]:
@@ -129,14 +177,14 @@ def extract_cassette_fingerprint(body: Mapping[str, object]) -> dict[str, object
     first_user_text = ""
     for msg in messages:
         if msg.get("role") == "user":
-            first_user_text = _message_text_for_hash(msg)
+            first_user_text = _message_text_for_hash(msg, strip_volatile=True)
             break
     if not first_user_text and messages:
-        first_user_text = _message_text_for_hash(messages[0])
+        first_user_text = _message_text_for_hash(messages[0], strip_volatile=False)
     task_key = hashlib.sha256(first_user_text.encode("utf-8")).hexdigest()
 
     sys_parts = [
-        _message_text_for_hash(msg)
+        _message_text_for_hash(msg, strip_volatile=False)
         for msg in messages
         if msg.get("role") in ("system", "developer")
     ]

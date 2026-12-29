@@ -154,7 +154,7 @@ def mode_blocks(mode: str, *, today: str | None = None, is_lead: bool = True) ->
             blocks.append(Block(
                 "plan 模式提示",
                 "You are in PLAN MODE: mutating tools are hidden and only read-only tools work. "
-                "Use dedicated read-only tools (Read, Glob, Grep; SymbolOutline/RepoMap via ToolSearch) for all file reading, "
+                "Use dedicated read-only tools (Read, Glob, Grep, SymbolOutline, RepoMap) for all file reading, "
                 "searching, and listing, and reserve Bash ONLY for simple read-only git or listing commands "
                 "(avoiding shell scripts, {...}, (...), sed/awk/jq/python). "
                 "Investigate thoroughly, then present a clear plan and wait for the user to switch modes "
@@ -164,7 +164,7 @@ def mode_blocks(mode: str, *, today: str | None = None, is_lead: bool = True) ->
             blocks.append(Block(
                 "plan 模式提示",
                 "You are running in READ-ONLY mode (plan): mutating tools are hidden and only read-only tools work. "
-                "Use Read, Glob, Grep (or SymbolOutline/RepoMap via ToolSearch) for file reading and search; reserve Bash strictly for "
+                "Use Read, Glob, Grep, SymbolOutline, and RepoMap for file reading and search; reserve Bash strictly for "
                 "simple read-only git/listing commands (no scripts, {...}, (...), or mutating flags).",
             ))
     if mode == "auto":

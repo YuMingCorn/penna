@@ -490,18 +490,14 @@ async def test_lead_worktree_tools_defer_discovery_exclusions_and_render_specs(t
         enter_t = agent.scope.tools.get("EnterWorktree")
         exit_t = agent.scope.tools.get("ExitWorktree")
         assert enter_t is not None and exit_t is not None
-        assert enter_t.defer is True and enter_t.read_only is False
-        assert exit_t.defer is True and exit_t.read_only is False
+        assert enter_t.defer is False and enter_t.read_only is False
+        assert exit_t.defer is False and exit_t.read_only is False
 
         _, initial_schemas = agent.main_request()
         initial_names = {s["function"]["name"] for s in initial_schemas}
-        assert "EnterWorktree" not in initial_names
-        assert "ExitWorktree" not in initial_names
-
-        search_res = await _call_tool(agent, "ToolSearch", {"query": "worktree"})
-        assert not search_res.is_error
-        assert "EnterWorktree" in search_res.content
-        assert "ExitWorktree" in search_res.content
+        assert "EnterWorktree" in initial_names
+        assert "ExitWorktree" in initial_names
+        assert "ToolSearch" not in initial_names
 
         assert "EnterWorktree" in EXCLUDED_TOOLS
         assert "ExitWorktree" in EXCLUDED_TOOLS

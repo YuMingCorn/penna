@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from penna.tools.base import (
@@ -37,23 +36,23 @@ def default_tools(
     )
 
     reg = ToolRegistry()
-    deferred_symbols = [] if is_remote else [replace(t, defer=True) for t in symbols.symbol_tools()]
-    deferred_lsp = [] if is_remote else lsp.lsp_tools(defer=True)
+    local_symbols = [] if is_remote else symbols.symbol_tools()
+    local_lsp = [] if is_remote else lsp.lsp_tools()
     extra: list[Tool] = []
     if web_search is not None and web_search.provider.strip():
         from penna.tools.web_search import web_search_tool
 
-        extra.append(web_search_tool(web_search, defer=True))
+        extra.append(web_search_tool(web_search))
     reg.add(
         *files.file_tools(edit_reindent),
-        *notebook.notebook_tools(defer=True),
+        *notebook.notebook_tools(),
         *bash.bash_tools(is_remote=is_remote, shell_label=remote_shell_label),
         *web.web_tools(),
         *ask_user.ask_user_tools(),
         *artifacts.artifact_tools(),
-        *archive.archive_tools(defer=True),
-        *deferred_symbols,
-        *deferred_lsp,
+        *archive.archive_tools(),
+        *local_symbols,
+        *local_lsp,
         *extra,
         tool_search_tool(reg),
     )

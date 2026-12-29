@@ -759,8 +759,13 @@ def test_all_registered_tool_schemas_valid_and_bounded() -> None:
                 for prop_name, prop_schema in props.items():
                     _assert_valid_property_schema(prop_schema, f"{label}.{name}.{prop_name}")
 
-        core_payload = json.dumps(default_tools().schemas(include_deferred=False), ensure_ascii=False)
-        assert len(core_payload) <= 8_000
+        default_reg = default_tools()
+        active_schemas = default_reg.schemas(include_deferred=False)
+        active_names = {s["function"]["name"] for s in active_schemas}
+        assert "ToolSearch" not in active_names
+        assert default_reg.render_deferred_catalog() == ""
+        core_payload = json.dumps(active_schemas, ensure_ascii=False)
+        assert len(core_payload) <= 13_000
 
 
 @_PROPS

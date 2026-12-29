@@ -75,28 +75,19 @@ def _seed_raw_wal(path: Path, records: list[dict[str, object]]) -> None:
 
 
 @pytest.mark.parametrize("is_remote", [False, True])
-def test_default_tools_registers_read_session_archive_deferred(is_remote: bool, tmp_path: Path) -> None:
+def test_default_tools_registers_read_session_archive_eagerly(is_remote: bool) -> None:
     reg = default_tools(is_remote=is_remote, remote_shell_label="bash" if is_remote else None)
     tool = reg.get("ReadSessionArchive")
     assert tool is not None
-    assert tool.defer is True
+    assert tool.defer is False
     assert tool.read_only is True
     assert tool.auto_allow is True
     assert tool.kind == "other"
     assert len(tool.description) <= 600
 
-    initial_names = {entry["function"]["name"] for entry in reg.schemas(include_deferred=False)}
-    assert "ReadSessionArchive" not in initial_names
-
-    search = reg.get("ToolSearch")
-    assert search is not None
-    ctx = _make_ctx(tmp_path, session=None)
-    result = asyncio.run(search.run({"query": "select:ReadSessionArchive"}, ctx))
-    assert not result.is_error
-    assert "ReadSessionArchive" in result.content
-
     active_names = {entry["function"]["name"] for entry in reg.schemas(include_deferred=False)}
     assert "ReadSessionArchive" in active_names
+    assert "ToolSearch" not in active_names
 
     raw_args: dict[str, object] = {"query": None, "around_turn": None, "window": None, "max_chars": None}
     assert tool.normalize_args is not None
@@ -398,13 +389,13 @@ def test_read_session_archive_under_session_turn_lock_keeps_persistence_and_read
     assert "Locked turn 2." in output
 
 
-def test_record_sources_points_to_tool_search_and_archive_without_raw_jsonl(tmp_path: Path) -> None:
+def test_record_sources_points_to_archive_without_tool_search_or_raw_jsonl(tmp_path: Path) -> None:
     model = SimpleNamespace(name="dummy")
 
     persisted = Session.create(tmp_path, persist=True, trace_enabled=False)
     agent_persist = make_agent(tmp_path, model, session=persisted)
     text_persist = _record_sources(agent_persist)
-    assert "ToolSearch" in text_persist
+    assert "ToolSearch" not in text_persist
     assert "ReadSessionArchive" in text_persist
     assert ".jsonl" not in text_persist
     assert "read it with Read" not in text_persist
@@ -413,7 +404,7 @@ def test_record_sources_points_to_tool_search_and_archive_without_raw_jsonl(tmp_
     try:
         agent_traced = make_agent(tmp_path, model, session=traced)
         text_traced = _record_sources(agent_traced)
-        assert "ToolSearch" in text_traced
+        assert "ToolSearch" not in text_traced
         assert "ReadSessionArchive" in text_traced
         assert "trace directory" in text_traced
         assert ".jsonl" not in text_traced
@@ -430,4 +421,5 @@ def test_archive_tools_factory_returns_read_session_archive() -> None:
     tools = archive_tools()
     assert len(tools) == 1
     assert tools[0].name == "ReadSessionArchive"
-    assert tools[0].defer is True
+    assert tools[0].defer is False
+    assert archive_tools(defer=True)[0].defer is True
