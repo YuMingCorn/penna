@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -26,10 +28,12 @@ from .harness import (
 )
 
 
-def _closed_local_port() -> int:
+@contextmanager
+def _closed_local_port() -> Iterator[int]:
+    """Reserve a loopback port without calling listen() so connects fail with ECONNREFUSED and no xdist worker can reuse it."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+        yield int(s.getsockname()[1])
 
 
 def _penna_env(home: Path) -> dict[str, str]:
@@ -166,28 +170,28 @@ def test_e2e_dead_localhost_server_fails_fast_under_10s(tmp_path: Path):
     home = tmp_path / "home"
     work.mkdir()
     home.mkdir()
-    dead_port = _closed_local_port()
-    t0 = time.perf_counter()
-    proc = subprocess.run(
-        [
-            sys.executable, "-m", "penna",
-            "--workdir", str(work),
-            "--base-url", f"http://127.0.0.1:{dead_port}/v1",
-            "--model", "fake",
-            "--api-key", "local",
-            "--trust",
-            "--output-format", "json",
-            "-p", "hi",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-        env=_penna_env(home),
-    )
-    elapsed = time.perf_counter() - t0
+    with _closed_local_port() as dead_port:
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "penna",
+                "--workdir", str(work),
+                "--base-url", f"http://127.0.0.1:{dead_port}/v1",
+                "--model", "fake",
+                "--api-key", "local",
+                "--trust",
+                "--output-format", "json",
+                "-p", "hi",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            env=_penna_env(home),
+        )
+        elapsed = time.perf_counter() - t0
     assert proc.returncode != 0
     assert elapsed < 10.0, f"dead localhost took too long: {elapsed:.2f}s"
     assert "Traceback (most recent call last)" not in proc.stderr
