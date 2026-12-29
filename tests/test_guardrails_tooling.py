@@ -1,4 +1,4 @@
-"""Behavioral tests for the AI-Native guardrails, CODEBASE_MAP generator, startup probe, and verify runner.
+"""Behavioral tests for the AI-Native guardrails, CODEMAP generator, startup probe, and verify runner.
 
 Tests construct real temporary repositories and run the real engines without mocking the code under test.
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -907,7 +908,41 @@ def test_codemap_indexes_web_frontend_and_detects_staleness(tmp_path: Path) -> N
         "export const EXTRA = true;\n",
         encoding="utf-8",
     )
-    assert "STALE CODEBASE_MAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+    assert "STALE CODEMAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+
+
+def test_codemap_orders_layers_topologically_and_counts_root_main(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    main_text = result.files[codemap.MAP_REL]
+
+    header_match = re.search(r"\((\d+) Python files,", main_text)
+    assert header_match is not None
+    header_count = int(header_match.group(1))
+
+    sec1 = main_text.split("## 1. Architecture Layers", 1)[1].split("## 2.", 1)[0]
+    table_subpkgs = re.findall(r"^\| (?:\[`([^`/]+)/`\]\([^)]+\)|`([^`/]+)/`) \|", sec1, flags=re.MULTILINE)
+    ordered = [a or b for a, b in table_subpkgs]
+    assert set(ordered) == set(guard.SUBPACKAGE_ALLOWLIST)
+    seen: set[str] = set()
+    for sp in ordered:
+        missing_deps = guard.SUBPACKAGE_ALLOWLIST[sp] - seen
+        assert not missing_deps, f"{sp} rendered before allowed deps {sorted(missing_deps)}"
+        seen.add(sp)
+
+    sec4 = main_text.split("## 4. Module Index", 1)[1].split("## 5.", 1)[0]
+    sec4_subpkgs = re.findall(r"^### `([^`/]+)/`", sec4, flags=re.MULTILINE)
+    assert sec4_subpkgs == [sp for sp in ordered if sp in sec4_subpkgs]
+
+    bullets = [line for line in sec4.splitlines() if line.startswith("- `")]
+    assert len(bullets) == header_count
+
+    pkg_root_section = sec4.split("### Package Root", 1)[1].split("### ", 1)[0]
+    assert "- `__init__.py` (" in pkg_root_section
+    assert "- `__main__.py` (" in pkg_root_section
+    root_detail = result.files[codemap.DETAIL_DIR_REL / f"{codemap.ROOT_DETAIL_NAME}.md"]
+    assert "## `src/penna/__main__.py` (" in root_detail
 
 
 def test_verify_web_static_freshness_detects_missing_stale_and_crlf(tmp_path: Path) -> None:

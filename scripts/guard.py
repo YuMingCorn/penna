@@ -300,7 +300,7 @@ def parse_penna_modules(pkg_dir: Path) -> list[ParsedModule]:
         if parts[-1] == "__init__":
             parts = parts[:-1]
         mod_name = ".".join(parts)
-        subpkg = parts[1] if len(parts) >= 2 else "<root>"
+        subpkg = "<root>" if len(rel.parts) == 1 else parts[1]
         pkg_parts = tuple(parts if py.name == "__init__.py" else parts[:-1])
         source = py.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py))

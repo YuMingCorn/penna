@@ -6,7 +6,7 @@ Penna 是執行於本機終端機與本機迴路 Web Studio 的程式碼與資�
 
 ## 套件邊界
 
-`src/penna/` 分為 12 個領域子套件（234 支 Python 檔案，116,143 行）。`tests/test_architecture_layers.py` 與 `scripts/guard.py` 強制檢查跨子套件的無循環相依圖。執行 `uv run python scripts/codemap.py` 可重新產生 `CODEBASE_MAP.md` 中的 AST 索引與檔案計數。
+`src/penna/` 分為 12 個領域子套件（234 支 Python 檔案，116,143 行）。`tests/test_architecture_layers.py` 與 `scripts/guard.py` 強制檢查跨子套件的無循環相依圖。執行 `uv run python scripts/codemap.py` 可重新產生 `CODEMAP.md` 中的 AST 索引與檔案計數。
 
 | 子套件 | 職責 |
 |---|---|

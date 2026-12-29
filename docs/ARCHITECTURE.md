@@ -6,7 +6,7 @@ Penna is a local coding and data-analysis agent with a terminal UI and a loopbac
 
 ## Package boundaries
 
-`src/penna/` splits into 12 domain subpackages (234 Python files, 116,143 lines). `tests/test_architecture_layers.py` and `scripts/guard.py` enforce an acyclic dependency graph across them. Run `uv run python scripts/codemap.py` to regenerate the AST index and file counts in `CODEBASE_MAP.md`.
+`src/penna/` splits into 12 domain subpackages (234 Python files, 116,143 lines). `tests/test_architecture_layers.py` and `scripts/guard.py` enforce an acyclic dependency graph across them. Run `uv run python scripts/codemap.py` to regenerate the AST index and file counts in `CODEMAP.md`.
 
 | Subpackage | Responsibility |
 |---|---|

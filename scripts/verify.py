@@ -356,7 +356,7 @@ def run_tier(
         )
     )
 
-    # 2. Single-pass AST guard + CODEBASE_MAP freshness (+ CLI mypy ratchet in precommit/full)
+    # 2. Single-pass AST guard + CODEMAP freshness (+ CLI mypy ratchet in precommit/full)
     results.extend(_run_ast_and_codemap_step(root, with_mypy_cli=(tier in ("precommit", "full"))))
 
     # 3. Strict mypy on all 10 clean subpackages + package root (from pyproject.toml)
@@ -437,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--tighten",
         action="store_true",
-        help="Regenerate CODEBASE_MAP.md and monotonically tighten arch_baseline.json downward",
+        help="Regenerate CODEMAP.md and monotonically tighten arch_baseline.json downward",
     )
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()

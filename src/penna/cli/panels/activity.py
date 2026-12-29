@@ -1,4 +1,4 @@
-"""On-demand `/jobs` Background Activity Viewer and single-item Subagent detail viewer (ADR-0012).
+"""On-demand `/jobs` Background Activity Viewer and single-item Subagent detail viewer (ADR 0007).
 
 Unifies Background Subagents, Background Shell Jobs / Monitor Streams, and transient
 system activities in a pure 6-key D-pad Slot-Action List modal (top tabs, focusable

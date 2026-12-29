@@ -1765,7 +1765,7 @@ _EDIT_SWALLOWED: tuple[str, ...] = (
 
 def add_panel_bindings(kb: KeyBindings, get_panel: Callable[[], Any], on_closed: Callable[[Any], None],
                        *, filter: FilterOrBool = True, on_edit_change: Callable[[Any, bool], None] | None = None) -> None:
-    """Bind strict ADR-0012 6-key D-pad navigation (plus edit-mode Buffer keys) for modal panels.
+    """Bind strict ADR 0007 6-key D-pad navigation (plus edit-mode Buffer keys) for modal panels.
 
     Must be added after base bindings so modal handlers win priority; Esc stays non-eager so
     prompt_toolkit distinguishes standalone Esc from Alt+key sequences.

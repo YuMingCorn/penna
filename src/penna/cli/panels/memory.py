@@ -1,6 +1,6 @@
-"""Interactive memory inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0012).
+"""Interactive memory inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0007).
 
-互動式記憶檢視與管理面板（ADR 0012 純六鍵 D-pad Slot-Action List）。
+互動式記憶檢視與管理面板（ADR 0007 純六鍵 D-pad Slot-Action List）。
 
 透過回呼解耦記憶讀取、刪除、SHA-256 驗證、重建雜湊與專案記憶整併。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
