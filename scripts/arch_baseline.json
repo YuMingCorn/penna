@@ -28,7 +28,6 @@
     "context/plugins/marketplace.py": 1,
     "context/project.py": 3,
     "context/settings.py": 3,
-    "model/pool.py": 1,
     "permission/engine.py": 1,
     "permission/trust.py": 2,
     "tools/__init__.py": 2
@@ -78,7 +77,7 @@
     "context/config.py": 3,
     "context/settings.py": 5,
     "model/endpoint.py": 4,
-    "model/pool.py": 8,
+    "model/pool.py": 3,
     "model/sampling.py": 7,
     "runtime/agent/agent.py": 3,
     "runtime/agent/config.py": 3,
@@ -132,7 +131,7 @@
     "model/client.py": 28,
     "model/dialect.py": 7,
     "model/endpoint.py": 2,
-    "model/pool.py": 23,
+    "model/pool.py": 13,
     "model/providers/__init__.py": 1,
     "model/providers/anthropic.py": 59,
     "model/providers/base.py": 14,
@@ -141,7 +140,7 @@
     "model/sampling.py": 5,
     "model/structured.py": 20,
     "permission/checkpoint.py": 4,
-    "permission/engine.py": 41,
+    "permission/engine.py": 2,
     "runtime/agent/agent.py": 11,
     "runtime/agent/config.py": 13,
     "runtime/core/checks.py": 3,
@@ -272,10 +271,7 @@
   "missing_module_docstrings": {
     "cli/commands/session_cmd.py": 1,
     "cli/panels/panel.py": 1,
-    "context/memory/store.py": 1,
-    "context/session.py": 1,
-    "model/pool.py": 1,
-    "permission/engine.py": 1
+    "context/session.py": 1
   },
   "oversized_modules": {
     "cli/commands/session_cmd.py": 1819,
@@ -283,11 +279,7 @@
     "cli/panels/panel.py": 1816,
     "cli/screen/fullscreen.py": 1884,
     "context/compact.py": 1641,
-    "context/memory/store.py": 2149,
-    "context/session.py": 1561,
-    "model/pool.py": 2076,
-    "permission/engine.py": 1817,
-    "utils/attachments.py": 1580
+    "context/session.py": 1561
   },
   "high_fanout_modules": {
     "cli/app.py": 38,

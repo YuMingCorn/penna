@@ -4,15 +4,26 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import os
+
+import pytest
+
 from penna.context.compact import estimate_text
 from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
     INDEX_NAME,
     TOPIC_DESCRIPTION_MAX_CHARS,
     TOPIC_MAX_BYTES,
+    _HEADER_TOKENS_CACHE,
+    _HEADERS_FILE_CACHE,
     FileMemoryStore,
+    contain_path,
+    delete_memory,
+    keyword_select,
     lint_memory_topic,
     memory_prompt_section,
+    rehash_store,
+    verify_memory_hashes,
     write_memory_checked,
 )
 from penna.context.project import ProjectContext
@@ -374,3 +385,100 @@ def test_write_allows_brand_new_memory_files_recreate_after_delete_and_normal_wo
     res_ws = write_file({"file_path": str(ws_file), "content": "new workspace content\n"}, ctx)
     assert res_ws.startswith("Wrote ")
     assert ws_file.read_text(encoding="utf-8") == "new workspace content\n"
+
+
+@pytest.mark.parametrize(
+    "bad_manifest",
+    [
+        "{corrupt-json",
+        '{"version": 1, "files": "not-a-dict"}',
+    ],
+)
+def test_corrupt_hash_manifest_preserved_and_reported(tmp_path: Path, bad_manifest: str) -> None:
+    store = _make_store(tmp_path / "mem")
+    write_memory_checked(store, "a.md", _topic_md(body="alpha"))
+    manifest = store.root / HASH_MANIFEST_NAME
+    manifest.write_text(bad_manifest, encoding="utf-8")
+
+    report = verify_memory_hashes(store)
+    assert report.manifest_corrupt is True
+    assert not report.ok
+    assert report.untracked == ("a.md",)
+    assert manifest.read_text(encoding="utf-8") == bad_manifest
+
+    section = memory_prompt_section([store])
+    assert "## Integrity notice" in section
+    assert HASH_MANIFEST_NAME in section
+    assert "corrupt" in section
+
+    write_memory_checked(store, "b.md", _topic_md(body="beta"))
+    assert manifest.read_text(encoding="utf-8") == bad_manifest
+
+    delete_memory(store, "b.md")
+    assert manifest.read_text(encoding="utf-8") == bad_manifest
+
+    rehashed = rehash_store(store)
+    assert list(rehashed) == ["a.md"]
+    clean_report = verify_memory_hashes(store)
+    assert clean_report.ok is True
+    assert clean_report.manifest_corrupt is False
+
+
+def test_delete_memory_rechecks_reserved_file_inside_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _make_store(tmp_path / "mem")
+    topic = store.root / "topic.md"
+    index = store.root / INDEX_NAME
+    topic.write_text(_topic_md(body="keep"), encoding="utf-8")
+    index.write_text("- [Topic](topic.md) — keep\n", encoding="utf-8")
+
+    calls = 0
+
+    def _race_contain(raw: str, root: Path | str, root_real: str | None = None) -> Path:
+        nonlocal calls
+        resolved = contain_path(raw, root, root_real)
+        if resolved == topic:
+            calls += 1
+            if calls == 2:
+                return index
+        return resolved
+
+    monkeypatch.setattr("penna.context.memory.store.contain_path", _race_contain)
+    with pytest.raises(ValueError, match=f"cannot delete {INDEX_NAME}"):
+        delete_memory(store, "topic.md")
+
+    assert calls == 2
+    assert index.is_file()
+    assert topic.is_file()
+
+
+def test_headers_cache_invalidates_same_tick_same_size_overwrite_and_reuses_tokens(tmp_path: Path) -> None:
+    store = _make_store(tmp_path / "mem")
+    topic = store.root / "same_tick.md"
+    v1 = _topic_md(name="AlphaNode", description="Alpha initial token", body="body")
+    v2 = _topic_md(name="BravoNode", description="Bravo initial token", body="body")
+    assert len(v1.encode("utf-8")) == len(v2.encode("utf-8"))
+
+    _HEADERS_FILE_CACHE.clear()
+    _HEADER_TOKENS_CACHE.clear()
+    topic.write_text(v1, encoding="utf-8")
+    st1 = topic.stat()
+    first = store.headers()
+    assert [h.name for h in first] == ["AlphaNode"]
+    assert [h.name for h in keyword_select(first, "alphanode", 5)] == ["AlphaNode"]
+
+    # Overwrite with identical byte length and pinned mtime to simulate a coarse filesystem tick.
+    topic.write_text(v2, encoding="utf-8")
+    os.utime(topic, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+
+    second = store.headers()
+    assert [h.name for h in second] == ["BravoNode"]
+    assert [h.name for h in keyword_select(second, "bravonode", 5)] == ["BravoNode"]
+
+    # Clearing only _HEADER_TOKENS_CACHE must be restored directly from _HEADERS_FILE_CACHE.
+    _HEADER_TOKENS_CACHE.clear()
+    reloaded = store.headers()
+    assert [h.name for h in reloaded] == ["BravoNode"]
+    assert ("same_tick.md", "BravoNode", "Bravo initial token") in _HEADER_TOKENS_CACHE
