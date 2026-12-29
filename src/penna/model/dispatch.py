@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 from penna.model.client import ModelClient, unwrap_model_endpoint
+from penna.model.dialect import dialect_kv_isolated
 from penna.model.endpoint import (
     Endpoint,
     SlotReservation,
@@ -26,9 +27,16 @@ WORKLOAD_ROLES: dict[str, str] = {
 }
 
 SINGLE_SLOT_MEMORY_WARNING = (
-    "總 Slot 數僅為 1（單槽模式）：auto 召回改用零槽位 keyword 比對，"
+    "總 Slot 數僅為 1（單槽模式）：直接維持主對話並保護 KV Cache；"
+    "停用 LLM 壓縮／摘要／Sidecar、auto/llm 改用零槽位 keyword 比對，"
+    "並暫停對話中萃取（turn_batch／pre_compact），僅保留正常離開（/exit）萃取。"
+    "新增多 Slot 或第二節點即可恢復完整模式。"
+)
+
+SHARED_KV_MEMORY_WARNING = (
+    "共用本機槽位端點（llamacpp/ollama/lmstudio）：auto 召回改用零槽位 keyword 比對，"
     "並暫停回合中批次萃取（turn_batch）以保護主對話 KV Cache；"
-    "壓縮前（pre_compact）與正常離開（/exit）萃取仍維持啟用。新增多 Slot 或第二節點即可恢復完整模式。"
+    "壓縮前（pre_compact）與正常離開（/exit）萃取仍維持啟用。新增獨立 tier2 或輔助節點即可恢復完整 LLM 召回。"
 )
 
 
@@ -55,6 +63,8 @@ class SlotMemoryPolicy:
     warning: str
     resolved_recall: Literal["index_only", "keyword", "llm"] = "keyword"
     disabled_turn_batch_extraction: bool = False
+    shared_kv_protected: bool = False
+    disabled_llm_compaction: bool = False
 
 
 @runtime_checkable
@@ -89,6 +99,31 @@ def _has_auxiliary_recall_route(pool: object) -> bool:
     return True
 
 
+def _aux_shares_unsafe_lead_kv(pool: object, workload: str) -> bool:
+    """Return True when auxiliary `workload` routes to the same non-isolated local KV endpoint as lead."""
+    lead_ep_fn = getattr(pool, "lead_endpoint", None)
+    lead_ep = lead_ep_fn() if callable(lead_ep_fn) else None
+    if not isinstance(lead_ep, Endpoint):
+        return False
+    lead_name_fn = getattr(pool, "lead_node_name", None)
+    lead_name = str(lead_name_fn()) if callable(lead_name_fn) else ""
+    models = getattr(pool, "models", None)
+    lead_model = models.get(lead_name) if isinstance(models, Mapping) and lead_name else None
+    if dialect_kv_isolated(lead_model, lead_ep):
+        return False
+    preview = getattr(pool, "preview_auxiliary", None)
+    if not callable(preview):
+        return False
+    decision = preview(workload, deferrable=True, background=True)
+    if decision is None:
+        return False
+    decision_ep = unwrap_model_endpoint(getattr(decision, "model", None))
+    if decision_ep is not None:
+        return decision_ep is lead_ep
+    decision_node = str(getattr(decision, "node_name", "") or "")
+    return bool(lead_name and decision_node == lead_name)
+
+
 def evaluate_slot_memory_policy(
     pool: object,
     *,
@@ -96,9 +131,12 @@ def evaluate_slot_memory_policy(
     memory_select: bool = True,
     memory_extraction: bool = False,
 ) -> SlotMemoryPolicy:
-    """Evaluate single-slot runtime safeguards from `pool.total_slots()` (0 means unconfigured)."""
+    """Evaluate single-slot and shared-KV local endpoint safeguards from `pool.total_slots()` (0 means unconfigured)."""
     total = int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
     limited = 0 < total <= 1
+    shared_kv_recall = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "classifier")
+    shared_kv_extract = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "memory")
+    shared_kv_protected = (not limited) and (shared_kv_recall or shared_kv_extract)
     raw_recall = memory_recall if memory_recall is not None else ("auto" if memory_select else "index_only")
     resolved_recall: Literal["index_only", "keyword", "llm"]
     if raw_recall == "index_only":
@@ -110,12 +148,17 @@ def evaluate_slot_memory_policy(
     else:
         resolved_recall = (
             "llm"
-            if (not limited and total > 1 and _has_auxiliary_recall_route(pool))
+            if (not limited and total > 1 and not shared_kv_recall and _has_auxiliary_recall_route(pool))
             else "keyword"
         )
     disabled_recall = limited and raw_recall in ("llm", "auto")
-    disabled_turn_batch = limited and bool(memory_extraction)
-    warning = SINGLE_SLOT_MEMORY_WARNING if limited else ""
+    disabled_turn_batch = (limited or shared_kv_extract) and bool(memory_extraction)
+    if limited:
+        warning = SINGLE_SLOT_MEMORY_WARNING
+    elif shared_kv_protected and (raw_recall == "auto" or memory_extraction):
+        warning = SHARED_KV_MEMORY_WARNING
+    else:
+        warning = ""
     return SlotMemoryPolicy(
         total_slots=total,
         single_slot_limited=limited,
@@ -124,6 +167,8 @@ def evaluate_slot_memory_policy(
         warning=warning,
         resolved_recall=resolved_recall,
         disabled_turn_batch_extraction=disabled_turn_batch,
+        shared_kv_protected=shared_kv_protected,
+        disabled_llm_compaction=limited,
     )
 
 

@@ -354,9 +354,23 @@ class CacheTurnEntry:
     prefix_broken: bool
     causes: tuple[CacheBustCause, ...]
     intervening_events: tuple[str, ...]
+    prev_total_tokens: int = 0
+    retained_prefix_tokens: int = 0
+    prefix_retention_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_EXPECTED_CACHE_TRANSITIONS = frozenset({
+    "initial",
+    "none",
+    "compaction",
+    "workspace_rewound",
+    "deferred_tool_loaded",
+    "skill_loaded",
+    "tool_search",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +384,13 @@ class CacheAttributionReport:
     busted_turns: int
     entries: tuple[CacheTurnEntry, ...]
     cause_counts: dict[str, int]
+    steady_state_hit_rate: float = 0.0
+    unexpected_busts: int = 0
+    steady_state_prompt_tokens: int = 0
+    steady_state_cached_tokens: int = 0
+    steady_state_prev_total_tokens: int = 0
+    steady_state_retained_tokens: int = 0
+    steady_state_prefix_retention_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -990,6 +1011,27 @@ def _attribute_prefix_break(
     return CacheBustCause(kind="message_divergence", detail=span)
 
 
+def _matching_aux_calls(
+    aux_calls: Sequence[ModelCallRecord],
+    prev: ModelCallRecord,
+    curr: ModelCallRecord,
+) -> list[ModelCallRecord]:
+    curr_url = curr.base_url.rstrip("/")
+    if not curr_url:
+        return []
+    prev_start = prev.ts - max(0.0, prev.duration_s)
+    curr_end = curr.ts
+    matched: list[ModelCallRecord] = []
+    for aux in aux_calls:
+        if aux.base_url.rstrip("/") != curr_url:
+            continue
+        aux_end = aux.ts
+        aux_start = aux.ts - max(0.0, aux.duration_s)
+        if (prev.seq < aux.seq < curr.seq) or (aux_end >= prev_start and aux_start <= curr_end):
+            matched.append(aux)
+    return matched
+
+
 def _analyze_turn_causes(
     root: Path,
     prev: ModelCallRecord,
@@ -997,6 +1039,7 @@ def _analyze_turn_causes(
     intervening: list[dict[str, object]],
     common_len: int,
     tool_name_cache: dict[str, set[str] | None],
+    aux_calls: Sequence[ModelCallRecord] = (),
 ) -> tuple[bool, bool, bool, list[CacheBustCause]]:
     prompt_changed = bool(prev.prompt_sha and curr.prompt_sha and prev.prompt_sha != curr.prompt_sha)
     tools_changed = bool(prev.tools_sha and curr.tools_sha and prev.tools_sha != curr.tools_sha)
@@ -1010,11 +1053,34 @@ def _analyze_turn_causes(
         causes.append(_attribute_prefix_break(intervening, common_len, len(prev.message_shas)))
     if prev.model and curr.model and (prev.model != curr.model or prev.base_url != curr.base_url):
         causes.append(CacheBustCause(kind="model_changed", detail=f"model switched {prev.model} -> {curr.model}"))
-    if not causes and prev.cached_tokens > 0 and curr.cached_tokens < prev.cached_tokens * _CACHE_DROP_RATIO:
-        causes.append(CacheBustCause(
-            kind="unexpected_cache_drop",
-            detail=f"hashes unchanged but cached_tokens dropped {prev.cached_tokens} -> {curr.cached_tokens}",
-        ))
+    if not causes:
+        matched_aux = _matching_aux_calls(aux_calls, prev, curr)
+        dropped_from_cached = prev.cached_tokens > 0 and curr.cached_tokens < prev.cached_tokens * _CACHE_DROP_RATIO
+        dropped_from_zero = (
+            prev.cached_tokens == 0
+            and bool(matched_aux)
+            and prev.prompt_tokens > 0
+            and curr.prompt_tokens > 0
+            and curr.cached_tokens < prev.prompt_tokens * _CACHE_DROP_RATIO
+        )
+        if dropped_from_cached or dropped_from_zero:
+            if matched_aux:
+                roles = ",".join(dict.fromkeys(a.role for a in matched_aux))
+                first_aux = matched_aux[0]
+                causes.append(CacheBustCause(
+                    kind="aux_slot_eviction",
+                    detail=(
+                        f"interleaved/overlapping {roles} call on shared endpoint "
+                        f"({prev.cached_tokens} -> {curr.cached_tokens})"
+                    ),
+                    event_seq=first_aux.seq,
+                    event_type=first_aux.role,
+                ))
+            else:
+                causes.append(CacheBustCause(
+                    kind="unexpected_cache_drop",
+                    detail=f"hashes unchanged but cached_tokens dropped {prev.cached_tokens} -> {curr.cached_tokens}",
+                ))
     return prompt_changed, tools_changed, prefix_broken, causes
 
 
@@ -1029,6 +1095,7 @@ def analyze_cache(
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     run = load_trace_run(root, redact=redact, known_secrets=secrets)
     seq_index = _index_events_by_seq(run.events)
+    aux_calls = tuple(m for m in run.model_calls if m.role != "turn")
     tool_name_cache: dict[str, set[str] | None] = {}
     prev_by_agent: dict[str, ModelCallRecord] = {}
     turn_idx_by_agent: dict[str, int] = {}
@@ -1070,7 +1137,7 @@ def analyze_cache(
         common_len = _common_prefix_len(prev.message_shas, call.message_shas)
         intervening = _intervening_events(run.events, agent, prev.seq, call.seq, seq_index=seq_index)
         prompt_changed, tools_changed, prefix_broken, causes_list = _analyze_turn_causes(
-            root, prev, call, intervening, common_len, tool_name_cache,
+            root, prev, call, intervening, common_len, tool_name_cache, aux_calls=aux_calls,
         )
         for c in causes_list:
             cause_counter[c.kind] += 1
@@ -1080,6 +1147,8 @@ def analyze_cache(
             for r in intervening
             if r.get("type") not in ("obs", "tool_output")
         )[:12]
+        prev_total = max(0, prev.prompt_tokens + prev.completion_tokens)
+        retained = min(max(0, call.cached_tokens), prev_total) if prev_total > 0 else 0
         entries.append(CacheTurnEntry(
             seq=call.seq,
             agent=agent,
@@ -1098,11 +1167,23 @@ def analyze_cache(
             prefix_broken=prefix_broken,
             causes=final_causes,
             intervening_events=intervening_labels,
+            prev_total_tokens=prev_total,
+            retained_prefix_tokens=retained,
+            prefix_retention_rate=_ratio(retained, prev_total),
         ))
 
     total_pt = sum(e.prompt_tokens for e in entries)
     total_cached = sum(e.cached_tokens for e in entries)
+    steady_pt = sum(e.prompt_tokens for e in entries if e.turn_index > 1)
+    steady_cached = sum(e.cached_tokens for e in entries if e.turn_index > 1)
+    steady_prev_tot = sum(e.prev_total_tokens for e in entries if e.turn_index > 1)
+    steady_retained = sum(e.retained_prefix_tokens for e in entries if e.turn_index > 1)
     busted = sum(1 for e in entries if e.causes and e.causes[0].kind not in ("initial", "none"))
+    unexpected_busts = sum(
+        1
+        for e in entries
+        if e.turn_index > 1 and any(c.kind not in _EXPECTED_CACHE_TRANSITIONS for c in e.causes)
+    )
     return CacheAttributionReport(
         run_id=run.run_id,
         root=run.root,
@@ -1113,6 +1194,13 @@ def analyze_cache(
         busted_turns=busted,
         entries=tuple(entries),
         cause_counts=dict(sorted(cause_counter.items())),
+        steady_state_hit_rate=_ratio(steady_cached, steady_pt),
+        unexpected_busts=unexpected_busts,
+        steady_state_prompt_tokens=steady_pt,
+        steady_state_cached_tokens=steady_cached,
+        steady_state_prev_total_tokens=steady_prev_tot,
+        steady_state_retained_tokens=steady_retained,
+        steady_state_prefix_retention_rate=_ratio(steady_retained, steady_prev_tot),
     )
 
 
@@ -1257,7 +1345,12 @@ def _html_cache_bars(cache: CacheAttributionReport) -> str:
             bar,
             f"<code>{_esc(cause_text)}</code>",
         ])
-    return _html_table(["Seq", "Agent", "Turn", "Cached / Prompt", "Hit Rate", "Cause"], rows)
+    steady_pct = round(cache.steady_state_hit_rate * 100, 1)
+    summary = (
+        f'<p class="muted">Steady-state hit rate (Turn 2+): {_esc(steady_pct)}% '
+        f"&middot; Unexpected busts: {_esc(cache.unexpected_busts)}</p>"
+    )
+    return summary + _html_table(["Seq", "Agent", "Turn", "Cached / Prompt", "Hit Rate", "Cause"], rows)
 
 
 def render_html_report(

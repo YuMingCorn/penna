@@ -1469,7 +1469,7 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         raise
     if agent.scope.is_lead and agent.config.memory_extraction:
         pool = agent.services.model_pool
-        if not (pool is not None and evaluate_slot_memory_policy(pool, memory_extraction=True).single_slot_limited):
+        if not (pool is not None and evaluate_slot_memory_policy(pool, memory_extraction=True).disabled_turn_batch_extraction):
             agent.schedule_memory_extraction("turn_batch")
     for mem_ev in run._drain_memory_events():
         yield run.out(mem_ev)

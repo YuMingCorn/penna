@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "harness_gate_v1",
+  "description": "Standard Penna harness health and KV-cache regression gate (zero external dataset downloads).",
+  "track": "harness",
+  "profile": "smoke",
+  "axes": [
+    "edit_protocol",
+    "tool_scaling",
+    "compaction_probes",
+    "compaction_retention",
+    "memory_cross_session"
+  ],
+  "thresholds": {
+    "min_pass_rate_pct": 80.0,
+    "min_steady_state_kv_hit_pct": 90.0,
+    "min_steady_state_prefix_retention_pct": 95.0,
+    "max_unexpected_cache_busts": 0,
+    "max_tool_error_rate_pct": 15.0,
+    "max_loop_aborts": 0
+  },
+  "baseline_max_regression": {
+    "pass_rate_drop_pp": 5.0,
+    "steady_state_kv_hit_drop_pp": 3.0,
+    "steady_state_prefix_retention_drop_pp": 2.0
+  }
+}

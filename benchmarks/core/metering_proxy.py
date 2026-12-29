@@ -14,6 +14,7 @@ import codecs
 import hashlib
 import http.client
 import json
+import re
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ __all__ = [
     "ProxyCallRecord",
     "ProxyConfig",
     "ProxySummary",
+    "extract_cassette_fingerprint",
     "main",
 ]
 
@@ -88,6 +90,81 @@ _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
 _DEFAULT_UPSTREAM_TIMEOUT_S = 600.0
 _STREAM_CHUNK_SIZE = 4096
 
+_EPHEMERAL_SANDBOX_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|]*?|/(?:tmp|var/folders|private/var/folders)[^\s\"'<>|]*?)"
+    r"penna_bench_[A-Za-z0-9_-]+"
+)
+_SANDBOX_TOKEN_RE = re.compile(r"penna_bench_[A-Za-z0-9_-]+")
+
+
+def _normalize_cassette_text(text: str) -> str:
+    """Normalize ephemeral temp sandbox paths so cassette fingerprints match across runs."""
+    out = _EPHEMERAL_SANDBOX_RE.sub("<PENNA_SANDBOX>", text)
+    return _SANDBOX_TOKEN_RE.sub("<PENNA_SANDBOX>", out)
+
+
+def _message_text_for_hash(msg: Mapping[str, object]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return _normalize_cassette_text(content)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(str(item["text"]))
+            else:
+                parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+        return _normalize_cassette_text("\n".join(parts))
+    return _normalize_cassette_text(json.dumps(content, sort_keys=True, ensure_ascii=False))
+
+
+def extract_cassette_fingerprint(body: Mapping[str, object]) -> dict[str, object]:
+    """Compute deterministic task_key, prompt_sha, and tools_sha from an LLM request payload."""
+    raw_messages = body.get("messages")
+    messages: list[Mapping[str, object]] = (
+        [m for m in raw_messages if isinstance(m, Mapping)]
+        if isinstance(raw_messages, list)
+        else []
+    )
+    first_user_text = ""
+    for msg in messages:
+        if msg.get("role") == "user":
+            first_user_text = _message_text_for_hash(msg)
+            break
+    if not first_user_text and messages:
+        first_user_text = _message_text_for_hash(messages[0])
+    task_key = hashlib.sha256(first_user_text.encode("utf-8")).hexdigest()
+
+    sys_parts = [
+        _message_text_for_hash(msg)
+        for msg in messages
+        if msg.get("role") in ("system", "developer")
+    ]
+    prompt_sha = hashlib.sha256("\n".join(sys_parts).encode("utf-8")).hexdigest()
+
+    raw_tools = body.get("tools")
+    tools_json = json.dumps(
+        raw_tools if isinstance(raw_tools, list) else [],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    tools_sha = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()
+    model = str(body.get("model") or "")
+    return {
+        "task_key": task_key,
+        "prompt_sha": prompt_sha,
+        "tools_sha": tools_sha,
+        "message_count": len(messages),
+        "model": model,
+    }
+
+
+def _is_cassette_recordable_path(method: str, path: str) -> bool:
+    if method.upper() != "POST":
+        return False
+    clean_path = urllib.parse.urlsplit(path).path.rstrip("/")
+    return any(clean_path.endswith(suffix) for suffix in _SAMPLING_PATH_SUFFIXES)
+
 
 def _is_discovery_probe_404(method: str, path: str, status: int) -> bool:
     if method.upper() != "GET" or status != 404:
@@ -107,6 +184,7 @@ class ProxyConfig:
     upstream_scheme: str = "http"
     enforce_sampling: Mapping[str, object] | None = None
     log_jsonl_path: Path | None = None
+    cassette_record_path: Path | None = None
     tag: str = ""
 
     def __post_init__(self) -> None:
@@ -475,6 +553,12 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
         error_msg = ""
         usage = _UsageAccumulator()
         recorded = False
+        want_cassette = (
+            cfg.cassette_record_path is not None
+            and _is_cassette_recordable_path(self.command, self.path)
+        )
+        cassette_chunks: list[str] = []
+        cassette_content_type = ""
 
         def _commit_record() -> None:
             nonlocal recorded
@@ -482,7 +566,7 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                 return
             recorded = True
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            proxy._record_call(
+            rec = proxy._record_call(
                 method=self.command,
                 path=self.path,
                 status=status,
@@ -494,6 +578,18 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                 has_retry_header=has_retry_hdr,
                 error=error_msg,
             )
+            if want_cassette and not error_msg and 200 <= status < 300 and cassette_chunks:
+                proxy._record_cassette_entry(
+                    seq=rec.seq,
+                    method=self.command,
+                    path=self.path,
+                    status=status,
+                    content_type=cassette_content_type,
+                    is_stream=is_stream,
+                    request_body=forward_body,
+                    response_chunks=cassette_chunks,
+                    usage=usage,
+                )
 
         proxy._begin_request()
         try:
@@ -505,7 +601,9 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
             )
             resp = conn.getresponse()
             status = resp.status
-            content_type = (resp.getheader("Content-Type") or "").lower()
+            raw_content_type = resp.getheader("Content-Type") or ""
+            cassette_content_type = raw_content_type
+            content_type = raw_content_type.lower()
             is_stream = "text/event-stream" in content_type
 
             if is_stream:
@@ -518,6 +616,7 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
 
                 sniffer = _SseUsageSniffer(usage)
+                stream_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 while True:
                     chunk = _read_stream_chunk(resp, _STREAM_CHUNK_SIZE)
                     if not chunk:
@@ -525,9 +624,17 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                     sniffer.feed(chunk)
+                    if want_cassette:
+                        decoded_chunk = stream_decoder.decode(chunk, final=False)
+                        if decoded_chunk:
+                            cassette_chunks.append(decoded_chunk)
                     self.wfile.write(chunk)
                     self.wfile.flush()
                 sniffer.finish()
+                if want_cassette:
+                    tail = stream_decoder.decode(b"", final=True)
+                    if tail:
+                        cassette_chunks.append(tail)
             else:
                 resp_body = resp.read()
                 if resp_body and (
@@ -538,6 +645,8 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                         usage.ingest_payload(parsed_resp)
                     except ValueError:
                         pass
+                if want_cassette and resp_body:
+                    cassette_chunks.append(resp_body.decode("utf-8", errors="replace"))
 
                 _commit_record()
 
@@ -594,9 +703,16 @@ class MeteringProxy:
         self._seq = 0
         self._last_body_hash: str | None = None
         self._last_failed = False
+        self._active_tag = self._config.tag
+        self._cassette_turn_counts: dict[tuple[str, str], int] = {}
         self._server: _MeteringHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._bound_port = 0
+
+    def set_tag(self, tag: str) -> None:
+        """Update the active tag applied to subsequent ledger and cassette entries."""
+        with self._lock:
+            self._active_tag = str(tag)
 
     def _begin_request(self) -> None:
         with self._in_flight_cond:
@@ -639,6 +755,12 @@ class MeteringProxy:
 
             if self._config.log_jsonl_path is not None:
                 self._config.log_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._config.cassette_record_path is not None:
+                cpath = self._config.cassette_record_path
+                if cpath.suffix.lower() == ".jsonl":
+                    cpath.parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    cpath.mkdir(parents=True, exist_ok=True)
 
             server = _MeteringHTTPServer(
                 (self._config.listen_host, self._config.listen_port),
@@ -754,7 +876,7 @@ class MeteringProxy:
 
             record = ProxyCallRecord(
                 seq=self._seq,
-                tag=self._config.tag,
+                tag=self._active_tag,
                 method=method,
                 path=path,
                 status=status,
@@ -777,6 +899,71 @@ class MeteringProxy:
                     fh.write(line)
             return record
 
+    def _record_cassette_entry(
+        self,
+        *,
+        seq: int,
+        method: str,
+        path: str,
+        status: int,
+        content_type: str,
+        is_stream: bool,
+        request_body: bytes,
+        response_chunks: list[str],
+        usage: _UsageAccumulator,
+    ) -> None:
+        base_target = self._config.cassette_record_path
+        if base_target is None:
+            return
+        parsed_req: object = {}
+        if request_body:
+            try:
+                parsed_req = json.loads(request_body.decode("utf-8", errors="replace"))
+            except ValueError:
+                parsed_req = {}
+        req_map: Mapping[str, object] = parsed_req if isinstance(parsed_req, Mapping) else {}
+        fp = extract_cassette_fingerprint(req_map)
+        task_key = str(fp["task_key"])
+
+        with self._lock:
+            active_tag = self._active_tag
+            turn_key = (active_tag, task_key)
+            turn_index = self._cassette_turn_counts.get(turn_key, 0) + 1
+            self._cassette_turn_counts[turn_key] = turn_index
+
+            if base_target.suffix.lower() == ".jsonl":
+                dest = base_target
+            else:
+                safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", active_tag).strip("._-") or "default"
+                dest = base_target / f"{safe_tag}.cassette.jsonl"
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            entry: dict[str, object] = {
+                "schema": 1,
+                "seq": seq,
+                "tag": active_tag,
+                "method": method,
+                "path": path,
+                "status": status,
+                "content_type": content_type,
+                "is_stream": is_stream,
+                "task_key": task_key,
+                "turn_index": turn_index,
+                "prompt_sha": fp["prompt_sha"],
+                "tools_sha": fp["tools_sha"],
+                "message_count": fp["message_count"],
+                "model": fp["model"],
+                "usage": {
+                    "prompt_tokens": usage.prompt_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                },
+                "response_chunks": list(response_chunks),
+            }
+            with dest.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
 
 def main(argv: list[str] | None = None) -> int:
     """Run a standalone MeteringProxy server for Docker or peer harness routing."""
@@ -789,6 +976,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upstream-port", type=int, default=8080)
     parser.add_argument("--upstream-scheme", choices=("http", "https"), default="http")
     parser.add_argument("--log-jsonl", default="")
+    parser.add_argument("--record-cassette", default="")
     parser.add_argument("--tag", default="")
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--top-p", type=float, default=None)
@@ -814,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
         upstream_scheme=str(args.upstream_scheme),
         enforce_sampling=sampling or None,
         log_jsonl_path=Path(args.log_jsonl) if args.log_jsonl else None,
+        cassette_record_path=Path(args.record_cassette) if args.record_cassette else None,
         tag=str(args.tag),
     )
 

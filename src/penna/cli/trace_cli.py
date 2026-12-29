@@ -177,9 +177,12 @@ def _print_cache_rich(report: CacheAttributionReport, console: Console) -> None:
     from rich.table import Table
 
     hit_pct = round(report.overall_hit_rate * 100, 1)
+    steady_pct = round(report.steady_state_hit_rate * 100, 1)
     header = (
-        f"Run: {report.run_id} | Turns: {report.total_turns} | Busted: {report.busted_turns}\n"
-        f"Cached: {report.total_cached_tokens} / {report.total_prompt_tokens} ({hit_pct}%)\n"
+        f"Run: {report.run_id} | Turns: {report.total_turns} | Busted: {report.busted_turns}"
+        f" (unexpected: {report.unexpected_busts})\n"
+        f"Cached: {report.total_cached_tokens} / {report.total_prompt_tokens} ({hit_pct}% overall"
+        f", {steady_pct}% steady-state)\n"
         f"Causes: {report.cause_counts or {'none': 0}}"
     )
     console.print(Panel(header, title="Prompt Cache Attribution", expand=False))

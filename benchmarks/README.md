@@ -320,6 +320,23 @@ uv run python benchmarks/run_bench.py --diagnose-failures benchmarks/results/<ru
 - Every runner snapshots modified sandbox text files into `raw/<harness>__<task_id>.snapshot.json` (plus `.solution.py`). Run `--regrade <dir>` to re-evaluate offline with zero LLM calls and refresh failure taxonomy tags, or `--rebuild-report <dir>` to regenerate reports without regrading.
 - Pack and verify portable archives with `--pack <dir>` (`--include-raw` optional) and `--unpack <archive.tar.gz>`.
 
+### Standard Harness Gate (`--gate`, `--compare-baseline`, `--loopback`)
+
+Use `benchmarks/manifests/harness_gate_v1.json` to run Penna's standard harness health and KV-cache regression gate (`edit_protocol`, `tool_scaling`, `compaction_probes`, `compaction_retention`, `memory_cross_session`):
+
+```bash
+# Offline zero-GPU gate (2-slot llamacpp LCP prefix-cache loopback server)
+uv run python benchmarks/run_bench.py \
+  --gate benchmarks/manifests/harness_gate_v1.json --loopback --limit 2
+
+# Live-endpoint gate with baseline regression comparison
+uv run python benchmarks/run_bench.py \
+  --gate benchmarks/manifests/harness_gate_v1.json \
+  --compare-baseline benchmarks/results/<prev_run>/summary.json
+```
+
+`--gate` writes `gate_report.json` alongside `summary.json`, prints a PASS/FAIL table, and exits `1` when any threshold fails or a baseline delta exceeds `baseline_max_regression`. `--loopback` marks `loopback_mode: true` in `run_meta.json`, runs a deterministic multi-turn read-only loopback server with 2-slot LCP prefix-cache simulation, and enforces structural and KV-cache gates (`min_steady_state_kv_hit_pct`, `max_unexpected_cache_busts`, `max_loop_aborts`) while skipping `min_pass_rate_pct` because scripted loopback replies do not solve tasks.
+
 ## Reading the scorecard
 
 Each run writes `run_meta.json`, `results.json`, `summary.json`, `scorecard.md`, `chart.svg`, and per-task raw logs under `benchmarks/results/<run_name>/`.

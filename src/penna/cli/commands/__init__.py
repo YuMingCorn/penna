@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         expand_inline_skills,
         mode_changes,
         refresh_project,
+        refresh_project_async,
         repetition_config,
         skill_command_prompt,
     )
@@ -90,6 +91,7 @@ _EXPORT_MAP: dict[str, str] = {
     "expand_inline_skills": "registry",
     "mode_changes": "registry",
     "refresh_project": "registry",
+    "refresh_project_async": "registry",
     "repetition_config": "registry",
     "skill_command_prompt": "registry",
     "cmd_rewind": "rewind_cmd",
@@ -180,6 +182,7 @@ __all__ = [
     "mode_changes",
     "open_settings",
     "refresh_project",
+    "refresh_project_async",
     "repetition_config",
     "resolve_classifier_model",
     "run_config_subcommand",

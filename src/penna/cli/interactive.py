@@ -22,8 +22,9 @@ from penna.cli.commands import (
     dispatch,
     expand_inline_skills,
     last_assistant_text,
+    mode_changes,
+    refresh_project_async,
 )
-from penna.cli.commands.registry import mode_changes, refresh_project_async
 from penna.cli.history import mask_command_secrets
 from penna.cli.idle_wake import IdleWake
 from penna.cli.lifecycle import live_background_count
@@ -40,6 +41,7 @@ from penna.cli.render import (
 from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
 from penna.cli.spinner import spinner_spec_from_config
 from penna.cli.task_list import all_tasks_completed, task_list_lines
+from penna.cli.theme import current_theme
 from penna.cli.tui_state import Choice
 from penna.cli.views import (
     background_summary_label,
@@ -470,23 +472,37 @@ def _unified_rows(
     return [*reg_rows, *sh_rows]
 
 
+def _memory_activity_label(row: AgentRow) -> str:
+    raw_title = row.title if row.title and row.title != row.kind else ""
+    fallback = "記憶召回" if row.kind == "recall" else "記憶處理中"
+    return row.activity or raw_title or fallback
+
+
+def active_memory_labels(rows: Sequence[AgentRow]) -> list[str]:
+    """Return display labels for currently running transient memory and recall rows."""
+    return [
+        _memory_activity_label(r)
+        for r in rows
+        if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
+    ]
+
+
 def build_memory_activity_fragments(rows: Sequence[AgentRow]) -> list[tuple[str, str]]:
-    """Build transient dim status fragments above the composer for active memory activities."""
+    """Build active single-line status fragments above the composer for running memory activities."""
     mem_rows = [
         r for r in rows
         if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
     ]
     if not mem_rows:
         return []
-    parts: list[tuple[str, str]] = []
+    t = current_theme()
+    parts: list[tuple[str, str]] = [(f"bold fg:{t.accent_soft}", "  ◆ ")]
     for idx, r in enumerate(mem_rows):
         if idx:
-            parts.append(("", "\n"))
-        raw_title = r.title if r.title and r.title != r.kind else ""
-        fallback = "記憶召回" if r.kind == "recall" else "記憶處理中"
-        label = r.activity or raw_title or fallback
-        elapsed = f" ({int(r.elapsed_s)}s)" if r.elapsed_s >= 1.0 else ""
-        parts.append(("class:dim", f"  ◦ {label}{elapsed}"))
+            parts.append((f"fg:{t.fg_secondary}", " · "))
+        parts.append(("", _memory_activity_label(r)))
+        if r.elapsed_s >= 1.0:
+            parts.append((f"fg:{t.fg_secondary}", f" ({int(r.elapsed_s)}s)"))
     return parts
 
 
@@ -601,12 +617,16 @@ async def setup_interactive_ui(
     def _build_memory_activity() -> list[tuple[str, str]]:
         return build_memory_activity_fragments(_rows(time.monotonic()))
 
+    def _memory_activity_labels() -> list[str]:
+        return active_memory_labels(_rows(time.monotonic()))
+
     def attach_ui_callbacks() -> None:
         if screen is None:
             renderer.status_fn = _build_status
             return
         screen.status_fn = _build_status
         screen.memory_activity_fn = _build_memory_activity
+        screen.memory_activity_labels_fn = _memory_activity_labels
         screen.activity_digest_fn = lambda: compute_activity_digest(
             _rows(),
             app.agent.services.jobs.live_count(),

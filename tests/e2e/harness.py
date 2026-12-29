@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -42,6 +43,20 @@ MODEL = "scripted-model"
 API_KEY = "e2e-key"
 _TEXT_PIECE = 16          # characters per streamed content delta: real servers stream small pieces
 EXHAUSTED_STATUS = 422    # not retried by penna (it retries 408/409/429/5xx), so a missing turn fails at once
+_KV_TEMPLATE_HEADER: tuple[str, ...] = ("<|im_start|>", "system", "\n", "template_v1", "<|im_sep|>")
+_KV_TOKEN_RE = re.compile(r"\w+|[^\w\s]|\s+")
+
+
+def _kv_chunk_tokens(text: str) -> list[str]:
+    return _KV_TOKEN_RE.findall(text)
+
+
+def _common_prefix_len(a: Sequence[str], b: Sequence[str]) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
 
 
 # ---- the script ----------------------------------------------------------------------------------------------------
@@ -147,11 +162,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         owner = self.server.owner
         owner._add_probe(self._record(None))
-        if self.path.rstrip("/") == "/v1/models":
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/v1/models":
             entry: dict[str, Any] = {"id": owner.model, "object": "model"}
             if owner.context_window:
                 entry["max_model_len"] = owner.context_window
+            if owner.llamacpp_props is not None:
+                entry["owned_by"] = "llamacpp"
             self._json(200, {"object": "list", "data": [entry]})
+        elif path == "/props" and owner.llamacpp_props is not None:
+            self._json(200, dict(owner.llamacpp_props))
         else:
             self._json(404, {"error": {"message": "not found"}})
 
@@ -199,15 +219,28 @@ class ScriptedModelServer:
     """OpenAI-compatible chat server that replays a script, one `Turn` per chat request, and records every request."""
 
     def __init__(self, script: Sequence[Turn], *, model: str = MODEL, strict: bool = True,
-                 context_window: int | None = None) -> None:
+                 context_window: int | None = None,
+                 simulate_kv_cache: bool = False,
+                 kv_slots: int = 1,
+                 lcp_slot_routing: bool = True,
+                 llamacpp_props: dict[str, object] | None = None) -> None:
+        if kv_slots < 1:
+            raise ValueError(f"kv_slots must be >= 1, got {kv_slots}")
         self.script = list(script)
         self.model = model
         self.context_window = context_window         # told to penna in the model list (vLLM's `max_model_len`)
         self.strict = strict                         # strict: leaving the `with` block checks the whole script ran
+        self.simulate_kv_cache = simulate_kv_cache
+        self.kv_slots = kv_slots
+        self.lcp_slot_routing = lcp_slot_routing
+        self.llamacpp_props = dict(llamacpp_props) if llamacpp_props is not None else None
         self.requests: list[RecordedRequest] = []    # chat completion requests, in arrival order
         self.probes: list[RecordedRequest] = []      # everything else (GET /v1/models, ...)
         self.exhausted: list[int] = []               # chat request numbers that arrived after the script ended
         self._lock = threading.Lock()
+        self._kv_slot_tokens: list[list[str]] = [[] for _ in range(kv_slots)]
+        self._kv_last_used: list[int] = [0] * kv_slots
+        self._kv_tick = 0
         self._httpd: _HTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.base_url = ""
@@ -269,6 +302,43 @@ class ScriptedModelServer:
                 return None, number
             return self.script[number - 1], number
 
+    def _tokenize_for_kv(self, request: RecordedRequest) -> list[str]:
+        tokens: list[str] = list(_KV_TEMPLATE_HEADER)
+        tools_json = json.dumps(request.tools, sort_keys=True, ensure_ascii=False)
+        tokens.append("<|tools|>")
+        tokens.extend(_kv_chunk_tokens(tools_json))
+        for msg in request.messages:
+            msg_json = json.dumps(msg, sort_keys=True, ensure_ascii=False)
+            tokens.append("<|msg|>")
+            tokens.extend(_kv_chunk_tokens(msg_json))
+        return tokens
+
+    def _update_kv_cache(self, tokens: list[str]) -> int:
+        with self._lock:
+            prefixes = [_common_prefix_len(slot, tokens) for slot in self._kv_slot_tokens]
+            if self.lcp_slot_routing:
+                # Real llama-server LCP routing: even a small chat-template header match can claim the lead slot.
+                chosen = max(
+                    range(self.kv_slots),
+                    key=lambda idx: (prefixes[idx], -self._kv_last_used[idx], -idx),
+                )
+            else:
+                header_len = len(_KV_TEMPLATE_HEADER)
+                strong = [idx for idx, plen in enumerate(prefixes) if plen > header_len]
+                if strong:
+                    chosen = max(strong, key=lambda idx: (prefixes[idx], -self._kv_last_used[idx], -idx))
+                else:
+                    empty = [idx for idx, slot in enumerate(self._kv_slot_tokens) if not slot]
+                    if empty:
+                        chosen = empty[0]
+                    else:
+                        chosen = min(range(self.kv_slots), key=lambda idx: (self._kv_last_used[idx], idx))
+            cached = prefixes[chosen]
+            self._kv_tick += 1
+            self._kv_slot_tokens[chosen] = tokens
+            self._kv_last_used[chosen] = self._kv_tick
+            return cached
+
     def _chunks(self, turn: Turn, number: int, request: RecordedRequest) -> list[dict[str, Any]]:
         base = {"id": f"chatcmpl-{number}", "object": "chat.completion.chunk", "created": 1700000000,
                 "model": self.model}
@@ -289,11 +359,26 @@ class ScriptedModelServer:
             out.append(choice({"tool_calls": [head]}))
             out.append(choice({"tool_calls": [{"index": index, "function": {"arguments": raw[half:]}}]}))
         out.append(choice({}, "tool_calls" if turn.tool_calls else "stop"))
-        prompt_tokens = turn.prompt_tokens or max(1, len(json.dumps(request.body or {}, ensure_ascii=False)) // 4)
         completion_tokens = max(1, (len(turn.text) + sum(len(str(c.arguments)) for c in turn.tool_calls)) // 4)
-        out.append({**base, "choices": [], "usage": {"prompt_tokens": prompt_tokens,
-                                                     "completion_tokens": completion_tokens,
-                                                     "total_tokens": prompt_tokens + completion_tokens}})
+        if self.simulate_kv_cache:
+            tokens = self._tokenize_for_kv(request)
+            cached_tokens = self._update_kv_cache(tokens)
+            prompt_tokens = turn.prompt_tokens or max(1, len(tokens))
+            cached_tokens = min(cached_tokens, prompt_tokens)
+            usage: dict[str, Any] = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+            }
+        else:
+            prompt_tokens = turn.prompt_tokens or max(1, len(json.dumps(request.body or {}, ensure_ascii=False)) // 4)
+            usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+        out.append({**base, "choices": [], "usage": usage})
         return out
 
 

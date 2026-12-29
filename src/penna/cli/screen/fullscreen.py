@@ -79,6 +79,7 @@ from penna.cli.screen.overlays import (
     apply_restore_draft,
     apply_select_mode_toggle,
     build_rich_console,
+    can_consolidate_memory_activity,
     choice_fragments,
     collapse_known_pastes,
     collapse_paste,
@@ -331,15 +332,29 @@ class FullScreen:
         self._completion_control = CompletionMenuControl(self)
         showing_completion = Condition(lambda: self.question is None and menu_open(self.input_area.buffer))
         self.memory_activity_fn: Callable[[], list[tuple[str, str]]] | None = None
+        self.memory_activity_labels_fn: Callable[[], Sequence[str]] | None = None
 
         def _render_activity() -> Fragments:
+            state = self.ui.store.get()
+            mem_labels = (
+                self.memory_activity_labels_fn()
+                if self.memory_activity_labels_fn is not None and can_consolidate_memory_activity(state)
+                else ()
+            )
             return render_activity_bar(
-                width=self.transcript.width, state=self.ui.store.get(), spin=self._spin, spec=self.spinner_spec,
+                width=self.transcript.width, state=state, spin=self._spin, spec=self.spinner_spec,
                 encoding=output_encoding(self.output, self._console), now=self.clock(),
                 interruptible=self.focus() in _INTERRUPTIBLE, interrupt_hint=INTERRUPT_HINT,
+                memory_labels=mem_labels,
             )
 
         def _render_memory_activity() -> FormattedText:
+            if (
+                self.memory_activity_labels_fn is not None
+                and can_consolidate_memory_activity(self.ui.store.get())
+                and self.memory_activity_labels_fn()
+            ):
+                return FormattedText([])
             return FormattedText(self.memory_activity_fn() if self.memory_activity_fn is not None else [])
 
         layout = build_screen_layout(

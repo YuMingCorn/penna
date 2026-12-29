@@ -7,8 +7,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import Any, Literal
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 from penna.cli.panels.common import (
     DIM,
@@ -94,8 +99,9 @@ class PluginsPanel:
         on_remove: Callable[[PluginPack], bool | tuple[bool, str]] | None = None,
         on_trust: Callable[[PluginPack, bool], bool | tuple[bool, str]] | None = None,
         on_install: Callable[[str], bool | tuple[bool, str]] | None = None,
-        on_update: Callable[[PluginPack], bool | tuple[bool, str]] | None = None,
+        on_update: Callable[[PluginPack], Awaitable[bool | tuple[bool, str]] | bool | tuple[bool, str]] | None = None,
         fetch_marketplaces: Callable[[], Sequence[Any]] | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
@@ -106,9 +112,12 @@ class PluginsPanel:
         self._on_install = on_install
         self._on_update = on_update
         self._fetch_marketplaces = fetch_marketplaces
+        self._loop = loop
         self.field = Buffer(multiline=False)
         self.editing = False
         self.closed = False
+        self.updating: bool = False
+        self._update_task: asyncio.Task[object] | Future[object] | None = None
         self.redraw: Callable[[], None] = lambda: None
 
         self.active_tab: str = "installed"
@@ -217,11 +226,17 @@ class PluginsPanel:
 
     # ---- 按鍵 ----
 
+    def _close_panel(self) -> None:
+        task = self._update_task
+        if task is not None and not task.done():
+            task.cancel()
+        self.closed = True
+
     def handle(self, key: str) -> None:
         if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
             return
         if key == "c-c":
-            self.closed = True
+            self._close_panel()
             return
         if self.zone == "tabs":
             self._handle_tabs_key(key)
@@ -242,7 +257,7 @@ class PluginsPanel:
 
     def _handle_tabs_key(self, key: str) -> None:
         if key == "escape":
-            self.closed = True
+            self._close_panel()
             return
         self.message = None
         if key in ("left", "right"):
@@ -259,7 +274,7 @@ class PluginsPanel:
 
     def _handle_toolbar_key(self, key: str) -> None:
         if key == "escape":
-            self.closed = True
+            self._close_panel()
             return
         self.message = None
         toolbar = self._toolbar_buttons()
@@ -295,7 +310,7 @@ class PluginsPanel:
         pack = self.selected_pack()
         if pack is None:
             if key == "escape":
-                self.closed = True
+                self._close_panel()
             elif key == "up":
                 self.zone = "toolbar"
                 self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
@@ -329,7 +344,7 @@ class PluginsPanel:
             if self.strip.escape():
                 self.message = None
             else:
-                self.closed = True
+                self._close_panel()
             return
 
         self.message = None
@@ -372,7 +387,7 @@ class PluginsPanel:
             if self.strip.escape():
                 self.message = None
             else:
-                self.closed = True
+                self._close_panel()
             return
         self.message = None
         total = len(self.discover_entries)
@@ -413,7 +428,7 @@ class PluginsPanel:
 
     def _handle_readonly_tab_key(self, key: str) -> None:
         if key == "escape":
-            self.closed = True
+            self._close_panel()
             return
         self.message = None
         total = len(self.marketplaces) if self.active_tab == "marketplaces" else len(self._all_error_notices())
@@ -432,19 +447,30 @@ class PluginsPanel:
         target = max(0, self._detail_top + step)
         self._detail_top = min(target, self._detail_last_max)
 
+    def _invoke_action(
+        self,
+        action: Callable[..., object],
+        args: tuple[object, ...],
+        *,
+        error_prefix: str,
+    ) -> tuple[bool, object]:
+        try:
+            return True, action(*args)
+        except Exception as exc:  # noqa: BLE001
+            self.message = (ERROR, f"{error_prefix}失敗：{exc}")
+            return False, None
+
     def _run_action(
         self,
-        action: Callable[..., Any],
-        args: tuple[Any, ...],
+        action: Callable[..., object],
+        args: tuple[object, ...],
         *,
         error_prefix: str,
         ok_msg: str,
         fail_msg: str,
     ) -> None:
-        try:
-            res = action(*args)
-        except Exception as exc:  # noqa: BLE001
-            self.message = (ERROR, f"{error_prefix}失敗：{exc}")
+        called, res = self._invoke_action(action, args, error_prefix=error_prefix)
+        if not called:
             return
         if isinstance(res, tuple):
             ok, msg = bool(res[0]), str(res[1])
@@ -512,16 +538,78 @@ class PluginsPanel:
         out.extend(n for n in self.global_notices if n.severity in ("warning", "error"))
         return out
 
+    def _apply_update_result(self, res: object, pack: PluginPack) -> None:
+        if isinstance(res, tuple):
+            ok, msg = bool(res[0]), str(res[1])
+        else:
+            ok = bool(res)
+            msg = f"已更新 Plugin Pack {pack.prefix}" if ok else f"無法更新 Plugin Pack {pack.prefix}"
+        if self.closed:
+            return
+        self.refresh()
+        self.message = (OK if ok else ERROR, msg)
+        self.redraw()
+
     def _execute_update(self, pack: PluginPack) -> None:
         if self._on_update is None:
             return
-        self._run_action(
-            self._on_update,
-            (pack,),
-            error_prefix=f"更新 {pack.prefix}",
-            ok_msg=f"已更新 Plugin Pack {pack.prefix}",
-            fail_msg=f"無法更新 Plugin Pack {pack.prefix}",
-        )
+        if self.updating:
+            self.message = (MUTED, "Plugin Pack 更新中…")
+            return
+        called, res = self._invoke_action(self._on_update, (pack,), error_prefix=f"更新 {pack.prefix}")
+        if not called:
+            return
+        if not inspect.isawaitable(res):
+            self._apply_update_result(res, pack)
+            return
+        self.updating = True
+        self.message = (MUTED, f"正在更新 Plugin Pack {pack.prefix}…")
+        self.redraw()
+
+        async def _runner(awaitable: Awaitable[object]) -> object:
+            return await awaitable
+
+        def _done(fut: asyncio.Future[object] | Future[object]) -> None:
+            self.updating = False
+            self._update_task = None
+            if fut.cancelled():
+                if inspect.iscoroutine(res):
+                    res.close()
+                return
+            if self.closed:
+                return
+            exc = fut.exception()
+            if exc is not None:
+                self.message = (ERROR, f"更新 {pack.prefix} 失敗：{exc}")
+                self.redraw()
+                return
+            self._apply_update_result(fut.result(), pack)
+
+        if self._loop is not None and self._loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self._loop:
+                task = self._loop.create_task(_runner(res))
+                self._update_task = task
+                task.add_done_callback(_done)
+                return
+            fut = asyncio.run_coroutine_threadsafe(_runner(res), self._loop)
+            self._update_task = fut
+            fut.add_done_callback(_done)
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            if inspect.iscoroutine(res):
+                res.close()
+            self.updating = False
+            self.message = (ERROR, f"無法啟動非同步更新 {pack.prefix}：目前沒有事件迴圈")
+            return
+        task = running.create_task(_runner(res))
+        self._update_task = task
+        task.add_done_callback(_done)
 
     def _execute_remove(self, pack: PluginPack) -> None:
         if self._on_remove is not None:

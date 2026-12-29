@@ -824,18 +824,33 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
         return True, f"已{verb} {prefix} 的 hooks/MCP"
 
     pending_install: list[str] = []
-    pending_update: list[tuple[str, str]] = []
 
     def _on_install(spec: str) -> tuple[bool, str]:
         pending_install.append(spec)
         panel.closed = True
         return True, f"已排入非同步安裝：{spec}"
 
-    def _on_update(pack: PluginPack) -> tuple[bool, str]:
-        pending_update.append((pack.prefix, pack.scope))
-        panel.closed = True
-        return True, f"已排入非同步更新：{pack.prefix}"
+    async def _on_update(pack: PluginPack) -> tuple[bool, str]:
+        if is_remote_app(app) and pack.scope == "project":
+            return False, REMOTE_PROJECT_SETTINGS_DISABLED_MSG
+        dest = (
+            (Path(workdir) / ".penna" / "plugins")
+            if pack.scope == "project"
+            else default_plugins_dir(home)
+        )
+        try:
+            outcome = await async_update_plugin(pack.prefix, dest, home=home)
+        except (ValueError, PluginInstallError, OSError) as exc:
+            return False, f"更新 {pack.prefix} 失敗：{exc}"
+        _reload_plugins_live(app)
+        label = outcome.message or outcome.status
+        msg = f"{pack.prefix}: {label} · {NEW_SESSION_NOTICE}" if outcome.requires_new_session else f"{pack.prefix}: {label}"
+        return outcome.status != "error", msg
 
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
     panel = PluginsPanel(
         fetch_discovery=lambda: _reload_plugins_live(app),
         on_toggle=_on_toggle,
@@ -844,6 +859,7 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
         on_install=_on_install,
         on_update=_on_update,
         fetch_marketplaces=lambda: list_marketplaces(home),
+        loop=loop,
     )
     if not await opener(panel):
         return None
@@ -851,16 +867,6 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
         _, err = await _plugins_add_async(
             app.console,
             f"{pending_install[0]} --force",
-            home=home,
-            workdir=workdir,
-            is_remote=is_remote_app(app),
-        )
-        return Result(error=err)
-    if pending_update:
-        prefix, scope = pending_update[0]
-        err = await _plugins_update_async(
-            app.console,
-            f"{prefix} --scope {scope}",
             home=home,
             workdir=workdir,
             is_remote=is_remote_app(app),

@@ -9,6 +9,7 @@ and grader exceptions always score FAIL), and returns a structured RunMetrics re
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -103,9 +104,33 @@ class RunMetrics:
     edit_failures: int = 0
     turn0_breakdown: dict[str, int] = field(default_factory=dict)
     snapshot_path: str = ""
+    steady_state_kv_hit_pct: float | None = None
+    steady_state_prompt_tokens: int = 0
+    steady_state_cached_tokens: int = 0
+    steady_state_prev_total_tokens: int = 0
+    steady_state_retained_tokens: int = 0
+    steady_state_prefix_retention_pct: float | None = None
+    cache_busted_turns: int = 0
+    unexpected_cache_busts: int = 0
+    cache_bust_causes: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class TraceKvStats:
+    """Turn 2+ steady-state KV-cache hit and prefix-retention metrics extracted from Trace v2."""
+
+    steady_state_kv_hit_pct: float | None = None
+    steady_state_prompt_tokens: int = 0
+    steady_state_cached_tokens: int = 0
+    steady_state_prev_total_tokens: int = 0
+    steady_state_retained_tokens: int = 0
+    steady_state_prefix_retention_pct: float | None = None
+    cache_busted_turns: int = 0
+    unexpected_cache_busts: int = 0
+    cache_bust_causes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -146,6 +171,50 @@ def _relative_artifact_path(artifact_dir: Path, file_path: Path) -> str:
         return file_path.resolve().relative_to(artifact_dir.parent.resolve()).as_posix()
     except ValueError:
         return file_path.name
+
+
+def extract_trace_kv_stats(trace_dir: Path | None) -> TraceKvStats:
+    """Extract Turn 2+ token-weighted KV hit and prefix-retention stats from a Trace v2 directory."""
+    if trace_dir is None or not trace_dir.is_dir():
+        return TraceKvStats()
+    try:
+        from penna.trace.diagnostics import analyze_cache
+
+        report = analyze_cache(trace_dir)
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("analyze_cache failed for %s: %s", trace_dir, exc)
+        return TraceKvStats()
+    has_steady_state = any(entry.turn_index > 1 for entry in report.entries)
+    steady_pct = round(report.steady_state_hit_rate * 100.0, 2) if has_steady_state else None
+    retention_pct = (
+        round(report.steady_state_prefix_retention_rate * 100.0, 2)
+        if (has_steady_state and report.steady_state_prev_total_tokens > 0)
+        else None
+    )
+    return TraceKvStats(
+        steady_state_kv_hit_pct=steady_pct,
+        steady_state_prompt_tokens=int(report.steady_state_prompt_tokens),
+        steady_state_cached_tokens=int(report.steady_state_cached_tokens),
+        steady_state_prev_total_tokens=int(report.steady_state_prev_total_tokens),
+        steady_state_retained_tokens=int(report.steady_state_retained_tokens),
+        steady_state_prefix_retention_pct=retention_pct,
+        cache_busted_turns=int(report.busted_turns),
+        unexpected_cache_busts=int(report.unexpected_busts),
+        cache_bust_causes={str(k): int(v) for k, v in report.cause_counts.items()},
+    )
+
+
+def _extract_trace_kv_metrics(
+    trace_dir: Path | None,
+) -> tuple[float | None, int, int, dict[str, int]]:
+    """Extract steady-state KV hit % and bust counts from a Trace v2 directory."""
+    stats = extract_trace_kv_stats(trace_dir)
+    return (
+        stats.steady_state_kv_hit_pct,
+        stats.cache_busted_turns,
+        stats.unexpected_cache_busts,
+        dict(stats.cache_bust_causes),
+    )
 
 
 def _read_solution_bytes(sandbox: Path) -> bytes | None:
@@ -791,6 +860,8 @@ class PennaRunner:
                     details=grade.details,
                 )
 
+            kv_stats = extract_trace_kv_stats(trace_dir_copy)
+
             total_prompt = tel["prompt_tokens"] + setup_tel_agg["prompt_tokens"]
             total_cached = tel["cached_tokens"] + setup_tel_agg["cached_tokens"]
             total_comp = tel["completion_tokens"] + setup_tel_agg["completion_tokens"]
@@ -833,6 +904,15 @@ class PennaRunner:
                 edit_failures=int(tel.get("edit_failures") or 0) + setup_tel_agg["edit_failures"],
                 turn0_breakdown=dict(tel.get("turn0_breakdown") or {}),
                 snapshot_path=snapshot_path,
+                steady_state_kv_hit_pct=kv_stats.steady_state_kv_hit_pct,
+                steady_state_prompt_tokens=kv_stats.steady_state_prompt_tokens,
+                steady_state_cached_tokens=kv_stats.steady_state_cached_tokens,
+                steady_state_prev_total_tokens=kv_stats.steady_state_prev_total_tokens,
+                steady_state_retained_tokens=kv_stats.steady_state_retained_tokens,
+                steady_state_prefix_retention_pct=kv_stats.steady_state_prefix_retention_pct,
+                cache_busted_turns=kv_stats.cache_busted_turns,
+                unexpected_cache_busts=kv_stats.unexpected_cache_busts,
+                cache_bust_causes=dict(kv_stats.cache_bust_causes),
             )
             return _finalize_run_metrics(metrics, model=self.model, tool_trace=tel["tool_trace"])
 

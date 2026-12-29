@@ -22,6 +22,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -35,6 +36,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -52,6 +54,12 @@ from benchmarks.aa_tasks import (  # noqa: E402
 from benchmarks.adapters.harbor_import import import_harbor_job  # noqa: E402
 from benchmarks.adapters.inspect_bridge import AgentDojoSummary, parse_inspect_log  # noqa: E402
 from benchmarks.bench_config import load_effective_config  # noqa: E402
+from benchmarks.core.cassette_replay import (  # noqa: E402
+    VALID_KV_PROFILES,
+    VALID_REPLAY_MODES,
+    CassetteReplayConfig,
+    CassetteReplayServer,
+)
 from benchmarks.core.ephemeral_env import format_dependency_catalog  # noqa: E402
 from benchmarks.core.failure_tags import (  # noqa: E402
     ALL_FAILURE_CATEGORIES,
@@ -1137,6 +1145,44 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
         else None
     )
     failure_taxonomy = summarize_failure_taxonomy(rec_dicts)
+    steady_kv_vals = [
+        float(r.steady_state_kv_hit_pct)
+        for r in records
+        if r.steady_state_kv_hit_pct is not None
+    ]
+    steady_prompt_toks = sum(int(r.steady_state_prompt_tokens) for r in records)
+    steady_cached_toks = sum(int(r.steady_state_cached_tokens) for r in records)
+    if steady_prompt_toks > 0:
+        steady_state_kv_hit_pct: float | None = round(
+            100.0 * steady_cached_toks / steady_prompt_toks, 2
+        )
+    elif steady_kv_vals:
+        steady_state_kv_hit_pct = round(statistics.mean(steady_kv_vals), 2)
+    else:
+        steady_state_kv_hit_pct = None
+
+    steady_ret_vals = [
+        float(r.steady_state_prefix_retention_pct)
+        for r in records
+        if r.steady_state_prefix_retention_pct is not None
+    ]
+    steady_prev_tot_toks = sum(int(r.steady_state_prev_total_tokens) for r in records)
+    steady_retained_toks = sum(int(r.steady_state_retained_tokens) for r in records)
+    if steady_prev_tot_toks > 0:
+        steady_state_prefix_retention_pct: float | None = round(
+            100.0 * steady_retained_toks / steady_prev_tot_toks, 2
+        )
+    elif steady_ret_vals:
+        steady_state_prefix_retention_pct = round(statistics.mean(steady_ret_vals), 2)
+    else:
+        steady_state_prefix_retention_pct = None
+
+    cache_busted_turns = sum(int(r.cache_busted_turns) for r in records)
+    unexpected_cache_busts = sum(int(r.unexpected_cache_busts) for r in records)
+    cache_bust_causes: dict[str, int] = {}
+    for r in records:
+        for cause, count in (r.cache_bust_causes or {}).items():
+            cache_bust_causes[str(cause)] = cache_bust_causes.get(str(cause), 0) + int(count)
 
     summary: dict[str, Any] = {
         "total": total,
@@ -1174,6 +1220,15 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
         "total_cost_usd": total_cost_usd,
         "cost_per_solved_usd": cost_per_solved_usd,
         "kv_cache_hit_pct": round(kv_pct, 2),
+        "steady_state_kv_hit_pct": steady_state_kv_hit_pct,
+        "steady_state_prompt_tokens": steady_prompt_toks,
+        "steady_state_cached_tokens": steady_cached_toks,
+        "steady_state_prev_total_tokens": steady_prev_tot_toks,
+        "steady_state_retained_tokens": steady_retained_toks,
+        "steady_state_prefix_retention_pct": steady_state_prefix_retention_pct,
+        "cache_busted_turns": cache_busted_turns,
+        "unexpected_cache_busts": unexpected_cache_busts,
+        "cache_bust_causes": cache_bust_causes,
         "turn1_prompt_tokens": t1_prompt_toks,
         "turn1_cached_tokens": t1_cached_toks,
         "turn1_kv_cache_hit_pct": round(t1_kv_pct, 2),
@@ -1326,10 +1381,18 @@ def build_summary(
         for h in harnesses:
             recs = [r for t in axis_tasks for r in by_pair_list.get((h, t.id), [])]
             p = sum(1 for r in recs if r.passed)
+            ax_sp = sum(int(r.steady_state_prompt_tokens) for r in recs)
+            ax_sc = sum(int(r.steady_state_cached_tokens) for r in recs)
+            ax_pt = sum(int(r.steady_state_prev_total_tokens) for r in recs)
+            ax_rt = sum(int(r.steady_state_retained_tokens) for r in recs)
             axis_harnesses[h] = {
                 "passed": p,
                 "total": len(recs),
                 "pass_rate": _pct(p, len(recs)),
+                "steady_state_kv_hit_pct": round(100.0 * ax_sc / ax_sp, 2) if ax_sp > 0 else None,
+                "steady_state_prefix_retention_pct": (
+                    round(100.0 * ax_rt / ax_pt, 2) if ax_pt > 0 else None
+                ),
             }
         by_axis[axis] = {"task_count": len(axis_tasks), "harnesses": axis_harnesses}
 
@@ -1427,8 +1490,8 @@ def render_scorecard(
         "",
         "## Head-to-Head Summary",
         "",
-        f"| Harness | Pass@1 | 95% CI |{mt_col_hdr} Passed | Harness Lift (Δpp) | Prompt Tok | Uncached Tok | KV Hit % | T1 KV % | Comp Tok | Tokens/Solved | Cost/Solved | Turns | Tool Calls | Tool Err | Lat p50/p95 (s) | Timeouts/Aborts |",
-        f"| --- | ---: | ---: |{mt_col_sep} ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| Harness | Pass@1 | 95% CI |{mt_col_hdr} Passed | Harness Lift (Δpp) | Prompt Tok | Uncached Tok | KV Hit % | Steady KV % | Prefix Ret % | Unexp Busts | T1 KV % | Comp Tok | Tokens/Solved | Cost/Solved | Turns | Tool Calls | Tool Err | Lat p50/p95 (s) | Timeouts/Aborts |",
+        f"| --- | ---: | ---: |{mt_col_sep} ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
 
     first_baseline = summary["first_baseline"]
@@ -1448,11 +1511,17 @@ def render_scorecard(
         cps = s.get("cost_per_solved_usd")
         cps_cell = f"${cps:.4f}" if isinstance(cps, (int, float)) else "N/A"
         t1_kv_cell = f"{s['turn1_kv_cache_hit_pct']:.1f}%" if s["turn1_prompt_tokens"] > 0 else "N/A"
+        steady_kv_val = s.get("steady_state_kv_hit_pct")
+        steady_kv_cell = f"{float(steady_kv_val):.1f}%" if isinstance(steady_kv_val, (int, float)) else "N/A"
+        prefix_ret_val = s.get("steady_state_prefix_retention_pct")
+        prefix_ret_cell = f"{float(prefix_ret_val):.1f}%" if isinstance(prefix_ret_val, (int, float)) else "N/A"
+        unexp_busts_val = int(s.get("unexpected_cache_busts") or 0)
         lp = s.get("latency_percentiles") or {}
         lat_cell = f"{float(lp.get('p50_s', s['mean_latency_s'])):.1f}/{float(lp.get('p95_s', s['mean_latency_s'])):.1f}"
         lines.append(
             f"| `{h}` | **{s['pass_rate']}** | {ci_cell} |{mt_cell} {s['passed']}/{s['total']} | {lift_cell} | "
             f"{s['prompt_tokens']:,} | {s['uncached_prompt_tokens']:,} | {s['kv_cache_hit_pct']:.1f}% | "
+            f"{steady_kv_cell} | {prefix_ret_cell} | {unexp_busts_val} | "
             f"{t1_kv_cell} | {s['completion_tokens']:,} | {tps_cell} | {cps_cell} | {s['mean_turns']:.2f} | "
             f"{s['tool_calls']} | {s['tool_errors']} ({s['tool_error_rate']}) | "
             f"{lat_cell} | {s['timeouts']}/{s['loop_aborts']} |"
@@ -1697,12 +1766,617 @@ def _write_reports(
         s = summary_obj["harnesses"][h]
         tps = s["tokens_per_solved_task"]
         tps_str = f"{tps:,.1f}" if tps is not None else "N/A"
+        steady_kv_val = s.get("steady_state_kv_hit_pct")
+        steady_str = f"{float(steady_kv_val):.1f}%" if isinstance(steady_kv_val, (int, float)) else "N/A"
+        prefix_ret_val = s.get("steady_state_prefix_retention_pct")
+        prefix_ret_str = f"{float(prefix_ret_val):.1f}%" if isinstance(prefix_ret_val, (int, float)) else "N/A"
         print(
             f"  {h:<8s} Pass@1={s['pass_rate']} ({s['passed']}/{s['total']}) | "
-            f"prompt={s['prompt_tokens']:,} kv={s['kv_cache_hit_pct']:.1f}% | tok/solved={tps_str} | "
+            f"prompt={s['prompt_tokens']:,} kv={s['kv_cache_hit_pct']:.1f}% steady_kv={steady_str} "
+            f"prefix_ret={prefix_ret_str} unexp_busts={int(s.get('unexpected_cache_busts') or 0)} | tok/solved={tps_str} | "
             f"mean_lat={s['mean_latency_s']:.1f}s | timeouts={s['timeouts']} aborts={s['loop_aborts']}"
         )
     return summary_obj
+
+
+# ---------------------------------------------------------------------------
+# Standard Eval Gate & Offline Loopback Server
+# ---------------------------------------------------------------------------
+
+_DEFAULT_BASELINE_MAX_REGRESSION: dict[str, float] = {
+    "pass_rate_drop_pp": 5.0,
+    "steady_state_kv_hit_drop_pp": 3.0,
+    "steady_state_prefix_retention_drop_pp": 2.0,
+}
+_LOOPBACK_TEMPLATE_HEADER: tuple[str, ...] = ("<|im_start|>", "system", "\n", "template_v1", "<|im_sep|>")
+_LOOPBACK_TOKEN_RE = re.compile(r"\w+|[^\w\s]|\s+")
+
+
+def _loopback_common_prefix_len(a: Sequence[str], b: Sequence[str]) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
+def _tokenize_loopback_request(tools: Sequence[object], messages: Sequence[object]) -> list[str]:
+    tokens: list[str] = list(_LOOPBACK_TEMPLATE_HEADER)
+    tokens.append("<|tools|>")
+    tokens.extend(_LOOPBACK_TOKEN_RE.findall(json.dumps(list(tools), sort_keys=True, ensure_ascii=False)))
+    for msg in messages:
+        tokens.append("<|msg|>")
+        tokens.extend(_LOOPBACK_TOKEN_RE.findall(json.dumps(msg, sort_keys=True, ensure_ascii=False)))
+    return tokens
+
+
+class _LoopbackGateServer:
+    """In-process deterministic llamacpp-like HTTP server with 2-slot LCP KV-cache simulation."""
+
+    def __init__(self, *, model: str = "loopback-gate-model", kv_slots: int = 2, n_ctx: int = 65_536) -> None:
+        self.model = model
+        self.kv_slots = max(1, kv_slots)
+        self.n_ctx = n_ctx
+        self._lock = threading.Lock()
+        self._slot_tokens: list[list[str]] = [[] for _ in range(self.kv_slots)]
+        self._slot_last_used: list[int] = [0] * self.kv_slots
+        self._tick = 0
+        self._req_count = 0
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.base_url = ""
+
+    def _update_kv(self, tokens: list[str]) -> int:
+        with self._lock:
+            prefixes = [_loopback_common_prefix_len(slot, tokens) for slot in self._slot_tokens]
+            chosen = max(
+                range(self.kv_slots),
+                key=lambda idx: (prefixes[idx], -self._slot_last_used[idx], -idx),
+            )
+            cached = prefixes[chosen]
+            self._tick += 1
+            self._slot_tokens[chosen] = tokens
+            self._slot_last_used[chosen] = self._tick
+            return cached
+
+    def _next_req_id(self) -> int:
+        with self._lock:
+            self._req_count += 1
+            return self._req_count
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def _send_json(self, status: int, payload: dict[str, object]) -> None:
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0].rstrip("/")
+                if path == "/v1/models":
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": owner.model,
+                                    "object": "model",
+                                    "owned_by": "llamacpp",
+                                    "max_model_len": owner.n_ctx,
+                                }
+                            ],
+                        },
+                    )
+                elif path == "/props":
+                    self._send_json(
+                        200,
+                        {
+                            "total_slots": owner.kv_slots,
+                            "default_generation_settings": {"n_ctx": owner.n_ctx},
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": {"message": "not found"}})
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    parsed: object = json.loads(raw.decode("utf-8")) if raw else {}
+                except ValueError:
+                    parsed = {}
+                body = parsed if isinstance(parsed, dict) else {}
+                if not self.path.split("?", 1)[0].rstrip("/").endswith("/chat/completions"):
+                    self._send_json(404, {"error": {"message": "not found"}})
+                    return
+
+                raw_messages = body.get("messages")
+                messages = raw_messages if isinstance(raw_messages, list) else []
+                raw_tools = body.get("tools")
+                tools = raw_tools if isinstance(raw_tools, list) else []
+                tool_names: list[str] = []
+                for t in tools:
+                    if isinstance(t, dict):
+                        fn = t.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                            tool_names.append(fn["name"])
+
+                tokens = _tokenize_loopback_request(tools, messages)
+                cached_tokens = owner._update_kv(tokens)
+                prompt_tokens = max(1, len(tokens))
+                cached_tokens = min(cached_tokens, prompt_tokens)
+                req_id = owner._next_req_id()
+                has_tool_reply = any(
+                    isinstance(m, dict) and m.get("role") == "tool" for m in messages
+                )
+
+                base = {
+                    "id": f"chatcmpl-loopback-{req_id}",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000000,
+                    "model": owner.model,
+                }
+                chunks: list[dict[str, object]] = [
+                    {**base, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
+                ]
+                chosen_tool: tuple[str, str] | None = None
+                if not has_tool_reply:
+                    if "Glob" in tool_names:
+                        chosen_tool = ("Glob", json.dumps({"pattern": "*"}))
+                    elif "List" in tool_names:
+                        chosen_tool = ("List", json.dumps({"path": "."}))
+                    elif "Bash" in tool_names:
+                        chosen_tool = ("Bash", json.dumps({"command": "echo loopback"}))
+
+                if chosen_tool is not None:
+                    t_name, t_args = chosen_tool
+                    chunks.append(
+                        {
+                            **base,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": f"call_lb_{req_id}_0",
+                                                "type": "function",
+                                                "function": {"name": t_name, "arguments": t_args},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+                    chunks.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                    comp_tokens = max(1, len(t_args) // 4)
+                else:
+                    reply = "LOOPBACK_DONE (loopback_mode=True; scripted server does not solve tasks)"
+                    chunks.append({**base, "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]})
+                    chunks.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                    comp_tokens = max(1, len(reply) // 4)
+
+                chunks.append(
+                    {
+                        **base,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": comp_tokens,
+                            "total_tokens": prompt_tokens + comp_tokens,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        },
+                    }
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for chunk in chunks:
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionError):
+                    pass
+
+        return _Handler
+
+    def __enter__(self) -> _LoopbackGateServer:
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self._httpd.daemon_threads = True
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}/v1"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="bench-loopback", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+def load_gate_manifest(manifest_path: Path) -> dict[str, object]:
+    """Load and validate a schema-1 harness gate manifest JSON file."""
+    raw: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Gate manifest must be a JSON object: {manifest_path}")
+    if raw.get("schema") != 1:
+        raise ValueError(f"Unsupported gate manifest schema {raw.get('schema')!r} (expected 1)")
+    thresholds = raw.get("thresholds")
+    if not isinstance(thresholds, dict):
+        raise ValueError("Gate manifest must define a 'thresholds' object")
+    axes = raw.get("axes")
+    if axes is not None:
+        if not isinstance(axes, list) or not all(isinstance(a, str) for a in axes):
+            raise ValueError("Gate manifest 'axes' must be a list of strings")
+        bad_axes = [a for a in axes if a not in ALL_VALID_AXES]
+        if bad_axes:
+            raise ValueError(f"Gate manifest contains unknown axes: {bad_axes}")
+    return {str(k): v for k, v in raw.items()}
+
+
+def _as_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+def evaluate_gate(
+    summary: Mapping[str, object],
+    manifest: Mapping[str, object] | None,
+    *,
+    baseline_summary: Mapping[str, object] | None = None,
+    loopback_mode: bool = False,
+    target_harnesses: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """Evaluate a benchmark summary against gate thresholds and optional baseline ceilings."""
+    raw_harnesses = summary.get("harnesses")
+    harnesses_map = raw_harnesses if isinstance(raw_harnesses, Mapping) else {}
+    if target_harnesses:
+        targets = [h for h in target_harnesses if h in harnesses_map]
+    elif "penna" in harnesses_map:
+        targets = ["penna"]
+    else:
+        targets = [str(k) for k in harnesses_map]
+
+    thresholds_raw = (manifest or {}).get("thresholds") if manifest is not None else None
+    thresholds = thresholds_raw if isinstance(thresholds_raw, Mapping) else {}
+    reg_raw = (manifest or {}).get("baseline_max_regression") if manifest is not None else None
+    reg_cfg = {**_DEFAULT_BASELINE_MAX_REGRESSION}
+    if isinstance(reg_raw, Mapping):
+        for k in (
+            "pass_rate_drop_pp",
+            "steady_state_kv_hit_drop_pp",
+            "steady_state_prefix_retention_drop_pp",
+        ):
+            v = _as_float(reg_raw.get(k))
+            if v is not None:
+                reg_cfg[k] = v
+
+    checks: list[dict[str, object]] = []
+    baseline_deltas: list[dict[str, object]] = []
+
+    base_harnesses_raw = (baseline_summary or {}).get("harnesses") if baseline_summary is not None else None
+    base_harnesses = base_harnesses_raw if isinstance(base_harnesses_raw, Mapping) else {}
+
+    for h in targets:
+        h_raw = harnesses_map.get(h)
+        h_stats = h_raw if isinstance(h_raw, Mapping) else {}
+        total = int(_as_float(h_stats.get("total")) or 0)
+        tool_calls = int(_as_float(h_stats.get("tool_calls")) or 0)
+        tool_errors = int(_as_float(h_stats.get("tool_errors")) or 0)
+        pass_rate_pct = _as_float(h_stats.get("pass_rate_pct"))
+        steady_kv_pct = _as_float(h_stats.get("steady_state_kv_hit_pct"))
+        prefix_ret_pct = _as_float(h_stats.get("steady_state_prefix_retention_pct"))
+        unexpected_busts = int(_as_float(h_stats.get("unexpected_cache_busts")) or 0)
+        loop_aborts = int(_as_float(h_stats.get("loop_aborts")) or 0)
+
+        if "min_pass_rate_pct" in thresholds:
+            thr = _as_float(thresholds.get("min_pass_rate_pct"))
+            if thr is not None:
+                if loopback_mode:
+                    checks.append({
+                        "name": "min_pass_rate_pct",
+                        "harness": h,
+                        "actual": pass_rate_pct,
+                        "threshold": thr,
+                        "passed": True,
+                        "skipped": True,
+                        "note": "skipped (loopback_mode=True; scripted server does not solve tasks)",
+                    })
+                else:
+                    ok = pass_rate_pct is not None and pass_rate_pct >= thr
+                    checks.append({
+                        "name": "min_pass_rate_pct",
+                        "harness": h,
+                        "actual": pass_rate_pct,
+                        "threshold": thr,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"pass_rate_pct={pass_rate_pct} < {thr}",
+                    })
+
+        if "min_steady_state_kv_hit_pct" in thresholds:
+            thr = _as_float(thresholds.get("min_steady_state_kv_hit_pct"))
+            if thr is not None:
+                if steady_kv_pct is None:
+                    checks.append({
+                        "name": "min_steady_state_kv_hit_pct",
+                        "harness": h,
+                        "actual": None,
+                        "threshold": thr,
+                        "passed": False,
+                        "skipped": False,
+                        "note": "no Turn 2+ steady-state KV telemetry recorded",
+                    })
+                else:
+                    ok = steady_kv_pct >= thr
+                    note = ""
+                    if not ok:
+                        if prefix_ret_pct is not None and prefix_ret_pct >= 95.0 and unexpected_busts == 0:
+                            note = (
+                                f"steady_state_kv_hit_pct={steady_kv_pct} < {thr} "
+                                f"(prefix_retention={prefix_ret_pct:.2f}% OK, 0 unexpected busts; "
+                                "dilution from new Turn 2+ content or expected tool_search/compaction)"
+                            )
+                        else:
+                            note = f"steady_state_kv_hit_pct={steady_kv_pct} < {thr}"
+                    checks.append({
+                        "name": "min_steady_state_kv_hit_pct",
+                        "harness": h,
+                        "actual": steady_kv_pct,
+                        "threshold": thr,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": note,
+                    })
+
+        if "min_steady_state_prefix_retention_pct" in thresholds:
+            thr = _as_float(thresholds.get("min_steady_state_prefix_retention_pct"))
+            if thr is not None:
+                if prefix_ret_pct is None:
+                    checks.append({
+                        "name": "min_steady_state_prefix_retention_pct",
+                        "harness": h,
+                        "actual": None,
+                        "threshold": thr,
+                        "passed": False,
+                        "skipped": False,
+                        "note": "no Turn 2+ prefix-retention telemetry recorded",
+                    })
+                else:
+                    ok = prefix_ret_pct >= thr
+                    checks.append({
+                        "name": "min_steady_state_prefix_retention_pct",
+                        "harness": h,
+                        "actual": prefix_ret_pct,
+                        "threshold": thr,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"steady_state_prefix_retention_pct={prefix_ret_pct} < {thr}",
+                    })
+
+        if "max_unexpected_cache_busts" in thresholds:
+            thr_i = int(_as_float(thresholds.get("max_unexpected_cache_busts")) or 0)
+            ok = unexpected_busts <= thr_i
+            checks.append({
+                "name": "max_unexpected_cache_busts",
+                "harness": h,
+                "actual": unexpected_busts,
+                "threshold": thr_i,
+                "passed": ok,
+                "skipped": False,
+                "note": "" if ok else f"unexpected_cache_busts={unexpected_busts} > {thr_i}",
+            })
+
+        if "max_tool_error_rate_pct" in thresholds:
+            thr = _as_float(thresholds.get("max_tool_error_rate_pct"))
+            if thr is not None:
+                if loopback_mode and tool_calls == 0:
+                    checks.append({
+                        "name": "max_tool_error_rate_pct",
+                        "harness": h,
+                        "actual": None,
+                        "threshold": thr,
+                        "passed": True,
+                        "skipped": True,
+                        "note": "skipped (loopback_mode=True and 0 tool calls)",
+                    })
+                else:
+                    rate = round(100.0 * tool_errors / tool_calls, 2) if tool_calls > 0 else 0.0
+                    ok = rate <= thr
+                    checks.append({
+                        "name": "max_tool_error_rate_pct",
+                        "harness": h,
+                        "actual": rate,
+                        "threshold": thr,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"tool_error_rate_pct={rate} > {thr}",
+                    })
+
+        if "max_loop_aborts" in thresholds:
+            thr_i = int(_as_float(thresholds.get("max_loop_aborts")) or 0)
+            ok = loop_aborts <= thr_i
+            checks.append({
+                "name": "max_loop_aborts",
+                "harness": h,
+                "actual": loop_aborts,
+                "threshold": thr_i,
+                "passed": ok,
+                "skipped": False,
+                "note": "" if ok else f"loop_aborts={loop_aborts} > {thr_i}",
+            })
+
+        if baseline_summary is not None and h in base_harnesses:
+            b_raw = base_harnesses.get(h)
+            b_stats = b_raw if isinstance(b_raw, Mapping) else {}
+            base_pass = _as_float(b_stats.get("pass_rate_pct"))
+            base_kv = _as_float(b_stats.get("steady_state_kv_hit_pct"))
+            base_ret = _as_float(b_stats.get("steady_state_prefix_retention_pct"))
+            pass_delta = (
+                round(pass_rate_pct - base_pass, 2)
+                if (pass_rate_pct is not None and base_pass is not None)
+                else None
+            )
+            kv_delta = (
+                round(steady_kv_pct - base_kv, 2)
+                if (steady_kv_pct is not None and base_kv is not None)
+                else None
+            )
+            ret_delta = (
+                round(prefix_ret_pct - base_ret, 2)
+                if (prefix_ret_pct is not None and base_ret is not None)
+                else None
+            )
+            baseline_deltas.append({
+                "harness": h,
+                "pass_rate_baseline_pct": base_pass,
+                "pass_rate_current_pct": pass_rate_pct,
+                "pass_rate_delta_pp": pass_delta,
+                "steady_state_kv_baseline_pct": base_kv,
+                "steady_state_kv_current_pct": steady_kv_pct,
+                "steady_state_kv_delta_pp": kv_delta,
+                "steady_state_prefix_retention_baseline_pct": base_ret,
+                "steady_state_prefix_retention_current_pct": prefix_ret_pct,
+                "steady_state_prefix_retention_delta_pp": ret_delta,
+            })
+
+            max_pass_drop = reg_cfg["pass_rate_drop_pp"]
+            if base_pass is not None:
+                if loopback_mode:
+                    checks.append({
+                        "name": "baseline_pass_rate_regression",
+                        "harness": h,
+                        "actual": pass_delta,
+                        "threshold": -max_pass_drop,
+                        "passed": True,
+                        "skipped": True,
+                        "note": "skipped (loopback_mode=True)",
+                    })
+                else:
+                    drop = (base_pass - pass_rate_pct) if pass_rate_pct is not None else float("inf")
+                    ok = drop <= max_pass_drop
+                    checks.append({
+                        "name": "baseline_pass_rate_regression",
+                        "harness": h,
+                        "actual": pass_delta,
+                        "threshold": -max_pass_drop,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"pass_rate dropped {drop:.2f}pp > {max_pass_drop:.2f}pp",
+                    })
+
+            max_kv_drop = reg_cfg["steady_state_kv_hit_drop_pp"]
+            if base_kv is not None:
+                if steady_kv_pct is None:
+                    checks.append({
+                        "name": "baseline_steady_state_kv_regression",
+                        "harness": h,
+                        "actual": None,
+                        "threshold": -max_kv_drop,
+                        "passed": False,
+                        "skipped": False,
+                        "note": "baseline had steady-state KV telemetry, current run has none",
+                    })
+                else:
+                    drop = base_kv - steady_kv_pct
+                    ok = drop <= max_kv_drop
+                    checks.append({
+                        "name": "baseline_steady_state_kv_regression",
+                        "harness": h,
+                        "actual": kv_delta,
+                        "threshold": -max_kv_drop,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"steady_state_kv_hit dropped {drop:.2f}pp > {max_kv_drop:.2f}pp",
+                    })
+
+            max_ret_drop = reg_cfg["steady_state_prefix_retention_drop_pp"]
+            if base_ret is not None:
+                if prefix_ret_pct is None:
+                    checks.append({
+                        "name": "baseline_prefix_retention_regression",
+                        "harness": h,
+                        "actual": None,
+                        "threshold": -max_ret_drop,
+                        "passed": False,
+                        "skipped": False,
+                        "note": "baseline had prefix-retention telemetry, current run has none",
+                    })
+                else:
+                    drop = base_ret - prefix_ret_pct
+                    ok = drop <= max_ret_drop
+                    checks.append({
+                        "name": "baseline_prefix_retention_regression",
+                        "harness": h,
+                        "actual": ret_delta,
+                        "threshold": -max_ret_drop,
+                        "passed": ok,
+                        "skipped": False,
+                        "note": "" if ok else f"prefix_retention dropped {drop:.2f}pp > {max_ret_drop:.2f}pp",
+                    })
+
+        if total == 0 and not loopback_mode:
+            checks.append({
+                "name": "non_empty_results",
+                "harness": h,
+                "actual": 0,
+                "threshold": 1,
+                "passed": False,
+                "skipped": False,
+                "note": "zero tasks evaluated",
+            })
+
+    ok_all = bool(targets) and all(bool(c["passed"]) for c in checks)
+    return {
+        "ok": ok_all,
+        "manifest_name": str((manifest or {}).get("name") or ""),
+        "loopback_mode": loopback_mode,
+        "harnesses": targets,
+        "checks": checks,
+        "baseline_deltas": baseline_deltas,
+    }
+
+
+def _format_gate_table(report: Mapping[str, object]) -> str:
+    manifest_name = str(report.get("manifest_name") or "baseline-only")
+    loopback = bool(report.get("loopback_mode"))
+    verdict = "PASS" if report.get("ok") else "FAIL"
+    lines = [
+        "",
+        f"=== Harness Gate Report: {verdict} (manifest={manifest_name}, loopback_mode={loopback}) ===",
+    ]
+    raw_checks = report.get("checks")
+    checks = raw_checks if isinstance(raw_checks, list) else []
+    for c in checks:
+        if not isinstance(c, Mapping):
+            continue
+        status = "SKIP" if c.get("skipped") else ("PASS" if c.get("passed") else "FAIL")
+        note = f"  ({c['note']})" if c.get("note") else ""
+        lines.append(
+            f"  [{status}] {c.get('harness')}: {c.get('name')} actual={c.get('actual')} threshold={c.get('threshold')}{note}"
+        )
+    return "\n".join(lines)
 
 
 def _checkpoint_stem(harness: str, task_id: str, *, trial_idx: int, trials: int) -> str:
@@ -2107,6 +2781,7 @@ def _build_metering_proxy_for_url(
     log_path: Path,
     enforce_sampling: Mapping[str, object] | None,
     tag: str,
+    cassette_record_path: Path | None = None,
 ) -> tuple[MeteringProxy, str]:
     """Create a MeteringProxy pointing at base_url and return (proxy, effective_base_url_path)."""
     parsed = urllib.parse.urlparse(base_url.strip())
@@ -2123,6 +2798,7 @@ def _build_metering_proxy_for_url(
             upstream_scheme=scheme,
             enforce_sampling=enforce_sampling,
             log_jsonl_path=log_path,
+            cassette_record_path=cassette_record_path,
             tag=tag,
         )
     )
@@ -2344,6 +3020,8 @@ def run_live(
     *,
     skipped_datasets: list[dict[str, Any]] | None = None,
     valid_axes: tuple[str, ...] = ALL_VALID_AXES,
+    gate_manifest: Mapping[str, object] | None = None,
+    baseline_summary: Mapping[str, object] | None = None,
 ) -> int:
     workers = int(getattr(args, "workers", 1))
     trials = int(getattr(args, "trials", 1) or 1)
@@ -2351,10 +3029,23 @@ def run_live(
     skip_preflight = bool(getattr(args, "skip_preflight", False))
     use_proxy = bool(getattr(args, "metering_proxy", False))
     enforce_sampling = bool(getattr(args, "enforce_sampling", False))
+    loopback_mode = bool(getattr(args, "loopback", False))
+    record_cassette_raw = str(getattr(args, "record_cassette", "") or "")
+    replay_cassette_raw = str(getattr(args, "replay_cassette", "") or "")
+    replay_kv_profile = str(getattr(args, "replay_kv_profile", "strata") or "strata")
+    replay_mode = str(getattr(args, "replay_mode", "strict") or "strict")
     export_atif_flag = str(getattr(args, "export_atif", "") or "") == "__LIVE__"
     raw_reuse_from = str(getattr(args, "reuse_from", "") or "")
     raw_reuse_harnesses = str(getattr(args, "reuse_harnesses", "") or "")
     raw_reuse_axes = str(getattr(args, "reuse_axes", "") or "")
+    if loopback_mode and replay_cassette_raw:
+        print("Error: --loopback and --replay-cassette are mutually exclusive", file=sys.stderr)
+        return 2
+    if record_cassette_raw and replay_cassette_raw:
+        print("Error: --record-cassette and --replay-cassette are mutually exclusive", file=sys.stderr)
+        return 2
+    if record_cassette_raw:
+        use_proxy = True
     if workers < 1:
         print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
         return 2
@@ -2475,18 +3166,59 @@ def run_live(
 
     proxy: MeteringProxy | None = None
     effective_base_url = str(args.base_url)
-    if use_proxy and pending_keys:
+    cassette_record_path = Path(record_cassette_raw) if record_cassette_raw else None
+    if use_proxy and pending_keys and not loopback_mode and not replay_cassette_raw:
         proxy, base_path = _build_metering_proxy_for_url(
             args.base_url,
             log_path=out_dir / "proxy_ledger.jsonl",
             enforce_sampling=(sampling_params if (enforce_sampling and sampling_params) else None),
             tag=args.track,
+            cassette_record_path=cassette_record_path,
         )
         proxy.start()
         effective_base_url = (
             proxy.base_url if base_path == "/v1" else f"http://127.0.0.1:{proxy.port}{base_path}"
         )
-        print(f"[metering-proxy] active at {effective_base_url} -> {args.base_url}", flush=True)
+        rec_note = f" (recording cassette -> {cassette_record_path})" if cassette_record_path else ""
+        print(f"[metering-proxy] active at {effective_base_url} -> {args.base_url}{rec_note}", flush=True)
+
+    loopback_server: _LoopbackGateServer | None = None
+    if loopback_mode:
+        loopback_model = args.model or "loopback-gate-model"
+        loopback_server = _LoopbackGateServer(model=loopback_model)
+        loopback_server.__enter__()
+        args.base_url = loopback_server.base_url
+        args.model = loopback_model
+        effective_base_url = loopback_server.base_url
+        if not args.api_key:
+            args.api_key = "loopback"
+
+    replay_server: CassetteReplayServer | None = None
+    if replay_cassette_raw:
+        try:
+            replay_server = CassetteReplayServer(
+                CassetteReplayConfig(
+                    cassette_path=Path(replay_cassette_raw),
+                    kv_profile=replay_kv_profile,
+                    mode=replay_mode,
+                    model_override=str(getattr(args, "_explicit_model", "") or ""),
+                )
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Error: failed to load --replay-cassette: {exc}", file=sys.stderr)
+            return 2
+        replay_server.start()
+        args.base_url = replay_server.base_url
+        args.model = replay_server.model
+        effective_base_url = replay_server.base_url
+        if not args.api_key:
+            args.api_key = "cassette"
+        print(
+            f"[cassette-replay] active at {effective_base_url} "
+            f"(profile={replay_kv_profile}, mode={replay_mode}, model={replay_server.model}, "
+            f"source={replay_cassette_raw})",
+            flush=True,
+        )
 
     try:
         if pending_keys and not skip_preflight:
@@ -2532,6 +3264,11 @@ def run_live(
             "web_disabled": True,
             "metering_proxy": use_proxy,
             "enforce_sampling": enforce_sampling,
+            "loopback_mode": loopback_mode,
+            "cassette_record_path": str(cassette_record_path) if cassette_record_path else None,
+            "cassette_replay_path": replay_cassette_raw or None,
+            "replay_kv_profile": replay_kv_profile if replay_cassette_raw else None,
+            "replay_mode": replay_mode if replay_cassette_raw else None,
             "skipped_datasets": skipped_datasets or [],
             "minimal_max_steps": args.minimal_max_steps,
             "mcode_prompt_mode": args.mcode_prompt_mode,
@@ -2574,6 +3311,10 @@ def run_live(
         print_lock = threading.Lock()
         try:
             for runner in runners:
+                if proxy is not None:
+                    proxy.set_tag(runner.name)
+                if replay_server is not None:
+                    replay_server.set_tag(runner.name)
                 pending_work = [
                     (idx, task, trial_idx)
                     for idx, task in enumerate(tasks, 1)
@@ -2634,6 +3375,19 @@ def run_live(
             meta["proxy_summary"] = asdict(ps)
             meta["proxy_ledger_path"] = "proxy_ledger.jsonl"
             _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+        if loopback_server is not None:
+            loopback_server.__exit__(None, None, None)
+        if replay_server is not None:
+            replay_server.stop()
+            rs = replay_server.stats()
+            meta["cassette_replay_summary"] = asdict(rs)
+            _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+            print(
+                f"[cassette-replay] done: requests={rs.requests} matched={rs.matched} "
+                f"mismatches={rs.mismatches} prompt_drifts={rs.prompt_drifts} "
+                f"tools_drifts={rs.tools_drifts} evictions={rs.evictions}",
+                flush=True,
+            )
 
     all_results = [
         results_by_key[(h, t.id, trial_idx)]
@@ -2642,7 +3396,7 @@ def run_live(
         for trial_idx in range(trials)
         if (h, t.id, trial_idx) in results_by_key
     ]
-    _write_reports(out_dir, meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
+    summary_obj = _write_reports(out_dir, meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
     if export_atif_flag:
         atif_summary = export_results_to_atif(out_dir)
         print(
@@ -2650,6 +3404,19 @@ def run_live(
             f"exported={atif_summary.trajectories_exported} "
             f"skipped={atif_summary.skipped_missing_trace} -> {atif_summary.output_path}"
         )
+    if gate_manifest is not None or baseline_summary is not None:
+        gate_report = evaluate_gate(
+            summary_obj,
+            gate_manifest,
+            baseline_summary=baseline_summary,
+            loopback_mode=loopback_mode,
+            target_harnesses=harnesses if "penna" not in harnesses else ["penna"],
+        )
+        gate_path = out_dir / "gate_report.json"
+        _atomic_write_text(gate_path, json.dumps(gate_report, indent=2, ensure_ascii=False) + "\n")
+        print(_format_gate_table(gate_report))
+        print(f"Gate report written to: {gate_path}")
+        return 0 if gate_report["ok"] else 1
     return 0
 
 
@@ -2661,7 +3428,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--track",
         choices=("workspace", "aa", "harness", "open", "security", "all"),
-        default="workspace",
+        default=None,
         help="Benchmark track: workspace (default), aa, harness, open, security, or all",
     )
     p.add_argument(
@@ -2671,7 +3438,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1,
         help="Workspace benchmark tier: 1 (15 tasks), 2 (59 tasks), or 3 (full cached workspace, up to 701 tasks)",
     )
-    p.add_argument("--profile", choices=("smoke", "quick", "full"), default="quick", help="Resource-tiered profile: smoke (tiny), quick (balanced 4090), or full")
+    p.add_argument("--profile", choices=("smoke", "quick", "full"), default=None, help="Resource-tiered profile: smoke (tiny), quick (balanced 4090), or full")
     p.add_argument(
         "--manifest-version",
         choices=("v1", "v2"),
@@ -2695,6 +3462,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=None, help="Concurrent task workers per harness (default: saved config or 1, must be >= 1)")
     p.add_argument("--trials", type=int, default=1, help="Number of repeated trials per (harness, task) for pass@k/pass^k (default: 1, must be >= 1)")
     p.add_argument("--metering-proxy", action="store_true", help="Route runner requests through a local MeteringProxy recording proxy_ledger.jsonl")
+    p.add_argument("--record-cassette", default="", help="Record LLM HTTP/SSE interactions into a JSONL cassette file or directory (implies --metering-proxy)")
+    p.add_argument("--replay-cassette", default="", help="Replay recorded JSONL cassette file or directory offline (0 GPU) with dynamic LCP KV-cache simulation")
+    p.add_argument(
+        "--replay-kv-profile",
+        choices=VALID_KV_PROFILES,
+        default="strata",
+        help="Simulated engine KV profile for --replay-cassette: strata (shared 1-slot KV), single_slot, or vllm (8 isolated slots)",
+    )
+    p.add_argument(
+        "--replay-mode",
+        choices=VALID_REPLAY_MODES,
+        default="strict",
+        help="Matching mode for --replay-cassette: strict (409 on unexpected/aux calls) or sequential",
+    )
     p.add_argument("--enforce-sampling", action="store_true", help="With --metering-proxy, enforce locked sampling parameters in the proxy")
     p.add_argument("--resume", action="store_true", help="Resume an interrupted run in --results-dir, skipping completed tasks")
     p.add_argument("--skip-preflight", action="store_true", help="Skip endpoint /models preflight probe before launching tasks")
@@ -2738,7 +3519,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--include-raw", action="store_true", help="Include raw/ per-task artifacts when packing a bundle")
     p.add_argument("--unpack", default="", help="Unpack and SHA-256 verify a portable .tar.gz results bundle")
     p.add_argument("--dest-dir", default="", help="Optional destination directory for --unpack (default: benchmarks/results/<run_name>)")
+    p.add_argument("--gate", default="", help="Path to a schema-1 harness gate manifest JSON to enforce thresholds")
+    p.add_argument("--compare-baseline", default="", help="Path to a previous summary.json to check regression ceilings")
+    p.add_argument("--loopback", action="store_true", help="Run offline zero-GPU loopback server (2-slot llamacpp LCP KV-cache sim; skips task pass-rate gate)")
     args = p.parse_args(argv)
+    if args.gate:
+        gate_manifest = load_gate_manifest(Path(args.gate))
+        if args.track is None:
+            args.track = str(gate_manifest.get("track") or "harness")
+        if args.profile is None:
+            args.profile = str(gate_manifest.get("profile") or "smoke")
+        if not args.axes and isinstance(gate_manifest.get("axes"), list):
+            args.axes = ",".join(str(a) for a in gate_manifest["axes"])
+        if args.harnesses is None and (args.loopback or args.replay_cassette):
+            args.harnesses = "penna"
+    if args.track is None:
+        args.track = "workspace"
+    if args.profile is None:
+        args.profile = "quick"
+    args._explicit_model = args.model or ""
     cfg, _, _ = load_effective_config(
         config_path=args.config or None,
         require_explicit_exists=bool(args.config),
@@ -2767,7 +3566,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
@@ -2898,12 +3697,33 @@ def main(argv: list[str] | None = None) -> int:
             profile=args.profile if args.track in ("aa", "harness", "open", "security", "all") else None,
             skipped_datasets=skipped_datasets,
         )
+    gate_manifest: Mapping[str, object] | None = None
+    if args.gate:
+        try:
+            gate_manifest = load_gate_manifest(Path(args.gate))
+        except (OSError, ValueError) as exc:
+            print(f"Error: invalid --gate manifest: {exc}", file=sys.stderr)
+            return 2
+
+    baseline_summary: Mapping[str, object] | None = None
+    if args.compare_baseline:
+        try:
+            loaded_base: object = json.loads(Path(args.compare_baseline).read_text(encoding="utf-8"))
+            if not isinstance(loaded_base, dict):
+                raise ValueError("baseline summary must be a JSON object")
+            baseline_summary = loaded_base
+        except (OSError, ValueError) as exc:
+            print(f"Error: invalid --compare-baseline file: {exc}", file=sys.stderr)
+            return 2
+
     return run_live(
         args,
         tasks,
         harnesses,
         skipped_datasets=skipped_datasets,
         valid_axes=valid_axes,
+        gate_manifest=gate_manifest,
+        baseline_summary=baseline_summary,
     )
 
 

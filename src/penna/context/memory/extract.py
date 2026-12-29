@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from penna.config.defaults import float_constant, int_constant
 from penna.context.compact import estimate_tokens
@@ -56,15 +56,22 @@ from penna.context.memory.store import (
     write_memory_checked,
 )
 from penna.model.pool import ModelPool, NoModelConfiguredError
+from penna.trace.recorder import Trace, traced
 from penna.utils import events as ev
 from penna.utils.events import ActivityRegistry
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import loads_untrusted
+from penna.utils.stream_flags import StreamableModel
 from penna.utils.temp_files import write_atomic
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
     from penna.model.endpoint import SlotReservation
+
+
+class _SessionWithTrace(Protocol):
+    @property
+    def trace(self) -> Trace | None: ...
 
 ExtractionBoundary = Literal["turn_batch", "pre_compact", "session_end"]
 MemoryKind = Literal["user", "feedback", "project", "reference"]
@@ -541,7 +548,7 @@ def _fallback_merge_candidate(existing_markdown: str, candidate: MemoryCandidate
 
 
 async def _merge_with_existing(
-    model: ModelClient,
+    model: StreamableModel,
     existing_markdown: str,
     candidate: MemoryCandidate,
     *,
@@ -998,7 +1005,7 @@ class MemoryExtractor:
 
     @staticmethod
     async def _apply_extraction_candidates(
-        model: ModelClient,
+        model: StreamableModel,
         project_store: FileMemoryStore,
         candidates: Sequence[MemoryCandidate],
         pre_hashes: dict[str, str],
@@ -1053,6 +1060,7 @@ class MemoryExtractor:
         existing_headers: Sequence[MemoryHeader] = (),
         model_override: ModelClient | None = None,
         workdir: Path | None = None,
+        session: _SessionWithTrace | None = None,
     ) -> ExtractionResult:
         """Run one deterministic project-only extraction pass with zero tools and read-before-merge writes."""
         project_store, pre_err = self._precheck_extract(messages, stores, pool, boundary, model_override)
@@ -1112,13 +1120,14 @@ class MemoryExtractor:
                 pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
                 timeout_s = self._effective_timeout_s(model)
                 shared = _shared_with_lead(pool, reservation)
+                traced_model = traced(model, session, "memory_extract", "lead")
                 act_id = self._register_extract_activity(model, boundary, cancel_fn=None if is_owned_bg else _cancel_inline)
 
                 async def _run_llm() -> _ExtractRunOutcome:
                     try:
                         # Zero tool access: tools=[] is mandatory (ADR 0005 + ADR 0002).
                         reply = await asyncio.wait_for(
-                            ev.stream_text(model.stream(prompt_messages, [])), timeout=timeout_s,
+                            ev.stream_text(traced_model.stream(prompt_messages, [])), timeout=timeout_s,
                         )
                     except asyncio.CancelledError:
                         raise
@@ -1129,7 +1138,7 @@ class MemoryExtractor:
                     candidates, non_project = _parse_extraction_ops_detailed(reply)
                     written_cands, created_files, updated_files, conflicts, unsafe = (
                         await self._apply_extraction_candidates(
-                            model, project_store, candidates, pre_hashes, existing_texts, timeout_s
+                            traced_model, project_store, candidates, pre_hashes, existing_texts, timeout_s
                         )
                     )
                     return None, written_cands, created_files, updated_files, conflicts, unsafe, non_project
@@ -1211,6 +1220,7 @@ class MemoryExtractor:
         model_override: ModelClient | None = None,
         workdir: Path | None = None,
         on_written: Callable[[ExtractionResult], None] | None = None,
+        session: _SessionWithTrace | None = None,
     ) -> asyncio.Task[ExtractionResult] | None:
         """Schedule a non-blocking background extraction task if none is currently in flight."""
         if len(messages) < self.watermark:
@@ -1224,6 +1234,7 @@ class MemoryExtractor:
             res = await self.extract(
                 messages=snapshot, stores=stores, pool=pool, boundary=boundary,
                 existing_headers=headers, model_override=model_override, workdir=workdir,
+                session=session,
             )
             if res.written_project and callable(on_written):
                 with self.consolidation_context():
@@ -1255,6 +1266,7 @@ async def consolidate_project_store(
     activity_registry: ActivityRegistry | None = None,
     trigger: Literal["auto", "manual"] = "manual",
     on_consolidated: Callable[[ev.MemoryConsolidated], None] | None = None,
+    session: _SessionWithTrace | None = None,
 ) -> ConsolidationResult:
     """Run a zero-tool consolidation pass over a project Memory Store to merge duplicates and prune stale notes."""
     if store.scope != "project":
@@ -1294,6 +1306,7 @@ async def consolidate_project_store(
 
     model_name = str(getattr(resolved_model, "name", "") or "")
     effective_timeout = _resolve_memory_timeout_s(resolved_model, timeout_s)
+    traced_model = traced(resolved_model, session, "memory_consolidate", "lead")
     shared = _shared_with_lead(pool, reservation)
     cancel_event = asyncio.Event()
     active_llm_task: list[asyncio.Task[str] | None] = [None]
@@ -1317,7 +1330,7 @@ async def consolidate_project_store(
         if cancel_event.is_set():
             return "cancelled", ""
         child = asyncio.create_task(
-            asyncio.wait_for(ev.stream_text(resolved_model.stream(prompt_messages, [])), timeout=effective_timeout)
+            asyncio.wait_for(ev.stream_text(traced_model.stream(prompt_messages, [])), timeout=effective_timeout)
         )
         active_llm_task[0] = child
         try:
@@ -1439,6 +1452,7 @@ async def maybe_consolidate_project_store(
     today: str | None = None,
     activity_registry: ActivityRegistry | None = None,
     on_consolidated: Callable[[ev.MemoryConsolidated], None] | None = None,
+    session: _SessionWithTrace | None = None,
 ) -> ConsolidationResult:
     """Run threshold- and lock-gated background consolidation on a project Memory Store."""
     if str(store.scope) != "project":
@@ -1471,6 +1485,7 @@ async def maybe_consolidate_project_store(
             activity_registry=activity_registry,
             trigger="auto",
             on_consolidated=on_consolidated,
+            session=session,
         )
         if not result.skipped_reason and not result.omitted_topics:
             save_state_ts = now_ts

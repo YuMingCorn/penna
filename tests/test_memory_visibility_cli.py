@@ -219,10 +219,10 @@ def test_transient_memory_activity_line_and_live_task_dock_exclusion() -> None:
     frags = build_memory_activity_fragments(rows)
     rendered = "".join(text for _, text in frags)
 
-    assert "  ◦ 記憶召回 (4 則候選) (2s)" in rendered
-    assert "  ◦ 記憶萃取 (turn_batch) (2s)" in rendered
-    assert "  ◦ 記憶整合 (2s)" in rendered
-    assert all(style == "class:dim" for style, text in frags if text != "\n")
+    assert rendered == "  ◆ 記憶召回 (4 則候選) (2s) · 記憶萃取 (turn_batch) (2s) · 記憶整合 (2s)"
+    assert "\n" not in rendered
+    assert "◦" not in rendered
+    assert all("class:dim" not in style for style, _ in frags)
 
     # None of these transient activities may ever enter Live Task Dock.
     dock = FooterHysteresis()
@@ -293,11 +293,16 @@ def test_memory_activity_fallback_labels_and_ignores_long_lived_rows() -> None:
         ),
     ]
 
+    from penna.cli.theme import current_theme
+
+    t = current_theme()
     frags = build_memory_activity_fragments(rows)
     assert frags == [
-        ("class:dim", "  ◦ 記憶召回"),
-        ("", "\n"),
-        ("class:dim", "  ◦ 記憶處理中 (1s)"),
+        (f"bold fg:{t.accent_soft}", "  ◆ "),
+        ("", "記憶召回"),
+        (f"fg:{t.fg_secondary}", " · "),
+        ("", "記憶處理中"),
+        (f"fg:{t.fg_secondary}", " (1s)"),
     ]
 
 

@@ -453,7 +453,10 @@ def test_delete_memory_rechecks_reserved_file_inside_lock(
     assert topic.is_file()
 
 
-def test_headers_cache_invalidates_same_tick_same_size_overwrite_and_reuses_tokens(tmp_path: Path) -> None:
+def test_headers_cache_invalidates_same_tick_same_size_overwrite_and_reuses_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store = _make_store(tmp_path / "mem")
     topic = store.root / "same_tick.md"
     v1 = _topic_md(name="AlphaNode", description="Alpha initial token", body="body")
@@ -464,6 +467,9 @@ def test_headers_cache_invalidates_same_tick_same_size_overwrite_and_reuses_toke
     _HEADER_TOKENS_CACHE.clear()
     topic.write_text(v1, encoding="utf-8")
     st1 = topic.stat()
+    # Pin clock to st1.st_mtime_ns so CI scheduler stalls never push the test
+    # outside _RACY_MTIME_WINDOW_NS while verifying same-tick overwrite invalidation.
+    monkeypatch.setattr("penna.context.memory.store.time.time_ns", lambda: st1.st_mtime_ns)
     first = store.headers()
     assert [h.name for h in first] == ["AlphaNode"]
     assert [h.name for h in keyword_select(first, "alphanode", 5)] == ["AlphaNode"]

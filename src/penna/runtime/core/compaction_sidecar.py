@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
@@ -36,7 +36,8 @@ from penna.context.precompute import (
     snapshot_boundary,
     text_hash,
 )
-from penna.model.pool import NoModelConfiguredError
+from penna.model.dialect import dialect_kv_isolated
+from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.sampling import Sampling
 from penna.utils import events as ev
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
@@ -235,6 +236,129 @@ def has_bg_slot(endpoint: object, *, has_own_reservation: bool) -> bool:
     return False
 
 
+SINGLE_SLOT_NO_LLM_COMPACT_DETAIL = (
+    "單槽模式（total_slots=1）直接維持主對話，禁止啟動 LLM 壓縮／摘要（需多 Slot 或獨立摘要節點）"
+)
+
+
+def clear_reclamation_floor(cfg: CompactionConfig, window: int) -> int:
+    """Return the minimum reclaimed token floor required before Stage-1 tool output clearing triggers."""
+    if cfg.clear_at_least > 0:
+        return cfg.clear_at_least
+    base_floor = int_constant("COMPACT_CLEAR_MIN_TOKENS")
+    if window > 0:
+        return min(max(base_floor, window // 10), max(1, cfg.clear_at // 3))
+    return min(base_floor, max(1, cfg.clear_at // 3))
+
+
+def update_refill_thrash(
+    tokens: object,
+    *,
+    forced: bool,
+    originals: Sequence[Mapping[str, object]],
+    shortened: Sequence[Mapping[str, object]],
+    system: str,
+    before: int,
+    max_streak: int,
+) -> None:
+    """Track consecutive immediate post-summary context refills and set compaction_thrash_stop when tripped."""
+    last_count = int(getattr(tokens, "last_summary_msg_count", 0))
+    streak = int(getattr(tokens, "refill_thrash_streak", 0))
+    if not forced:
+        if last_count > 0 and (len(originals) - last_count) <= 4:
+            streak += 1
+        else:
+            streak = 0
+        setattr(tokens, "refill_thrash_streak", streak)
+        setattr(tokens, "last_summary_msg_count", len(shortened))
+        if streak >= max_streak:
+            sys_tok = estimate_tokens([{"role": "system", "content": system}])
+            tool_tok = estimate_tokens([dict(m) for m in originals if m.get("role") == "tool"])
+            msg_tok = max(0, before - sys_tok - tool_tok)
+            biggest = max(
+                (("system_prompt", sys_tok), ("tool_results", tool_tok), ("messages", msg_tok)),
+                key=lambda kv: kv[1],
+            )
+            setattr(
+                tokens,
+                "compaction_thrash_stop",
+                f"連續 {streak} 次摘要壓縮後立即再次填滿上下文（refill thrash），"
+                f"最大佔用來源為 {biggest[0]}（約 {biggest[1]} tokens）；已停止以避免空轉。",
+            )
+    else:
+        setattr(tokens, "refill_thrash_streak", 0)
+        setattr(tokens, "last_summary_msg_count", len(shortened))
+
+
+def is_single_slot_llm_compaction_blocked(agent: Agent) -> bool:
+    """Return True when the active model configuration has only 1 total slot and must never run LLM compaction."""
+    pool: ModelPool | None = agent.services.model_pool
+    if pool is not None:
+        return evaluate_slot_memory_policy(pool).disabled_llm_compaction
+    lead_ep = getattr(agent.lead_model, "endpoint", None)
+    sem = getattr(lead_ep, "semaphore", None)
+    limit = getattr(sem, "limit", None)
+    return isinstance(limit, int) and not isinstance(limit, bool) and 0 < limit <= 1
+
+
+def handle_single_slot_summary_stage(
+    agent: Agent,
+    *,
+    reason: str,
+    before: int,
+    shown_before: int,
+    summarize_at: int,
+    cooldown_fn: Callable[[int, int], int],
+    set_next_compact_at: Callable[[int], None],
+    fallback_truncate_fn: Callable[[], tuple[list[dict[str, object]] | None, str]],
+    rebase_fn: Callable[[], int],
+) -> list[ev.Event]:
+    """Handle LLMSummarizer on a 1-slot endpoint with zero LLM calls (preserve lead, or local-truncate on overflow)."""
+    session, usage = agent.scope.session, agent.scope.usage
+    if reason == "overflow":
+        out: list[ev.Event] = [ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)]
+        usage.compaction()
+        fallback_msgs, fallback_note = fallback_truncate_fn()
+        if fallback_msgs is not None:
+            session.replace(fallback_msgs)
+            after = rebase_fn()
+            set_next_compact_at(min(cooldown_fn(after, summarize_at), summarize_at))
+            usage.set_context_tokens(after)
+            out.append(
+                ev.CompactionDone(
+                    kind="summary",
+                    tokens_before=before,
+                    tokens_after=after,
+                    detail=f"{SINGLE_SLOT_NO_LLM_COMPACT_DETAIL}；{fallback_note}",
+                )
+            )
+            return out
+        set_next_compact_at(min(cooldown_fn(before, summarize_at), summarize_at))
+        usage.set_context_tokens(shown_before)
+        out.append(
+            ev.CompactionDone(
+                kind="summary",
+                tokens_before=before,
+                tokens_after=before,
+                detail=SINGLE_SLOT_NO_LLM_COMPACT_DETAIL,
+            )
+        )
+        return out
+    set_next_compact_at(min(cooldown_fn(before, summarize_at), summarize_at))
+    usage.set_context_tokens(shown_before)
+    if reason == "manual":
+        return [
+            ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before),
+            ev.CompactionDone(
+                kind="summary",
+                tokens_before=before,
+                tokens_after=before,
+                detail=SINGLE_SLOT_NO_LLM_COMPACT_DETAIL,
+            ),
+        ]
+    return []
+
+
 def shared_with_lead_ep(pool: ModelPool | None, reservation: SlotReservation | None) -> bool:
     """Return True when `reservation` targets the same Endpoint serving the lead model."""
     if pool is None or reservation is None:
@@ -244,7 +368,7 @@ def shared_with_lead_ep(pool: ModelPool | None, reservation: SlotReservation | N
 
 
 def can_run_concurrent_sidecar(agent: Agent, dispatched: SidecarDispatchLike) -> bool:
-    """Skip concurrent background Sidecar on single-slot or saturated lead-shared endpoints."""
+    """Skip concurrent background Sidecar on single-slot, shared-KV local, or saturated lead-shared endpoints."""
     pool: ModelPool | None = agent.services.model_pool
     if pool is not None:
         if not dispatched.shared_with_lead_ep:
@@ -254,10 +378,19 @@ def can_run_concurrent_sidecar(agent: Agent, dispatched: SidecarDispatchLike) ->
             if dispatched.reservation is not None
             else (pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None)
         )
+        lead_model: object = agent.lead_model
+        if hasattr(pool, "models") and hasattr(pool, "lead_node_name"):
+            lead_name = pool.lead_node_name()
+            if lead_name in pool.models:
+                lead_model = pool.models[lead_name]
+        if not dialect_kv_isolated(lead_model, lead_ep):
+            return False
         if lead_ep is None:
             return True
         return has_bg_slot(lead_ep, has_own_reservation=(dispatched.reservation is not None))
     lead_ep = getattr(agent.lead_model, "endpoint", None)
+    if not dialect_kv_isolated(agent.lead_model, lead_ep):
+        return False
     if lead_ep is None:
         return True
     return has_bg_slot(lead_ep, has_own_reservation=False)

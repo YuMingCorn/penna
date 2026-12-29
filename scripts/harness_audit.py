@@ -1,6 +1,6 @@
 """Deterministic harness audit encoding recurring CI, WAL, trace, TUI, and test-hygiene failure modes.
 
-Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, PR #30, and PR #44 into fast, rerunnable probes:
+Checks H1-H10 turn concrete regressions caught during PR #18, PR #20, PR #30, PR #44, #61, and #62 into fast, rerunnable probes:
   H1  wal-first-write        Fresh Session.append() creates .jsonl synchronously inside an event loop.
   H2  trace-seq-reconcile    Trace batched writes stay monotonic and gap-free across external appends.
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
@@ -9,6 +9,8 @@ Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, PR #30, and
   H6  test-determinism       Tests avoid unguarded <100ms CI timers, <250ms unguarded CI wall-clock budgets, scalar-mtime sorts, high-example subprocess Hypothesis tests, shared .mypy_cache calls, and float-subtraction TTL checks.
   H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths, subprocess text=True calls pass explicit encoding=, POSIX PTY attaches TIOCSCTTY, and POSIX kill(pid, 0) loops reap with waitpid(WNOHANG).
   H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
+  H9  pyinstaller-packaging-parity  packaging/penna.spec, packaging/penna_entry.py, and pyproject.toml keep bundled datas, collect_submodules("penna"), and frozen PYZ snapshotting aligned.
+  H10 startup-preload-serialization   src/penna/cli/launch.py serializes background preload importlib.import_module calls behind _ensure_import_lock().
 
 Usage:
     uv run python scripts/harness_audit.py [--fast] [--json] [--check-rulesets] [--root PATH]
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1781,8 +1784,573 @@ def check_h8_lazy_barrel_isolation(root: Path) -> CheckResult:
     )
 
 
+ENTRY_FORBIDDEN_IMPORTS: tuple[str, ...] = (
+    "penna",
+    "httpx",
+    "rich",
+    "prompt_toolkit",
+    "pypdf",
+    "starlette",
+    "uvicorn",
+    "websockets",
+    "playwright",
+)
+
+
+def _ast_string_constants(node: ast.AST) -> tuple[str, ...]:
+    return tuple(n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str))
+
+
+def _is_ensure_import_lock_call(expr: ast.expr) -> bool:
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "_ensure_import_lock"
+    )
+
+
+def _is_frozen_guard(test: ast.expr) -> bool:
+    if (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and test.func.id == "getattr"
+        and len(test.args) >= 2
+        and isinstance(test.args[0], ast.Name)
+        and test.args[0].id == "sys"
+        and isinstance(test.args[1], ast.Constant)
+        and test.args[1].value == "frozen"
+    ):
+        return True
+    return (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "sys"
+        and test.attr == "frozen"
+    )
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+        return False
+    if len(test.comparators) != 1:
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    )
+
+
+def _has_collect_submodules_penna(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id == "collect_submodules"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and sub.args[0].value == "penna"
+        ):
+            return True
+    return False
+
+
+def _is_importlib_import_module(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "importlib"
+        and node.func.attr == "import_module"
+    )
+
+
+def _stmt_imports_penna_cli(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.ImportFrom) and stmt.module == "penna.cli":
+        return True
+    if isinstance(stmt, ast.Import):
+        return any(a.name == "penna.cli" or a.name.startswith("penna.cli.") for a in stmt.names)
+    return False
+
+
+def check_h9_pyinstaller_packaging_parity(root: Path) -> CheckResult:
+    """H9: Keep packaging/penna.spec, packaging/penna_entry.py, and pyproject.toml package data in parity."""
+    t0 = time.perf_counter()
+    findings: list[AuditFinding] = []
+
+    spec_path = root / "packaging" / "penna.spec"
+    entry_path = root / "packaging" / "penna_entry.py"
+    pyproject_path = root / "pyproject.toml"
+
+    if not spec_path.is_file():
+        findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "Missing packaging/penna.spec."))
+    else:
+        spec_src = spec_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            spec_tree = ast.parse(spec_src, filename=str(spec_path))
+        except SyntaxError as exc:
+            spec_tree = None
+            findings.append(AuditFinding("H9", "error", f"packaging/penna.spec:{exc.lineno or 1}", f"SyntaxError: {exc.msg}"))
+        if spec_tree is not None:
+            analysis_call: ast.Call | None = None
+            for node in ast.walk(spec_tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Analysis":
+                    analysis_call = node
+                    break
+            if analysis_call is None:
+                findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "No Analysis(...) call found."))
+            else:
+                kw_map = {kw.arg: kw.value for kw in analysis_call.keywords if kw.arg}
+                datas_node = kw_map.get("datas")
+                if datas_node is None:
+                    findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "Analysis(...) missing datas=[...]."))
+                else:
+                    data_tokens = set(_ast_string_constants(datas_node))
+                    if ".env.example" not in data_tokens:
+                        findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "datas missing '.env.example'."))
+                    if "skills" not in data_tokens:
+                        findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "datas missing 'skills'."))
+                    if not ("web" in data_tokens and "static" in data_tokens) and "web/static" not in data_tokens:
+                        findings.append(AuditFinding("H9", "error", "packaging/penna.spec", "datas missing 'web/static'."))
+                hidden_node = kw_map.get("hiddenimports")
+                if hidden_node is None or not _has_collect_submodules_penna(hidden_node):
+                    findings.append(
+                        AuditFinding(
+                            "H9",
+                            "error",
+                            "packaging/penna.spec",
+                            "Analysis(...) hiddenimports must include collect_submodules('penna').",
+                        )
+                    )
+
+    if not entry_path.is_file():
+        findings.append(AuditFinding("H9", "error", "packaging/penna_entry.py", "Missing packaging/penna_entry.py."))
+    else:
+        entry_src = entry_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            entry_tree = ast.parse(entry_src, filename=str(entry_path))
+        except SyntaxError as exc:
+            entry_tree = None
+            findings.append(AuditFinding("H9", "error", f"packaging/penna_entry.py:{exc.lineno or 1}", f"SyntaxError: {exc.msg}"))
+        if entry_tree is not None:
+            main_block: list[ast.stmt] | None = None
+            for stmt in entry_tree.body:
+                if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+                    continue
+                if isinstance(stmt, ast.If) and _is_main_guard(stmt.test):
+                    main_block = stmt.body
+                    continue
+                if isinstance(stmt, ast.ImportFrom) and stmt.module:
+                    top = stmt.module.split(".", 1)[0]
+                    if top in ENTRY_FORBIDDEN_IMPORTS:
+                        findings.append(
+                            AuditFinding(
+                                "H9",
+                                "error",
+                                f"packaging/penna_entry.py:{stmt.lineno}",
+                                f"Top-level import from '{stmt.module}' bloats frozen startup; defer until __main__.",
+                            )
+                        )
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in ENTRY_FORBIDDEN_IMPORTS:
+                            findings.append(
+                                AuditFinding(
+                                    "H9",
+                                    "error",
+                                    f"packaging/penna_entry.py:{stmt.lineno}",
+                                    f"Top-level import '{alias.name}' bloats frozen startup; defer until __main__.",
+                                )
+                            )
+            if main_block is None:
+                findings.append(AuditFinding("H9", "error", "packaging/penna_entry.py", "Missing if __name__ == '__main__': guard."))
+            else:
+                snap_idx: int | None = None
+                cli_idx: int | None = None
+                for idx, stmt in enumerate(main_block):
+                    if isinstance(stmt, ast.If) and _is_frozen_guard(stmt.test):
+                        calls_snap = any(
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id == "snapshot_frozen_pyz"
+                            for sub in ast.walk(stmt)
+                        )
+                        if calls_snap and snap_idx is None:
+                            snap_idx = idx
+                    if _stmt_imports_penna_cli(stmt) and cli_idx is None:
+                        cli_idx = idx
+                if snap_idx is None:
+                    findings.append(
+                        AuditFinding(
+                            "H9",
+                            "error",
+                            "packaging/penna_entry.py",
+                            "__main__ must call snapshot_frozen_pyz() under if getattr(sys, 'frozen', False):.",
+                        )
+                    )
+                if cli_idx is None:
+                    findings.append(
+                        AuditFinding(
+                            "H9",
+                            "error",
+                            "packaging/penna_entry.py",
+                            "__main__ must import penna.cli after snapshotting the frozen PYZ.",
+                        )
+                    )
+                elif snap_idx is not None and snap_idx > cli_idx:
+                    findings.append(
+                        AuditFinding(
+                            "H9",
+                            "error",
+                            "packaging/penna_entry.py",
+                            "snapshot_frozen_pyz() must run before importing penna.cli.",
+                        )
+                    )
+
+    if not pyproject_path.is_file():
+        findings.append(AuditFinding("H9", "error", "pyproject.toml", "Missing pyproject.toml."))
+    else:
+        try:
+            py_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            findings.append(AuditFinding("H9", "error", "pyproject.toml", f"Invalid TOML: {exc}"))
+        else:
+            tool = py_data.get("tool")
+            st = tool.get("setuptools") if isinstance(tool, dict) else None
+            pd = st.get("package-data") if isinstance(st, dict) else None
+            penna_pd = pd.get("penna") if isinstance(pd, dict) else None
+            if not isinstance(penna_pd, list):
+                findings.append(
+                    AuditFinding(
+                        "H9",
+                        "error",
+                        "pyproject.toml",
+                        "Missing [tool.setuptools.package-data].penna list.",
+                    )
+                )
+            else:
+                entries = [str(item) for item in penna_pd]
+                if ".env.example" not in entries:
+                    findings.append(AuditFinding("H9", "error", "pyproject.toml", "package-data missing '.env.example'."))
+                if not any(e.startswith("skills/") for e in entries):
+                    findings.append(AuditFinding("H9", "error", "pyproject.toml", "package-data missing 'skills/*' entries."))
+                if not any(e.startswith("web/static/") for e in entries):
+                    findings.append(AuditFinding("H9", "error", "pyproject.toml", "package-data missing 'web/static/*' entries."))
+
+    dt = time.perf_counter() - t0
+    ok = not any(f.severity == "error" for f in findings)
+    return CheckResult(
+        "H9",
+        "pyinstaller-packaging-parity",
+        ok,
+        dt,
+        "OK (penna.spec, penna_entry.py, and pyproject.toml package-data aligned)" if ok else findings[0].message,
+        tuple(findings),
+    )
+
+
+def _walk_without_nested_scopes(body: list[ast.stmt]) -> Iterable[ast.stmt]:
+    for stmt in body:
+        yield stmt
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for child_field in ("body", "orelse", "finalbody"):
+            child = getattr(stmt, child_field, None)
+            if isinstance(child, list):
+                yield from _walk_without_nested_scopes(child)
+        handlers = getattr(stmt, "handlers", None)
+        if isinstance(handlers, list):
+            for h in handlers:
+                if isinstance(h, ast.ExceptHandler):
+                    yield from _walk_without_nested_scopes(h.body)
+
+
+def _function_locks_import_module(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, int]:
+    """Return (all_locked, count_of_import_module_calls) for `fn`."""
+    lock_vars: set[str] = set()
+    for stmt in _walk_without_nested_scopes(fn.body):
+        if isinstance(stmt, ast.Assign) and _is_ensure_import_lock_call(stmt.value):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    lock_vars.add(target.id)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and stmt.value is not None
+            and isinstance(stmt.target, ast.Name)
+            and _is_ensure_import_lock_call(stmt.value)
+        ):
+            lock_vars.add(stmt.target.id)
+
+    def _is_lock_ctx(expr: ast.expr) -> bool:
+        return _is_ensure_import_lock_call(expr) or (isinstance(expr, ast.Name) and expr.id in lock_vars)
+
+    total_calls = 0
+    unprotected = 0
+
+    def _collect(stmts: list[ast.stmt], in_lock: bool) -> None:
+        nonlocal total_calls, unprotected
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, (ast.With, ast.AsyncWith)):
+                now_locked = in_lock or any(_is_lock_ctx(item.context_expr) for item in s.items)
+                _collect(s.body, now_locked)
+                continue
+            for expr_field in ("value", "test", "iter"):
+                val = getattr(s, expr_field, None)
+                if isinstance(val, ast.AST):
+                    for sub in ast.walk(val):
+                        if _is_importlib_import_module(sub):
+                            total_calls += 1
+                            if not in_lock:
+                                unprotected += 1
+            for child_field in ("body", "orelse", "finalbody"):
+                child = getattr(s, child_field, None)
+                if isinstance(child, list):
+                    _collect(child, in_lock)
+            handlers = getattr(s, "handlers", None)
+            if isinstance(handlers, list):
+                for h in handlers:
+                    if isinstance(h, ast.ExceptHandler):
+                        _collect(h.body, in_lock)
+
+    _collect(fn.body, False)
+    return (unprotected == 0, total_calls)
+
+
+def check_h10_startup_preload_serialization(root: Path) -> CheckResult:
+    """H10: Serialize background preload importlib.import_module calls in src/penna/cli/launch.py behind _ensure_import_lock()."""
+    t0 = time.perf_counter()
+    findings: list[AuditFinding] = []
+    launch_path = root / "src" / "penna" / "cli" / "launch.py"
+    if not launch_path.is_file():
+        findings.append(AuditFinding("H10", "error", "src/penna/cli/launch.py", "Missing src/penna/cli/launch.py."))
+    else:
+        src = launch_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src, filename=str(launch_path))
+        except SyntaxError as exc:
+            tree = None
+            findings.append(
+                AuditFinding("H10", "error", f"src/penna/cli/launch.py:{exc.lineno or 1}", f"SyntaxError: {exc.msg}")
+            )
+        if tree is not None:
+            fn_names = {
+                node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if "_ensure_import_lock" not in fn_names:
+                findings.append(
+                    AuditFinding(
+                        "H10",
+                        "error",
+                        "src/penna/cli/launch.py",
+                        "Missing _ensure_import_lock() helper required to serialize startup background imports.",
+                    )
+                )
+            has_preload_list = any(
+                (
+                    isinstance(stmt, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "_BACKGROUND_PRELOAD_MODULES" for t in stmt.targets)
+                )
+                or (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "_BACKGROUND_PRELOAD_MODULES"
+                )
+                for stmt in tree.body
+            )
+            if not has_preload_list:
+                findings.append(
+                    AuditFinding(
+                        "H10",
+                        "error",
+                        "src/penna/cli/launch.py",
+                        "Missing _BACKGROUND_PRELOAD_MODULES definition.",
+                    )
+                )
+            import_helpers = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and any(_is_importlib_import_module(sub) for sub in ast.walk(node))
+            ]
+            if not import_helpers:
+                findings.append(
+                    AuditFinding(
+                        "H10",
+                        "error",
+                        "src/penna/cli/launch.py",
+                        "No preload helper calling importlib.import_module() found.",
+                    )
+                )
+            else:
+                for fn in import_helpers:
+                    all_locked, count = _function_locks_import_module(fn)
+                    if count > 0 and not all_locked:
+                        findings.append(
+                            AuditFinding(
+                                "H10",
+                                "error",
+                                f"src/penna/cli/launch.py:{fn.lineno}",
+                                f"Function '{fn.name}' calls importlib.import_module() outside 'with _ensure_import_lock():' (risk of _ModuleLock deadlock).",
+                            )
+                        )
+
+    dt = time.perf_counter() - t0
+    ok = not any(f.severity == "error" for f in findings)
+    return CheckResult(
+        "H10",
+        "startup-preload-serialization",
+        ok,
+        dt,
+        "OK (startup background preload imports serialized by _ensure_import_lock)" if ok else findings[0].message,
+        tuple(findings),
+    )
+
+
+def check_h11_kv_and_single_slot_invariants(root: Path) -> CheckResult:
+    """H11: Enforce >=90% KV gate floor, local shared-KV dialect flags, and 1-slot zero-LLM compaction."""
+    t0 = time.perf_counter()
+    findings: list[AuditFinding] = []
+
+    gate_path = root / "benchmarks" / "manifests" / "harness_gate_v1.json"
+    if not gate_path.is_file():
+        findings.append(
+            AuditFinding("H11", "error", "benchmarks/manifests/harness_gate_v1.json", "Missing standard harness gate manifest.")
+        )
+    else:
+        try:
+            gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                AuditFinding("H11", "error", "benchmarks/manifests/harness_gate_v1.json", f"Invalid gate JSON: {exc}")
+            )
+            gate = {}
+        thresholds = gate.get("thresholds") if isinstance(gate, dict) else None
+        if not isinstance(thresholds, dict):
+            findings.append(
+                AuditFinding("H11", "error", "benchmarks/manifests/harness_gate_v1.json", "Missing 'thresholds' object.")
+            )
+        else:
+            min_kv = thresholds.get("min_steady_state_kv_hit_pct")
+            if not isinstance(min_kv, (int, float)) or isinstance(min_kv, bool) or float(min_kv) < 90.0:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "benchmarks/manifests/harness_gate_v1.json",
+                        f"min_steady_state_kv_hit_pct must be >= 90.0 (got {min_kv!r}).",
+                    )
+                )
+            min_ret = thresholds.get("min_steady_state_prefix_retention_pct")
+            if not isinstance(min_ret, (int, float)) or isinstance(min_ret, bool) or float(min_ret) < 95.0:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "benchmarks/manifests/harness_gate_v1.json",
+                        f"min_steady_state_prefix_retention_pct must be >= 95.0 (got {min_ret!r}).",
+                    )
+                )
+            max_busts = thresholds.get("max_unexpected_cache_busts")
+            if not isinstance(max_busts, int) or isinstance(max_busts, bool) or max_busts > 0:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "benchmarks/manifests/harness_gate_v1.json",
+                        f"max_unexpected_cache_busts must be 0 (got {max_busts!r}).",
+                    )
+                )
+
+    from penna.model.dialect import DIALECTS
+
+    for engine_name in ("llamacpp", "ollama", "lmstudio"):
+        dialect = DIALECTS.get(engine_name)
+        if dialect is None or dialect.kv_isolated_slots is not False:
+            findings.append(
+                AuditFinding(
+                    "H11",
+                    "error",
+                    "src/penna/model/dialect.py",
+                    f"Dialect '{engine_name}' must keep kv_isolated_slots=False to prevent shared-KV evictions.",
+                )
+            )
+    llama_dialect = DIALECTS.get("llamacpp")
+    if llama_dialect is None or "strata" not in llama_dialect.owned_by:
+        findings.append(
+            AuditFinding(
+                "H11",
+                "error",
+                "src/penna/model/dialect.py",
+                "llamacpp dialect must include 'strata' in owned_by so strata endpoints stay KV-protected.",
+            )
+        )
+
+    compact_path = root / "src" / "penna" / "runtime" / "core" / "compaction.py"
+    if not compact_path.is_file():
+        findings.append(AuditFinding("H11", "error", "src/penna/runtime/core/compaction.py", "Missing compaction.py."))
+    else:
+        src = compact_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src, filename=str(compact_path))
+        except SyntaxError as exc:
+            tree = None
+            findings.append(
+                AuditFinding("H11", "error", f"src/penna/runtime/core/compaction.py:{exc.lineno or 1}", f"SyntaxError: {exc.msg}")
+            )
+        if tree is not None:
+            def _calls_single_slot_guard(node: ast.AST) -> bool:
+                return any(
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "is_single_slot_llm_compaction_blocked"
+                    for sub in ast.walk(node)
+                )
+
+            class_nodes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+            fn_nodes = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for cls_name in ("ToolOutputClearer", "SidecarSummarizer", "LLMSummarizer"):
+                cls_node = class_nodes.get(cls_name)
+                if cls_node is None or not _calls_single_slot_guard(cls_node):
+                    findings.append(
+                        AuditFinding(
+                            "H11",
+                            "error",
+                            "src/penna/runtime/core/compaction.py",
+                            f"{cls_name} must enforce is_single_slot_llm_compaction_blocked() so 1-slot never runs LLM compaction/summary.",
+                        )
+                    )
+            cc_node = fn_nodes.get("compact_context")
+            if cc_node is None or not _calls_single_slot_guard(cc_node):
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "src/penna/runtime/core/compaction.py",
+                        "compact_context() must enforce is_single_slot_llm_compaction_blocked() before pre_compact memory extraction.",
+                    )
+                )
+
+    dt = time.perf_counter() - t0
+    ok = not any(f.severity == "error" for f in findings)
+    return CheckResult(
+        "H11",
+        "kv-and-single-slot-invariants",
+        ok,
+        dt,
+        "OK (KV>=90% gate, strata/local shared-KV dialects, and 1-slot zero-LLM compaction enforced)"
+        if ok
+        else findings[0].message,
+        tuple(findings),
+    )
+
+
 def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
-    """Run all H1-H8 harness audit checks against `root`."""
+    """Run all H1-H11 harness audit checks against `root`."""
     return [
         check_h1_wal_first_write(),
         check_h2_trace_seq_reconciliation(),
@@ -1792,11 +2360,14 @@ def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
         check_h6_test_determinism(root),
         check_h7_cross_os_ci_hygiene(root),
         check_h8_lazy_barrel_isolation(root),
+        check_h9_pyinstaller_packaging_parity(root),
+        check_h10_startup_preload_serialization(root),
+        check_h11_kv_and_single_slot_invariants(root),
     ]
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H8).")
+    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H11).")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root path")
     parser.add_argument("--fast", action="store_true", help="Skip 0.75s live _tick() sleep (for precommit)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
