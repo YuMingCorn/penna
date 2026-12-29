@@ -799,7 +799,7 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
                            "job started with Bash run_in_background or from a Monitor. Never call BashOutput in a "
                            "polling loop; background jobs notify on exit and Monitor streams stdout events.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
-             _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
+             _bash_output, read_only=True, auto_allow=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
              obj({"command": {"type": "string", "description": "Command to start (omit with job_id)."},
                   "job_id": {"type": "string", "description": "Running bg_N job (omit with command)."},

@@ -482,32 +482,30 @@ def test_user_env_precedence_and_ambiguous_auto_detection() -> None:
     assert any("多個搜尋供應商" in e for e in errors2)
 
 
-# --- 4. Deferred tool registration ---
+# --- 4. Tool registration ---
 
 
-def test_web_search_omitted_when_unconfigured_and_deferred_when_configured(tmp_path: Path) -> None:
+def test_web_search_omitted_when_unconfigured_and_eager_when_configured() -> None:
     unconfigured = default_tools()
     assert unconfigured.get("WebSearch") is None
-    assert "WebSearch" not in unconfigured.render_deferred_catalog()
+    assert "WebSearch" not in {s["function"]["name"] for s in unconfigured.schemas(include_deferred=False)}
 
     cfg = SearchConfig(provider="searxng", base_url="https://search.example.org")
     configured = default_tools(web_search=cfg)
     ws = configured.get("WebSearch")
     assert ws is not None
-    assert ws.defer is True
-    assert "WebSearch" not in {s["function"]["name"] for s in configured.schemas(include_deferred=False)}
-    assert "WebSearch" in configured.render_deferred_catalog()
+    assert ws.defer is False
+    active_names = {s["function"]["name"] for s in configured.schemas(include_deferred=False)}
+    assert "WebSearch" in active_names
+    assert "ToolSearch" not in active_names
+    assert configured.render_deferred_catalog() == ""
 
-    # Activated on demand via ToolSearch.
-    search_tool = configured.get("ToolSearch")
-    assert search_tool is not None
-    res = asyncio.run(search_tool.run({"query": "select:WebSearch"}, _ctx(tmp_path)))
-    assert not res.is_error
-    assert "WebSearch" in {s["function"]["name"] for s in configured.schemas(include_deferred=False)}
-
-    # Hidden from catalog when denied by permission rule.
+    # Hidden from schemas when denied by permission rule.
     engine = PermissionEngine.from_strings(deny=["WebSearch"])
-    assert "WebSearch" not in configured.render_deferred_catalog(engine.hidden_from_model)
+    denied_names = {
+        s["function"]["name"] for s in configured.schemas(include_deferred=False, hide=engine.hidden_from_model)
+    }
+    assert "WebSearch" not in denied_names
 
 
 # --- 5. PermissionEngine handling ---

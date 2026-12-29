@@ -193,6 +193,37 @@ def test_tool_registry_deterministic_order_and_frozen_deferred_catalog() -> None
     assert [n for n, _ in reg1.deferred_catalog()] == ["DefZ"]
 
 
+def test_tool_search_hidden_without_deferred_tools_and_shown_for_mcp() -> None:
+    async def noop(args: dict[str, object], ctx: object) -> str:
+        return "ok"
+
+    reg = default_tools()
+    assert reg.render_deferred_catalog() == ""
+    active_names = {s["function"]["name"] for s in reg.schemas(include_deferred=False)}
+    assert "ToolSearch" not in active_names
+    assert "ToolSearch" in {s["function"]["name"] for s in reg.schemas(include_deferred=True)}
+
+    mcp_tool = Tool("mcp__demo__ping", "Ping MCP demo", {"type": "object", "properties": {}}, noop, defer=True)
+    reg.add(mcp_tool)
+    names_with_mcp = {s["function"]["name"] for s in reg.schemas(include_deferred=False)}
+    assert "ToolSearch" in names_with_mcp
+    assert "mcp__demo__ping" not in names_with_mcp
+    assert "mcp__demo__ping" in reg.render_deferred_catalog()
+
+    # Activating the only deferred MCP tool must keep ToolSearch present (never drop it mid-session)
+    assert reg.activate(["mcp__demo__ping"]) == ["mcp__demo__ping"]
+    names_after_activate = {s["function"]["name"] for s in reg.schemas(include_deferred=False)}
+    assert "ToolSearch" in names_after_activate
+    assert "mcp__demo__ping" in names_after_activate
+
+    # If permission rules hide all deferred tools, ToolSearch is hidden too
+    names_when_mcp_hidden = {
+        s["function"]["name"]
+        for s in reg.schemas(include_deferred=False, hide=lambda t: t.name.startswith("mcp__"))
+    }
+    assert "ToolSearch" not in names_when_mcp_hidden
+
+
 @pytest.mark.asyncio
 async def test_frozen_system_prefix_invariant_across_mode_switch_and_skill_reload(tmp_path: Path) -> None:
     skill_dir = tmp_path / ".penna" / "skills" / "demo"

@@ -729,12 +729,6 @@ def build(
         remote=remote,
         remote_instructions=remote_instructions,
     )
-    if print_mode:
-        defer_in_print = ["TaskCreate", "TaskUpdate", "TaskGet", "KillShell"]
-        if agent.services.project is not None and not agent.services.project.skills:
-            defer_in_print.append("Skill")
-        agent.scope.tools.set_deferred(defer_in_print, True)
-        agent.refresh_system_prompt()
     return agent, cfg
 
 

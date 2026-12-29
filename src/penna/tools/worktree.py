@@ -415,7 +415,7 @@ async def _enter_new_worktree(
 
 
 def lead_worktree_tools(mgr: WorktreeBackend) -> list[Tool]:
-    """Return deferred EnterWorktree and ExitWorktree tools bound to a local or remote worktree manager."""
+    """Return EnterWorktree and ExitWorktree tools bound to a local or remote worktree manager."""
 
     async def run_enter(args: Mapping[str, object], tctx: ToolContext) -> ToolOutput:
         agent = tctx.agent
@@ -535,7 +535,7 @@ def lead_worktree_tools(mgr: WorktreeBackend) -> list[Tool]:
         run=run_enter,
         kind="other",
         read_only=False,
-        defer=True,
+        defer=False,
         parallel_safe_fn=lambda _args: False,
     )
     exit_tool = Tool(
@@ -558,7 +558,7 @@ def lead_worktree_tools(mgr: WorktreeBackend) -> list[Tool]:
         run=run_exit,
         kind="other",
         read_only=False,
-        defer=True,
+        defer=False,
         parallel_safe_fn=lambda _args: False,
     )
     return [enter_tool, exit_tool]

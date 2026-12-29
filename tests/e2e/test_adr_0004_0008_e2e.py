@@ -151,30 +151,37 @@ def test_e2e_prompt_hook_fails_closed_when_project_tries_to_enable_llm_judges(tm
 
 # ---- Phase 2: ADR 0004 (General Agent Core & Tool Admission) ----
 
-def test_e2e_default_active_tools_exclude_delete_memory_and_defer_symbols_and_bash_output(tmp_path):
+def test_e2e_default_active_tools_exclude_delete_memory_and_load_builtins_eagerly(tmp_path):
     work = tmp_path / "work"
     with ScriptedModelServer([say("OK")]) as server:
         res = run_penna(work, server, "hi")
     assert res.ok, res.describe()
     active = set(server.requests[0].tool_names)
     assert "DeleteMemory" not in active
-    assert "BashOutput" not in active
-    assert "SymbolOutline" not in active
-    assert "RepoMap" not in active
+    assert "ToolSearch" not in active
+    assert "BashOutput" in active
+    assert "SymbolOutline" in active
+    assert "RepoMap" in active
+    assert "LspQuery" in active
+    assert "NotebookEdit" in active
+    assert "ReadSessionArchive" in active
     assert "Monitor" in active
     sys_prompt = message_text(server.requests[0].messages[0])
-    assert "<deferred-tools>" in sys_prompt and "SymbolOutline" in sys_prompt and "BashOutput" in sys_prompt
+    assert "<deferred-tools>" not in sys_prompt
 
 
-def test_e2e_tool_search_activates_deferred_tools_on_next_turn(tmp_path):
+def test_e2e_builtin_symbol_outline_runs_without_tool_search_or_tools_mutation(tmp_path):
     work = tmp_path / "work"
-    script = [use("ToolSearch", {"query": "select:SymbolOutline,BashOutput"}), say("loaded")]
+    work.mkdir(parents=True)
+    (work / "demo.py").write_text("def hello() -> str:\n    return 'world'\n", encoding="utf-8")
+    script = [use("SymbolOutline", {"file_path": "demo.py"}), say("outlined")]
     with ScriptedModelServer(script) as server:
-        res = run_penna(work, server, "load tools")
+        res = run_penna(work, server, "outline demo.py")
     assert res.ok, res.describe()
-    assert "SymbolOutline" not in server.requests[0].tool_names
-    assert "SymbolOutline" in server.requests[1].tool_names
-    assert "BashOutput" in server.requests[1].tool_names
+    assert "SymbolOutline" in server.requests[0].tool_names
+    assert "ToolSearch" not in server.requests[0].tool_names
+    assert server.requests[0].tool_names == server.requests[1].tool_names
+    assert "hello" in res.tool_results("SymbolOutline")[0]["content"]
 
 
 def test_e2e_write_delete_true_deletes_project_memory_and_rejects_workspace_files(tmp_path):

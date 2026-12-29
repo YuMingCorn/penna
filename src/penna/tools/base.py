@@ -330,10 +330,15 @@ class ToolRegistry:
 
     def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict[str, Any]]:
         hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
+        has_visible_deferred = any(
+            t.defer and t.name not in hidden and t.needs not in hidden
+            for t in self.tools.values()
+        )
         active = [
             t for t in self.tools.values()
             if (include_deferred or not t.defer or t.name in self._activated)
             and t.name not in hidden and t.needs not in hidden
+            and (include_deferred or has_visible_deferred or t.name != "ToolSearch")
         ]
         active.sort(key=lambda t: t.name.casefold())
         return [t.schema() for t in active]

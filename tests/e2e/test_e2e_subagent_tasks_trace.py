@@ -844,7 +844,6 @@ def test_bash_background_job_lifecycle_output_and_kill(tmp_path: Path, case: str
         cmd = f'"{Path(sys.executable).as_posix()}" -c "print(\'BG-HELLO-77\', flush=True)"'
         script = [
             use("Bash", {"command": cmd, "run_in_background": True}),
-            use("ToolSearch", {"query": "select:BashOutput"}),
             use("Bash", {"command": _py_sleep_cmd(0.4)}),
             use("BashOutput", {"job_id": "bg_1"}),
             say("DONE"),
@@ -863,7 +862,6 @@ def test_bash_background_job_lifecycle_output_and_kill(tmp_path: Path, case: str
         assert not res.tool_results("KillShell")[0]["is_error"]
     elif case == "bash_output_missing_job_errors":
         script = [
-            use("ToolSearch", {"query": "select:BashOutput"}),
             use("BashOutput", {"job_id": "bg_999"}),
             say("OK"),
         ]

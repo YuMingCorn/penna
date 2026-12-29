@@ -225,7 +225,7 @@ def test_e2e_kv_cache_llamacpp_precompute_sidecar_does_not_evict_lead_slot(tmp_p
     work = write_files(
         tmp_path / "work",
         {
-            f"p{i}.txt": _large_word_file(f"pre{i}", lines=200)
+            f"p{i}.txt": _large_word_file(f"pre{i}", lines=110)
             for i in range(4)
         },
     )
@@ -333,3 +333,48 @@ def test_e2e_single_slot_maintains_lead_without_llm_compaction_or_summary(tmp_pa
     for prev_entry, curr_entry in zip(report.entries, report.entries[1:], strict=False):
         retention = curr_entry.cached_tokens / max(1, prev_entry.prompt_tokens)
         assert retention >= 0.95, f"prefix evicted between turn {prev_entry.turn_index} and {curr_entry.turn_index}: {retention:.3f}"
+
+
+def test_e2e_kv_cache_eager_builtins_avoid_tool_search_and_tools_sha_bust(tmp_path: Path) -> None:
+    work = write_files(
+        tmp_path / "work",
+        {
+            "pkg.py": "def compute_total(x: int, y: int) -> int:\n    return x + y\n",
+        },
+    )
+    home = tmp_path / "home"
+    script = [
+        use("SymbolOutline", {"file_path": "pkg.py"}),
+        use("RepoMap", {}),
+        use("ReadSessionArchive", {"window": 2}),
+        say("EAGER_BUILTINS_KV_OK"),
+    ]
+    with ScriptedModelServer(
+        script,
+        context_window=65_536,
+        simulate_kv_cache=True,
+        kv_slots=1,
+        lcp_slot_routing=True,
+    ) as server:
+        res = run_penna(work, server, "inspect pkg.py symbols and archive", "--trace", home=home)
+
+    assert res.ok, res.describe()
+    assert "EAGER_BUILTINS_KV_OK" in res.final_text
+    assert "compute_total" in res.tool_results("SymbolOutline")[0]["content"]
+    assert not res.tool_results("SymbolOutline")[0]["is_error"]
+    assert not res.tool_results("RepoMap")[0]["is_error"]
+    assert not res.tool_results("ReadSessionArchive")[0]["is_error"]
+    assert len(server.requests) == 4
+    first_tools = server.requests[0].tool_names
+    assert "ToolSearch" not in first_tools
+    assert "<deferred-tools>" not in message_text(server.requests[0].messages[0])
+    for req in server.requests[1:]:
+        assert req.tool_names == first_tools
+
+    trace_dir = _find_latest_trace_dir(home, work)
+    report = analyze_cache(trace_dir)
+    assert report.total_turns == 4
+    assert report.unexpected_busts == 0, f"unexpected cache busts: {report.cause_counts} / {report.entries}"
+    assert report.cause_counts.get("deferred_tool_loaded", 0) == 0
+    assert report.cause_counts.get("tools_mutation", 0) == 0
+    assert report.steady_state_hit_rate >= 0.90, f"steady_state_hit_rate={report.steady_state_hit_rate}"

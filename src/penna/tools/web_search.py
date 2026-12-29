@@ -597,7 +597,7 @@ def web_search_tool(
     config: SearchConfig,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
-    defer: bool = True,
+    defer: bool = False,
 ) -> Tool:
     secrets = (config.api_key,) if config.api_key else ()
     provider_label = (config.provider or "").strip().lower() or "unconfigured"

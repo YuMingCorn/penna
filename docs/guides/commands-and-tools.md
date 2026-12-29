@@ -119,7 +119,7 @@ Destructive buttons transform in place into a cancel-default confirmation pair.
 
 ## Built-in, deferred, and optional tools
 
-Tools marked **Deferred** keep their full schemas out of the initial system prompt until the model loads them through `ToolSearch`.
+All built-in tools load eagerly on Turn 0 so non-MCP sessions keep `tools[]` immutable for KV-cache prefix hits. **Deferred** loading through `ToolSearch` is reserved for external MCP tools, and `ToolSearch` is automatically omitted when no deferred tools are visible.
 
 ### Core tools from `default_tools()`
 
@@ -130,21 +130,21 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 | `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, optional reindent tolerance, and warm post-edit LSP error diagnostics. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
-| `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
+| `NotebookEdit` | No | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
 | `Bash` | No | Executes shell commands inside the active OS sandbox, or over the SSH remote pipe when `--ssh` is set. |
-| `BashOutput` | Yes | Takes a one-off snapshot of output from a detached background shell job. Do not poll it in a loop with `sleep`; use `Bash(run_in_background=true)` or `Monitor` for event-driven waiting. |
+| `BashOutput` | No | Takes a one-off snapshot of output from a detached background shell job. Do not poll it in a loop with `sleep`; use `Bash(run_in_background=true)` or `Monitor` for event-driven waiting. |
 | `Monitor` | No | Streams new stdout lines from a command or background shell job into the active turn (preferred over `sleep` polling loops). |
 | `KillShell` | No | Terminates a running background shell job. |
 | `WebFetch` | No | Fetches HTTP or HTTPS content within `WEB_FETCH_MAX_BYTES`. |
 | `AskUser` | No | Prompts the user with structured questions or choice pickers. |
-| `ToolSearch` | No | Searches and activates deferred tool schemas on demand. |
+| `ToolSearch` | No (MCP-only) | Searches and activates deferred MCP tool schemas on demand; automatically omitted when no deferred tools are visible. |
 | `WriteArtifact` | No | Creates or updates a versioned session Artifact (plan, spec, design, report, walkthrough, diagram, visual, data, or note) inside the Session Bundle without touching the workspace; allowed in `plan` mode and untrusted workspaces (lead only). |
 | `ReadArtifact` | No | Lists session Artifacts or reads a specific Artifact (latest or historical version) across lead and subagents. |
-| `ReadSessionArchive` | Yes | Retrieves original conversation turns from the session WAL after compaction. |
-| `SymbolOutline` | Yes | Extracts AST symbol outlines in local workspaces (omitted in SSH remote mode). |
-| `RepoMap` | Yes | Builds a compact repository symbol map in local workspaces (omitted in SSH remote mode). |
-| `LspQuery` | Yes | Queries an on-demand language server for `definition`, `references`, `hover`, `diagnostics`, or `document_symbols` in local workspaces (omitted in SSH remote mode). |
-| `WebSearch` | Yes | Optional web search tool enabled only when a search provider is configured. |
+| `ReadSessionArchive` | No | Retrieves original conversation turns from the session WAL after compaction. |
+| `SymbolOutline` | No | Extracts AST symbol outlines in local workspaces (omitted in SSH remote mode). |
+| `RepoMap` | No | Builds a compact repository symbol map in local workspaces (omitted in SSH remote mode). |
+| `LspQuery` | No | Queries an on-demand language server for `definition`, `references`, `hover`, `diagnostics`, or `document_symbols` in local workspaces (omitted in SSH remote mode). |
+| `WebSearch` | No | Optional web search tool enabled only when a search provider is configured. |
 
 ### `WebSearch` provider configuration
 
