@@ -1195,17 +1195,13 @@ def extract_structured_state(
     mod_ordered = extract_modified_files_from_calls(messages, calls, extra=modified_files, workdir=workdir)
     evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
     mod_block = "\n".join(f"- {path}" for path in mod_ordered) if mod_ordered else "- none"
-    tasks_block = tasks.strip() or "none"
+    tasks_block = f"active_tasks_and_blockers:\n{tasks.strip()}\n" if tasks.strip() else ""
     return (
         "<structured-state>\n"
         f"active_goal: {goal}\n"
         "completed_actions_and_evidence (DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED):\n"
         f"{evidence_block}\n"
-        "modified_files:\n"
-        f"{mod_block}\n"
-        "active_tasks_and_blockers:\n"
-        f"{tasks_block}\n"
-        "</structured-state>"
+        f"modified_files:\n{mod_block}\n{tasks_block}</structured-state>"
     )
 
 

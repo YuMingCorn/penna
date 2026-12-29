@@ -142,7 +142,7 @@ def adapt_traced_model(wrapped: _StreamableModelLike, base: ModelClient) -> Mode
 def _task_state(agent: Agent) -> str:
     tasks = agent.services.tasks
     try:
-        return tasks.render() if tasks is not None and tasks.open_count() else ""
+        return tasks.render_compact(25) if tasks is not None and tasks.open_count() else ""
     except OSError:
         return ""
 
@@ -508,8 +508,8 @@ def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]]
                         _output_path_for(agent), sources)
     task_text = _task_state(agent)
     artifacts_text = session_artifact_catalog(agent.scope.session)
-    # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
-    structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
+    # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息；任務清單只在 <current-tasks> 輸出一次
+    structured = extract_structured_state(originals, active_goal=request,
                                           fallback_goal_from_messages=bool(request),
                                           workdir=agent.scope.workdir)
     if nine:
