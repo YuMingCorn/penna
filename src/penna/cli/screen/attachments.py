@@ -65,11 +65,6 @@ class SubmitHost(AttachmentHost, Protocol):
     def _deliver(self, line: str | PromptInput | DeferredEchoPrompt | None) -> None: ...
 
 
-def make_prompt_input(text: str, attachments: tuple[UserAttachment, ...]) -> PromptInput:
-    """Build a PromptInput carrying cleaned user text and validated attachments."""
-    return PromptInput(text=text, attachments=attachments)
-
-
 def prune_stale_attachments(host: AttachmentHost, buf: Buffer) -> None:
     """Remove attachment entries whose markers were deleted from the composer buffer."""
     attachments = host._attachments
@@ -198,6 +193,7 @@ def submit_composer_input(host: SubmitHost) -> None:
     host._attachments.clear()
     buf.reset(append_to_history=has_text)
     host._on_draft_changed(buf)
+    # reset() clears searchable history until next repaint; reload now so immediate Ctrl-R finds the line just submitted.
     buf.load_history_if_not_yet_loaded()
     if blank:
         return
@@ -215,6 +211,6 @@ def submit_composer_input(host: SubmitHost) -> None:
     if not is_ephemeral_btw_command(clean_text, bool(attachments)):
         host.echo_prompt(echo_text if attachments else clean_text)
     if attachments:
-        host._deliver(make_prompt_input(clean_text, attachments))
+        host._deliver(PromptInput(text=clean_text, attachments=attachments))
     else:
         host._deliver(clean_text)

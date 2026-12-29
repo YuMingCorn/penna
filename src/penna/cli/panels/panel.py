@@ -200,8 +200,6 @@ class SettingsPanel:
         if models is not None:
             self._refresh_models()
 
-    # ---- ModelsHost adapter methods ----
-
     def get_models(self) -> ModelsCallbacks | None:
         return self._models
 
@@ -455,8 +453,6 @@ class SettingsPanel:
         if self.tab == "Models" and self._models is not None:
             self._refresh_models()
 
-    # ---- Config tab ----
-
     def visible_config_rows(self) -> list[ConfigRow]:
         needle = self.field.text if self.config_filtering else self.config_filter
         return visible_config_rows(self.rows, needle)
@@ -596,8 +592,6 @@ class SettingsPanel:
                 if updated is not None:
                     self._reset_field(updated)
 
-    # ---- Models tab delegation ----
-
     def _refresh_models(self) -> None:
         refresh_models(self)
 
@@ -723,8 +717,6 @@ class SettingsPanel:
             self.redraw()
 
         await asyncio.gather(*(_probe_one(name, cfg, gen, fp) for name, cfg, gen, fp in items))
-
-    # ---- Constants tab ----
 
     def visible_constants(self) -> list[ConstantRow]:
         needle = self.field.text if self.filtering else self.filter
@@ -856,8 +848,6 @@ class SettingsPanel:
             self.cursor = max(0, min(self.cursor, len(rows) - 1)) if rows else 0
             self._cache.clear()
         return ok
-
-    # ---- Rendering ----
 
     def view_lines(self, tab: str, width: int) -> list[Fragments]:
         key = (tab, width)

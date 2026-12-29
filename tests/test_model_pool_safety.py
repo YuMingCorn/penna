@@ -8,14 +8,12 @@ import json
 import httpx
 import pytest
 
-import penna.model.dispatch as dispatch_mod
 import penna.model.pool as pool_mod
 from penna.config.defaults import set_constant_overrides
 from penna.context.settings import Settings
 from penna.model.breaker import CircuitBreaker
 from penna.model.client import ModelHTTPError, OpenAIModel
 from penna.model.dispatch import build_dispatch_snapshot
-from penna.model.endpoint import Endpoint
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.model.providers import make_model
 from penna.utils import events as ev
@@ -220,10 +218,8 @@ def test_reload_from_settings_rolls_back_cleanly_on_build_failure(monkeypatch: p
     orig_fallback = list(pool.fallback_order)
     orig_errors = list(pool.errors)
     orig_warnings = list(pool.warnings)
-    pool.breaker("n2")
-    orig_breakers = dict(pool._breakers)
-    pool.role_model("lead", "n1")
-    orig_views = dict(pool._role_views)
+    orig_n2_breaker = pool.breaker("n2")
+    orig_lead_view = pool.role_model("lead", "n1")
 
     slot_events = 0
 
@@ -265,8 +261,8 @@ def test_reload_from_settings_rolls_back_cleanly_on_build_failure(monkeypatch: p
     assert pool.routing.to_dict() == orig_routing
     assert pool.fallback_order == orig_fallback
     assert pool.global_concurrency == 4
-    assert pool._breakers == orig_breakers
-    assert pool._role_views == orig_views
+    assert pool.breaker("n2") is orig_n2_breaker
+    assert pool.role_model("lead", "n1") is orig_lead_view
     assert pool.errors == orig_errors
     assert pool.warnings == orig_warnings
     assert orig_n1_model.endpoint.members == orig_n1_members
@@ -326,11 +322,11 @@ def test_add_node_rolls_back_on_build_failure(monkeypatch: pytest.MonkeyPatch) -
 
     assert pool.models["n1"] is orig_model
     assert pool.configs["n1"] == orig_cfg
-    assert pool._role_views[("lead", "n1")] is orig_view
+    assert pool.role_model("lead", "n1") is orig_view
     assert slot_events == 0
 
 
-def test_dispatch_unwraps_each_node_endpoint_once_per_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dispatch_auxiliary_reserves_slots_and_preview_does_not_consume() -> None:
     nodes = {
         "t1_a": _make_node("t1_a", "http://127.0.0.1:9301/v1", tier="tier1"),
         "t1_b": _make_node("t1_b", "http://127.0.0.1:9302/v1", tier="tier1"),
@@ -338,37 +334,51 @@ def test_dispatch_unwraps_each_node_endpoint_once_per_dispatch(monkeypatch: pyte
         "t2_b": _make_node("t2_b", "http://127.0.0.1:9304/v1", tier="tier2"),
     }
     pool = ModelPool(nodes, RoleRouting(lead="t1_a"))
+    models: dict[str, OpenAIModel] = {}
     for idx, name in enumerate(nodes, start=1):
         model = pool.models[name]
         assert isinstance(model, OpenAIModel)
         model.endpoint.record_latency(0.05 * idx)
+        models[name] = model
 
-    orig_unwrap = dispatch_mod.unwrap_model_endpoint
-    calls = 0
-
-    def _counting_unwrap(model: object) -> Endpoint | None:
-        nonlocal calls
-        calls += 1
-        return orig_unwrap(model)
-
-    monkeypatch.setattr(dispatch_mod, "unwrap_model_endpoint", _counting_unwrap)
-
-    calls = 0
     decision = asyncio.run(pool.dispatch_auxiliary("classifier", deferrable=True, background=True, probe_slots=False))
     assert decision is not None
-    if decision.reservation is not None:
-        decision.reservation.release()
-    assert calls == 4
+    assert decision.node_name == "t1_a"
+    assert decision.reservation is not None
+    assert {name: m.endpoint.reserved for name, m in models.items()} == {
+        "t1_a": 1,
+        "t1_b": 0,
+        "t2_a": 0,
+        "t2_b": 0,
+    }
 
-    calls = 0
     preview = pool.preview_auxiliary("summary", deferrable=False, background=True)
     assert preview is not None
-    assert calls == 4
+    assert preview.node_name == "t1_a"
+    assert preview.reservation is None
+    assert {name: m.endpoint.reserved for name, m in models.items()} == {
+        "t1_a": 1,
+        "t1_b": 0,
+        "t2_a": 0,
+        "t2_b": 0,
+    }
 
-    calls = 0
+    decision.reservation.release()
+    assert {name: m.endpoint.reserved for name, m in models.items()} == {
+        "t1_a": 0,
+        "t1_b": 0,
+        "t2_a": 0,
+        "t2_b": 0,
+    }
+
     chosen = pool.for_subagent(background=True)
-    assert chosen is not None
-    assert calls == 4
+    assert getattr(chosen, "base", chosen) is models["t1_a"]
+    assert {name: m.endpoint.reserved for name, m in models.items()} == {
+        "t1_a": 0,
+        "t1_b": 0,
+        "t2_a": 0,
+        "t2_b": 0,
+    }
 
 
 def test_dispatch_snapshot_wait_ms_uses_captured_state() -> None:

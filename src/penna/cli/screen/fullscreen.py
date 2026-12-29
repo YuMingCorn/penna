@@ -303,14 +303,17 @@ class FullScreen:
         self.read_denied: Callable[[], Callable[[Path], bool] | None] | None = None
         self.is_remote: bool = False
         self._completer_obj: Completer | None = None
+        # Defer completion until set_commands: first completer build imports input_layer, deadlocking on the import lock while cli.app loads in a background thread.
         self._completion_deferred = defer_completion
         search = SearchToolbar(text_if_not_searching="")
+        # Never set read_only during choice menus: emacs n/N///? bindings on read-only buffers override option hotkeys (breaking [n] deny).
         self.input_area = TextArea(
             multiline=True, wrap_lines=True, prompt=self._prompt_fragments, history=history, search_field=search,
             completer=DynamicCompleter(self._completer),
             complete_while_typing=Condition(lambda: self.question is None),
             height=Dimension(min=1, max=10), dont_extend_height=True,
         )
+        # Panel/form text fields focus a hidden window; mirror the caret here so CJK IME composition windows track it.
         self._output_window = caret_window(
             OutputControl(self),
             lambda: self._panel_field[0] if self._panel_field is not None else None,
@@ -372,6 +375,7 @@ class FullScreen:
                 raise
 
         def reset_then_leave(*args: object, **kwargs: object) -> None:
+            # Pop kitty protocol before leaving alt screen (exit or Ctrl+L): main/alt stacks are separate, so popping after pops main; re-enable next frame if not exiting.
             if self._terminal_restored and kwargs.get("leave_alternate_screen", True):
                 return
             leaving = kwargs.get("leave_alternate_screen", True) and self.app.renderer._in_alternate_screen

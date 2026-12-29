@@ -394,6 +394,7 @@ def build_screen_layout(
                     filter=Condition(lambda: screen.question is not None and bool(screen.question.choices)),
                 ),
                 ConditionalContainer(
+                    # Form text fields focus a hidden window; mirror the caret here so CJK IME composition windows track it.
                     caret_window(
                         FormattedTextControl(
                             lambda: FormattedText(screen.form.render()) if screen.form is not None else FormattedText([])
@@ -634,6 +635,7 @@ async def run_ask_form(
 
 def restore_terminal_state(screen: FullScreen) -> None:
     """Idempotently disable kitty keys, detach Win32 handles, reset renderer, and re-enable autowrap."""
+    # If frame 1 fails, prompt_toolkit skips renderer.reset() and replay's flush would emit queued alt-screen/mouse sequences; last-frame failure skips autowrap restore.
     if screen._terminal_restored:
         return
     try:

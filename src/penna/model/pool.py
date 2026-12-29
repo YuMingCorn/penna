@@ -747,7 +747,6 @@ class ModelPool:
         )
         new_routing, new_fb = compute_reload_routing(settings, target_nodes)
 
-        # Stage all new/updated model instances before mutating any pool state.
         staged_nodes: dict[str, tuple[ModelNodeConfig, OpenAIModel]] = {}
         staged_warnings: list[str] = []
         for nname, ncfg in target_nodes.items():
@@ -758,7 +757,6 @@ class ModelPool:
                 if warning:
                     staged_warnings.append(warning)
 
-        # Commit phase: strictly in-memory mutations with zero model construction.
         changes: list[str] = []
         if norm_gc != self.global_concurrency:
             changes.append(f"全域並行上限：{self.global_concurrency or '無'} → {norm_gc or '無'}")

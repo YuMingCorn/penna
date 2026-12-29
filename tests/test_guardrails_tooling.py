@@ -712,6 +712,9 @@ def test_warm_bytecode_compiles_external_probe_dependencies(tmp_path: Path) -> N
 
 def test_warm_bytecode_runs_default_probes_cleanly() -> None:
     startup_probe.warm_bytecode(REPO_ROOT, startup_probe.DEFAULT_PROBES)
+    for rel in ("src/penna/__init__.py", "src/penna/cli/__init__.py", "src/penna/cli/launch.py"):
+        pyc_path = Path(importlib.util.cache_from_source(str(REPO_ROOT / rel)))
+        assert pyc_path.is_file()
 
 
 def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> None:

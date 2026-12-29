@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_copy, user_config_dir
@@ -187,8 +187,18 @@ if TYPE_CHECKING:
     from penna.model.client import ModelClient
 
 _TokenPair = tuple[frozenset[str], frozenset[str]]
-# (mtime_ns, ctime_ns, file_size, st_ino, is_sym_int, racy, head_digest, header, token_sets)
-_HeaderCacheEntry = tuple[int, int, int, int, int, bool, bytes, MemoryHeader, _TokenPair]
+
+
+class _HeaderCacheEntry(NamedTuple):
+    mtime_ns: int
+    ctime_ns: int
+    file_size: int
+    st_ino: int
+    is_sym_int: int
+    racy: bool
+    head_digest: bytes
+    header: MemoryHeader
+    token_sets: _TokenPair
 
 _MAX_STORE_CACHE_ENTRIES = 64
 _MAX_TOKEN_CACHE_ENTRIES = 4096
@@ -277,29 +287,29 @@ def _match_header_cache(
 ) -> _HeaderCacheEntry | None:
     if (
         cached_entry is None
-        or cached_entry[0] != mtime_ns
-        or cached_entry[1] != ctime_ns
-        or cached_entry[2] != file_size
-        or cached_entry[3] != st_ino
-        or cached_entry[4] != is_sym_int
-        or cached_entry[7].scope != scope
+        or cached_entry.mtime_ns != mtime_ns
+        or cached_entry.ctime_ns != ctime_ns
+        or cached_entry.file_size != file_size
+        or cached_entry.st_ino != st_ino
+        or cached_entry.is_sym_int != is_sym_int
+        or cached_entry.header.scope != scope
     ):
         return None
-    if cached_entry[5]:
+    if cached_entry.racy:
         target_path = read_target if read_target is not None else Path(entry.path)
-        if read_head_digest(target_path) != cached_entry[6]:
+        if read_head_digest(target_path) != cached_entry.head_digest:
             return None
         if not now_racy:
-            return (
-                mtime_ns,
-                ctime_ns,
-                file_size,
-                st_ino,
-                is_sym_int,
-                False,
-                b"",
-                cached_entry[7],
-                cached_entry[8],
+            return _HeaderCacheEntry(
+                mtime_ns=mtime_ns,
+                ctime_ns=ctime_ns,
+                file_size=file_size,
+                st_ino=st_ino,
+                is_sym_int=is_sym_int,
+                racy=False,
+                head_digest=b"",
+                header=cached_entry.header,
+                token_sets=cached_entry.token_sets,
             )
     elif now_racy and st_ino == 0:
         return None
@@ -328,16 +338,16 @@ def _build_header_entry(
         scope=scope,
         modified=valid_iso_date(meta.get("modified", "")),
     )
-    return (
-        st.st_mtime_ns,
-        st.st_ctime_ns,
-        st.st_size,
-        getattr(st, "st_ino", 0),
-        is_sym_int,
-        now_racy,
-        head_digest,
-        hdr,
-        _header_token_sets(hdr),
+    return _HeaderCacheEntry(
+        mtime_ns=st.st_mtime_ns,
+        ctime_ns=st.st_ctime_ns,
+        file_size=st.st_size,
+        st_ino=getattr(st, "st_ino", 0),
+        is_sym_int=is_sym_int,
+        racy=now_racy,
+        head_digest=head_digest,
+        header=hdr,
+        token_sets=_header_token_sets(hdr),
     )
 
 
@@ -429,9 +439,9 @@ class FileMemoryStore:
                             read_target,
                         )
                         if hit is not None:
-                            hdr = hit[7]
+                            hdr = hit.header
                             if (hdr.rel, hdr.name, hdr.description) not in token_cache:
-                                _store_token_pair(hdr, hit[8])
+                                _store_token_pair(hdr, hit.token_sets)
                             new_files[rel] = hit
                             found.append(hdr)
                             continue
@@ -446,7 +456,7 @@ class FileMemoryStore:
                         meta, name, rel, st, is_sym_int, scope, now_racy, head_digest, fallback_name
                     )
                     new_files[rel] = built
-                    found.append(built[7])
+                    found.append(built.header)
         _HEADERS_FILE_CACHE[cache_key] = new_files
         found.sort(key=lambda h: (-h.mtime, h.rel))
         return found[:max_headers]

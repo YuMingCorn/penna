@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import os
+from pathlib import Path
 
 import pytest
 
 from penna.context.compact import estimate_text
 from penna.context.memory.store import (
+    _HEADER_TOKENS_CACHE,
+    _HEADERS_FILE_CACHE,
     HASH_MANIFEST_NAME,
     INDEX_NAME,
     TOPIC_DESCRIPTION_MAX_CHARS,
     TOPIC_MAX_BYTES,
-    _HEADER_TOKENS_CACHE,
-    _HEADERS_FILE_CACHE,
     FileMemoryStore,
     contain_path,
     delete_memory,
@@ -477,8 +476,8 @@ def test_headers_cache_invalidates_same_tick_same_size_overwrite_and_reuses_toke
     assert [h.name for h in second] == ["BravoNode"]
     assert [h.name for h in keyword_select(second, "bravonode", 5)] == ["BravoNode"]
 
-    # Clearing only _HEADER_TOKENS_CACHE must be restored directly from _HEADERS_FILE_CACHE.
+    # Clearing only _HEADER_TOKENS_CACHE must still serve fresh headers and keyword recall.
     _HEADER_TOKENS_CACHE.clear()
     reloaded = store.headers()
     assert [h.name for h in reloaded] == ["BravoNode"]
-    assert ("same_tick.md", "BravoNode", "Bravo initial token") in _HEADER_TOKENS_CACHE
+    assert [h.name for h in keyword_select(reloaded, "bravonode", 5)] == ["BravoNode"]
