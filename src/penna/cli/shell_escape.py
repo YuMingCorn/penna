@@ -1,3 +1,5 @@
+"""Local and remote shell escape execution with secret redaction and context formatting."""
+
 from __future__ import annotations
 
 import asyncio

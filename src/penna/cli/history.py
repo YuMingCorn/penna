@@ -1,3 +1,5 @@
+"""Persistent input history storage with secret detection and log trimming."""
+
 from __future__ import annotations
 
 import json

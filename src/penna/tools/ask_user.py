@@ -1,3 +1,5 @@
+"""AskUser tool for interactive user questions, option validation, and answer formatting."""
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,5 @@
+"""Shared runtime services container and Agent lifecycle coordinator."""
+
 from __future__ import annotations
 
 import asyncio

@@ -1,3 +1,5 @@
+"""Temporary-index Git workspace snapshots and rewind checkpoint manager."""
+
 from __future__ import annotations
 
 import re

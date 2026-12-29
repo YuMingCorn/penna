@@ -1,3 +1,5 @@
+"""Model node registration, probing, role routing, and panel callback helpers."""
+
 from __future__ import annotations
 
 import asyncio

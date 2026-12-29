@@ -1,3 +1,5 @@
+"""File-backed task store with locked persistence, state transitions, claims, and dependency checks."""
+
 from __future__ import annotations
 
 import builtins

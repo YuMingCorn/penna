@@ -1,3 +1,5 @@
+"""Capability attachment helpers for wiring tools and services onto an Agent."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

@@ -1,3 +1,5 @@
+"""Unicode half-block and ASCII quill logo renderer for the startup banner."""
+
 from __future__ import annotations
 
 from rich.style import Style

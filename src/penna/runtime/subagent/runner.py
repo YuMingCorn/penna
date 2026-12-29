@@ -1,3 +1,5 @@
+"""Foreground and background subagent tool runner and lifecycle orchestration."""
+
 from __future__ import annotations
 
 import asyncio

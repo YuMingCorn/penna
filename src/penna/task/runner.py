@@ -1,3 +1,5 @@
+"""Background subagent task runner, lifecycle state transitions, and completion notice tracking."""
+
 from __future__ import annotations
 
 import asyncio

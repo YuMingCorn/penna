@@ -1,3 +1,5 @@
+"""Workspace trust verification, project risk scanning, and trust store."""
+
 from __future__ import annotations
 
 import json

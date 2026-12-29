@@ -1,3 +1,5 @@
+"""LLM-based permission classifier with single-stage and two-stage verdict parsing."""
+
 from __future__ import annotations
 
 import asyncio

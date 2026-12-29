@@ -1,3 +1,5 @@
+"""Streaming tool executor with early read launch, write serialization, and circuit breaking."""
+
 from __future__ import annotations
 
 import asyncio

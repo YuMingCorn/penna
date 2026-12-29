@@ -1,3 +1,5 @@
+"""Cross-platform shell detection, process tree management, and bounded output collection."""
+
 from __future__ import annotations
 
 import asyncio

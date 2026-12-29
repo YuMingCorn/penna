@@ -1,3 +1,5 @@
+"""Shared model endpoint concurrency pools, slot reservations, and latency tracking."""
+
 from __future__ import annotations
 
 import asyncio

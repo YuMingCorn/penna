@@ -1,3 +1,5 @@
+"""Streaming repetition and runaway generation detector across output channels."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

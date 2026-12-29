@@ -1,3 +1,5 @@
+"""Layered user, project, and local settings loading, validation, and atomic persistence."""
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,5 @@
+"""Helpers for creating owner-only private text files."""
+
 from __future__ import annotations
 
 import os

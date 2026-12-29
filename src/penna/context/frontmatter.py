@@ -1,3 +1,5 @@
+"""Bounded Markdown frontmatter scanning, parsing, and stripping helpers."""
+
 from __future__ import annotations
 
 import re

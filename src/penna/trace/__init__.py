@@ -1,3 +1,5 @@
+"""Trace package exports for run recording and auxiliary model tracing."""
+
 from __future__ import annotations
 
 from penna.trace.recorder import (

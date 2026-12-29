@@ -1,3 +1,5 @@
+"""Slash command handlers and CLI subcommands for managing skills and plugin packs."""
+
 from __future__ import annotations
 
 import asyncio

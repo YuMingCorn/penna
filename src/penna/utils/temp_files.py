@@ -1,3 +1,5 @@
+"""Sibling temporary file creation and atomic file replacement helpers."""
+
 from __future__ import annotations
 
 import os

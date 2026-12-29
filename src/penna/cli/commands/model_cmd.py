@@ -1,3 +1,5 @@
+"""Slash command handlers for model selection, reasoning effort, and reply language."""
+
 from __future__ import annotations
 
 from rich.text import Text

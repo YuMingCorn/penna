@@ -1,3 +1,5 @@
+"""UTF-8 surrogate-safe JSON serialization and depth-guarded JSON parsing."""
+
 from __future__ import annotations
 
 import json

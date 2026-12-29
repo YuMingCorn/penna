@@ -1,3 +1,5 @@
+"""Slash command handler for rewinding conversation turns and workspace checkpoints."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable

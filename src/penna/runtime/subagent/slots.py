@@ -1,3 +1,5 @@
+"""Background subagent concurrency cap calculation and endpoint slot helpers."""
+
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping

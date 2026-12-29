@@ -1,3 +1,5 @@
+"""MCP stdio and Streamable HTTP clients, server manager, and tool and resource adapters."""
+
 from __future__ import annotations
 
 import asyncio

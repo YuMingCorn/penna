@@ -1,3 +1,5 @@
+"""Document format constants, text encoding detection, and binary payload sniffing."""
+
 from __future__ import annotations
 
 import re

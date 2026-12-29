@@ -1,3 +1,5 @@
+"""Startup welcome banner rendering and segment caching for the terminal UI."""
+
 from __future__ import annotations
 
 from functools import lru_cache

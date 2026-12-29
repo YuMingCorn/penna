@@ -1,3 +1,5 @@
+"""CLI application assembly, permission wiring, and session execution entrypoint."""
+
 from __future__ import annotations
 
 import sys

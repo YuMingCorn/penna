@@ -1,3 +1,5 @@
+"""Model decoding parameter container, sanitization, and node setting parsers."""
+
 from __future__ import annotations
 
 import math

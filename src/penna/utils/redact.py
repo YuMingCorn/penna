@@ -1,3 +1,5 @@
+"""Secret and credential redaction helpers for logs, commands, and error messages."""
+
 from __future__ import annotations
 
 import functools

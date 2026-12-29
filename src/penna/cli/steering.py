@@ -1,3 +1,5 @@
+"""Concurrent input steering, paste guard, and terminal output writer during runs."""
+
 from __future__ import annotations
 
 import asyncio

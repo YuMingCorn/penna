@@ -1,3 +1,5 @@
+"""Fast CLI startup launcher managing early terminal paint, bootstrap, and fullscreen entry."""
+
 from __future__ import annotations
 
 import os

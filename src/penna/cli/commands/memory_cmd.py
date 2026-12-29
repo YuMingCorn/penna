@@ -1,3 +1,5 @@
+"""Slash command handler and panel wiring for inspecting and managing project memory."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

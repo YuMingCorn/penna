@@ -1,3 +1,5 @@
+"""Rich view builders for status, usage, history stats, context, and shell rows."""
+
 from __future__ import annotations
 
 import datetime as dt

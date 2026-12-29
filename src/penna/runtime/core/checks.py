@@ -1,3 +1,5 @@
+"""Post-edit shell check configuration, path filtering, and hook runner."""
+
 from __future__ import annotations
 
 import fnmatch

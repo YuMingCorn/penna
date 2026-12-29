@@ -1,3 +1,5 @@
+"""MCP OAuth 2.1 metadata discovery, PKCE authorization, and token storage client."""
+
 from __future__ import annotations
 
 import base64

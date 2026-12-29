@@ -1,3 +1,5 @@
+"""Append-only JSONL tracking and aggregation of skill usage counts."""
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,5 @@
+"""Local and Git-based skill validation, tree installation, and removal."""
+
 from __future__ import annotations
 
 import os

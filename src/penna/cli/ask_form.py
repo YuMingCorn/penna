@@ -1,3 +1,5 @@
+"""Interactive multi-question form state, key bindings, and reply parsing."""
+
 from __future__ import annotations
 
 import re

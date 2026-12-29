@@ -1,3 +1,5 @@
+"""OpenAI-compatible streaming client, endpoint probing, and error helpers."""
+
 from __future__ import annotations
 
 import asyncio

@@ -1,3 +1,5 @@
+"""Typed runtime event dataclasses, activity registry protocol, and stream helpers."""
+
 from __future__ import annotations
 
 import re
