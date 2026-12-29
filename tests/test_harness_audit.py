@@ -1,4 +1,4 @@
-"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H8)."""
+"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H11)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import harness_audit
 
 def test_harness_audit_passes_all_checks_on_repo() -> None:
     results = harness_audit.run_audit(REPO_ROOT, fast=False)
-    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"]
+    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9", "H10", "H11"]
     failed = [(r.check_id, r.detail, r.findings) for r in results if not r.ok]
     assert not failed, f"Harness audit failed on repo: {failed}"
 
