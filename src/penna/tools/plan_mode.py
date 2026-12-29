@@ -7,12 +7,21 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from penna.config.defaults import float_constant
+from penna.context.artifacts import (
+    ArtifactStore,
+    ArtifactWriteResult,
+    resolve_session_artifacts_dir,
+)
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils import events as ev
 from penna.utils.project_paths import user_project_dir
 from penna.utils.temp_files import write_atomic
+
+if TYPE_CHECKING:
+    from penna.context.session import Session
 
 PlanExitAction = Literal["approve_restore", "approve_accept_edits", "reject"]
 
@@ -89,6 +98,52 @@ def write_plan_file(path: Path, plan: str, *, title: str = "") -> Path:
     return path
 
 
+def _format_plan_markdown(plan: str, title: str) -> str:
+    body = plan.strip()
+    clean_title = title.strip()
+    if clean_title and not body.lstrip().startswith("# "):
+        return f"# {clean_title}\n\n{body}\n"
+    return f"{body}\n"
+
+
+def write_plan_artifact(
+    session: Session,
+    plan: str,
+    *,
+    title: str = "",
+    emit: Callable[[ev.Event], None] | None = None,
+) -> ArtifactWriteResult:
+    """Persist an approved plan as a ``kind="plan"`` Artifact inside the Session Bundle."""
+    clean_title = title.strip()
+    content = _format_plan_markdown(plan, clean_title)
+    store = ArtifactStore(resolve_session_artifacts_dir(session))
+    result = store.write(
+        "plan",
+        title=clean_title or "Implementation Plan",
+        content=content,
+        kind="plan",
+        fmt="markdown",
+        review_state="approved",
+    )
+    if emit is not None:
+        rec = result.record
+        emit(
+            ev.ArtifactWritten(
+                artifact_id=rec.id,
+                title=rec.title,
+                kind=rec.kind,
+                format=rec.format,
+                version=rec.version,
+                summary=rec.summary,
+                size_bytes=rec.size_bytes,
+                review_state=rec.review_state,
+                created=result.created,
+                path=str(result.path),
+            )
+        )
+    return result
+
+
 def _restore_mode_for(pre_plan_mode: str | None) -> str:
     if isinstance(pre_plan_mode, str) and pre_plan_mode and pre_plan_mode != "plan":
         return pre_plan_mode
@@ -154,15 +209,24 @@ async def _run_exit_plan_mode(args: dict[str, object], ctx: ToolContext) -> Tool
     if saved_path is None:
         if checkpoint_id is None:
             checkpoint_id = await agent.take_pre_build_checkpoint()
-        remote = agent.services.remote
-        target = plan_file_path(
-            agent.scope.workdir,
-            agent.scope.session.id,
-            is_remote=remote is not None,
-            remote_uri=remote.canonical_uri if remote is not None else "",
+        target_session = ctx.session if ctx.session is not None else agent.scope.session
+        result = await asyncio.to_thread(write_plan_artifact, target_session, plan, title=title)
+        rec = result.record
+        ctx.send(
+            ev.ArtifactWritten(
+                artifact_id=rec.id,
+                title=rec.title,
+                kind=rec.kind,
+                format=rec.format,
+                version=rec.version,
+                summary=rec.summary,
+                size_bytes=rec.size_bytes,
+                review_state=rec.review_state,
+                created=result.created,
+                path=str(result.path),
+            )
         )
-        written = await asyncio.to_thread(write_plan_file, target, plan, title=title)
-        saved_path = str(written)
+        saved_path = str(result.path)
 
     on_mode_change(target_mode, "plan_exit")
     lines = [f"Plan approved. Switched permission mode to {target_mode!r}."]
@@ -230,5 +294,6 @@ __all__ = [
     "PlanExitRequest",
     "plan_file_path",
     "plan_mode_tools",
+    "write_plan_artifact",
     "write_plan_file",
 ]

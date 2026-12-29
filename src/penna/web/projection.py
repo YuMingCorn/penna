@@ -6,11 +6,21 @@ import hashlib
 import html
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from penna.context.session import CUT_OFF_NOTE, ControllerLease
+from penna.context.artifacts import (
+    FORMAT_SPECS,
+    ArtifactError,
+    ArtifactRecord,
+    ArtifactStore,
+    resolve_session_artifacts_dir,
+    validate_artifact_format,
+)
+from penna.context.session import CUT_OFF_NOTE, ControllerLease, Session
 from penna.permission.checkpoint import Checkpoint
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import (
@@ -27,6 +37,7 @@ from penna.runtime.subagent.transcript import (
     TimelineItem,
     ToolItem,
 )
+from penna.utils import events as ev
 from penna.utils.attachments import (
     ATTACHMENT_REF_TYPE,
     AttachmentRef,
@@ -46,14 +57,18 @@ __all__ = [
     "cap_payload_text",
     "first_user_preview",
     "is_display_subagent_row",
+    "list_session_artifacts_payload",
     "match_checkpoint_for_turn",
+    "project_artifact_event",
     "project_messages_for_web",
     "serialize_active_memory_activities",
     "serialize_agent_row",
+    "serialize_artifact",
     "serialize_controller",
     "serialize_stored_attachment",
     "serialize_timeline_item",
     "serialize_user_attachment_meta",
+    "session_artifact_store",
 ]
 
 MAX_LIVE_PAYLOAD_CHARS = 48_000
@@ -877,6 +892,126 @@ def match_checkpoint_for_turn(
     if legacy_after:
         return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
     return None
+
+
+def session_artifact_store(session: Session) -> ArtifactStore:
+    """Resolve the session's ArtifactStore, reading the bundle directory even for read-only viewers."""
+    if session.persist or session.controller_read_only:
+        return ArtifactStore(session.layout.artifacts_dir)
+    return ArtifactStore(resolve_session_artifacts_dir(session))
+
+
+def serialize_artifact(record: ArtifactRecord) -> dict[str, object]:
+    """Serialize a persisted ArtifactRecord into a camelCase JSON payload for Web Studio."""
+    ext = FORMAT_SPECS[record.format].ext
+    return {
+        "id": record.id,
+        "title": record.title,
+        "kind": record.kind,
+        "format": record.format,
+        "ext": ext,
+        "filename": f"{record.id}{ext}",
+        "summary": record.summary,
+        "version": record.version,
+        "sha256": record.sha256,
+        "sizeBytes": record.size_bytes,
+        "reviewState": record.review_state,
+        "reviewNote": record.review_note,
+        "createdAt": record.created_at,
+        "updatedAt": record.updated_at,
+        "historyVersions": list(record.history_versions),
+    }
+
+
+def list_session_artifacts_payload(session: Session) -> tuple[list[dict[str, object]], int]:
+    """Return serialized artifact summaries and pending-review count for ``session``."""
+    if not (session.persist or session.controller_read_only or isinstance(session.ephemeral_root, Path)):
+        return [], 0
+    try:
+        records = session_artifact_store(session).list_artifacts()
+    except (OSError, ArtifactError):
+        return [], 0
+    pending = sum(1 for rec in records if rec.review_state == "pending_review")
+    return [serialize_artifact(rec) for rec in records], pending
+
+
+def _safe_artifact_lookup(store: ArtifactStore, artifact_id: str) -> tuple[ArtifactRecord | None, int]:
+    try:
+        record = store.get_record(artifact_id)
+    except (OSError, ArtifactError):
+        record = None
+    try:
+        pending = store.pending_review_count()
+    except (OSError, ArtifactError):
+        pending = 0
+    return record, pending
+
+
+def _fallback_artifact_summary(event: ev.ArtifactWritten) -> dict[str, object]:
+    try:
+        ext = FORMAT_SPECS[validate_artifact_format(event.format)].ext
+    except ArtifactError:
+        ext = ".txt"
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return {
+        "id": event.artifact_id,
+        "title": event.title,
+        "kind": event.kind,
+        "format": event.format,
+        "ext": ext,
+        "filename": f"{event.artifact_id}{ext}",
+        "summary": event.summary,
+        "version": event.version,
+        "sha256": "",
+        "sizeBytes": event.size_bytes,
+        "reviewState": event.review_state,
+        "reviewNote": "",
+        "createdAt": now,
+        "updatedAt": now,
+        "historyVersions": [event.version],
+    }
+
+
+def project_artifact_event(
+    session: Session,
+    project_id: str,
+    session_id: str,
+    event: ev.ArtifactWritten | ev.ArtifactUpdated,
+) -> tuple[str, dict[str, object]]:
+    """Project an ``ArtifactWritten`` or ``ArtifactUpdated`` event into a WebSocket frame."""
+    store = session_artifact_store(session)
+    if isinstance(event, ev.ArtifactWritten):
+        record, pending = _safe_artifact_lookup(store, event.artifact_id)
+        payload = serialize_artifact(record) if record is not None else _fallback_artifact_summary(event)
+        return (
+            "artifact_written",
+            {
+                "projectId": project_id,
+                "sessionId": session_id,
+                "artifact": payload,
+                "created": event.created,
+                "pendingReviewCount": pending,
+                "serverTime": time.time(),
+            },
+        )
+    record, pending = _safe_artifact_lookup(store, event.artifact_id)
+    if event.action == "deleted":
+        record = None
+    return (
+        "artifact_updated",
+        {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "artifactId": event.artifact_id,
+            "action": event.action,
+            "artifact": serialize_artifact(record) if record is not None else None,
+            "reviewState": event.review_state,
+            "reviewNote": event.review_note,
+            "exportPath": event.export_path,
+            "pendingReviewCount": pending,
+            "serverTime": time.time(),
+        },
+    )
 
 
 def serialize_controller(lease: ControllerLease | None) -> dict[str, object] | None:

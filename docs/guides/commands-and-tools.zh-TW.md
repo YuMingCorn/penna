@@ -2,7 +2,7 @@
 
 [English](commands-and-tools.md)
 
-本參考文件列出 Penna 全部 45 個已註冊斜線指令、互動式 TUI 快捷鍵，以及內建、延遲與選配工具。
+本參考文件列出 Penna 全部 46 個已註冊斜線指令、互動式 TUI 快捷鍵，以及內建、延遲與選配工具。
 
 ## 斜線指令
 
@@ -23,6 +23,7 @@
 | `/attach` | 無 | `<路徑> [問題文字]` | 將圖片或檔案附加到下一則使用者訊息。全螢幕輸入框另支援拖曳檔案與 `Ctrl+V`、`Alt+V` 貼上剪貼簿圖片或檔案。 |
 | `/copy` | 無 | 無 | 複製最後一則助理回覆或最後一個程式碼區塊至剪貼簿。 |
 | `/pager` | 無 | 無 | 以全螢幕分頁器檢視最近一次落盤的長工具輸出。 |
+| `/artifact` | `/artifacts` | `[id]` | 開啟工作階段產出物（Artifacts）審閱面板，檢視、切換版本、核准、要求修改、匯出或刪除版本化交付物。 |
 | `/select` | 無 | 無 | 切換原生終端機滑鼠選取模式（等同 `F2`）。 |
 | `/rewind` | 無 | 無 | 回溯對話歷史、從檢查點還原工作區檔案，或兩者同時執行，且不修改 Git 提交紀錄。 |
 | `/compact` | 無 | `[指令]` | 立即執行脈絡壓縮，可選填聚焦提示。 |
@@ -137,6 +138,8 @@
 | `WebFetch` | 否 | 在 `WEB_FETCH_MAX_BYTES` 上限內抓取 HTTP 或 HTTPS 內容。 |
 | `AskUser` | 否 | 以結構化問題或選項選單詢問使用者。 |
 | `ToolSearch` | 否 | 搜尋並按需啟用延遲工具的完整 Schema。 |
+| `WriteArtifact` | 否 | 在 Session Bundle 內建立或更新版本化工作階段產出物（plan、spec、design、report、walkthrough、diagram、visual、data 或 note），不碰工作區檔案；`plan` 模式與未信任工作區皆可使用（僅主代理可用）。 |
+| `ReadArtifact` | 否 | 列出工作階段產出物或讀取指定產出物（最新版或歷史版本），主代理與子代理皆可使用。 |
 | `ReadSessionArchive` | 是 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
 | `SymbolOutline` | 是 | 於本機工作區擷取 AST 符號大綱（SSH 遠端模式省略）。 |
 | `RepoMap` | 是 | 於本機工作區產生精簡儲存庫符號地圖（SSH 遠端模式省略）。 |

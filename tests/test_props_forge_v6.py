@@ -885,7 +885,10 @@ def test_prop_remote_secret_paths_and_plan_mode_monotonicity(
         if not t.is_read_only(sample_args) and not t.needs_user:
             plan_engine = PermissionEngine.from_strings(allow=[t.name])
             plan_engine.session_allow = list(plan_engine.allow)
-            assert plan_engine.check(plan_scope, t, sample_args).verdict == "deny", t.name
+            if t.name == "WriteArtifact":
+                assert plan_engine.check(plan_scope, t, sample_args).verdict == "allow", t.name
+            else:
+                assert plan_engine.check(plan_scope, t, sample_args).verdict == "deny", t.name
 
 
 @_PROPS

@@ -66,6 +66,8 @@ _TOOL_KIND_MAP: dict[str, str] = {
     "WebSearch": "fetch",
     "Browser": "fetch",
     "AskUser": "other",
+    "WriteArtifact": "edit",
+    "ReadArtifact": "read",
     "Agent": "think",
     "TaskCreate": "other",
     "TaskUpdate": "other",

@@ -77,6 +77,15 @@ def _float_to_iso(ts: float) -> str:
 STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled", "needs_attention")
 TERMINAL_STATUSES = frozenset({"completed", "cancelled"})
 ISOLATIONS = ("none", "worktree")
+MAX_TASKS_PER_STORE = 200
+_COMPACT_PRIORITY: MappingProxyType[str, int] = MappingProxyType({
+    "in_progress": 0,
+    "needs_attention": 1,
+    "blocked": 2,
+    "pending": 3,
+    "completed": 4,
+    "cancelled": 5,
+})
 ICON = {"pending": "○", "in_progress": "✱", "completed": "✓", "blocked": "⊘", "cancelled": "×", "needs_attention": "!"}
 VALID_TRANSITIONS: MappingProxyType[str, frozenset[str]] = MappingProxyType({
     "pending": frozenset({"pending", "in_progress", "blocked", "cancelled", "needs_attention", "completed"}),
@@ -211,6 +220,7 @@ def _handoff_allowed(t: Task, agent: str) -> bool:
 @dataclass
 class TaskStore:
     root: Path
+    max_tasks: int = MAX_TASKS_PER_STORE
     _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
     _open_count_cache: tuple[
         tuple[tuple[int, int] | None, tuple[tuple[str, int, int, int], ...]], int
@@ -318,9 +328,10 @@ class TaskStore:
         except (TaskError, json.JSONDecodeError):
             return "missing"
 
-    def _next_id(self) -> str:
+    def _next_id(self, *, highest: int | None = None) -> str:
         p = self.root / ".next_id"
-        highest = max([int(t.id) for t in self._all() if t.id.isascii() and t.id.isdigit()] or [0])
+        if highest is None:
+            highest = max((int(t.id) for t in self._all() if t.id.isascii() and t.id.isdigit()), default=0)
         try:
             recorded = int(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -361,12 +372,15 @@ class TaskStore:
         meta = merge_metadata({}, _metadata_arg(metadata))
         with self._locked():
             tasks = {t.id: t for t in self._all()}
+            if len(tasks) >= self.max_tasks:
+                raise TaskError(f"任務數量已達上限（{self.max_tasks}）；請先完成、取消或刪除舊任務再建立新任務")
             task = Task(id="?", subject=subject.strip(), description=description, blockedBy=blocked,
                         owner=owner.strip(), isolation=isolation, activeForm=active_form,
                         verification_criteria=verification_criteria, verification_evidence=verification_evidence,
                         metadata=meta)
             self._check_graph("__new__", blocked, tasks)
-            task.id = self._next_id()
+            highest = max((int(t.id) for t in tasks.values() if t.id.isascii() and t.id.isdigit()), default=0)
+            task.id = self._next_id(highest=highest)
             self._write(task)
         self._notify()
         return task
@@ -596,6 +610,22 @@ class TaskStore:
             return "(no tasks)"
         statuses = {t.id: t.status for t in tasks}
         return "\n".join(t.line(statuses=statuses) for t in tasks)
+
+    def render_compact(self, max_items: int = 25, *, open_only: bool = False) -> str:
+        tasks = self.list()
+        shown = [t for t in tasks if t.status not in TERMINAL_STATUSES] if open_only else tasks
+        if not shown:
+            return "(no tasks)"
+        limit = max(0, max_items)
+        ordered = [t for _, t in sorted(enumerate(shown), key=lambda pair: (_COMPACT_PRIORITY.get(pair[1].status, 9), pair[0]))]
+        head = ordered[:limit]
+        omitted = len(ordered) - len(head)
+        statuses = {t.id: t.status for t in tasks}
+        lines = [t.line(statuses=statuses) for t in head]
+        if omitted > 0:
+            label = "more" if open_only else "more tasks"
+            lines.append(f"... (+{omitted} {label}; call TaskList)")
+        return "\n".join(lines)
 
     def _dir_signature(self) -> tuple[tuple[int, int] | None, tuple[tuple[str, int, int, int], ...]]:
         try:

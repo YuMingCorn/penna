@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import weakref
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +14,13 @@ from rich.text import Text
 
 from penna.cli.panels.agent import fmt_clock, fmt_tokens
 from penna.cli.render.cards import (
+    TaskBatch,
     agent_text,
+    artifact_card_text,
     card_text,
     compact_spilled_preview,
     is_collapsible,
+    render_task_batch,
     spill_if_needed,
     spill_output,
     thinking_text,
@@ -53,6 +56,7 @@ from penna.cli.tui_state import (
     AgentCard,
     AppState,
     AppStateStore,
+    ArtifactCard,
     Card,
     CardState,
     RunningTool,
@@ -88,74 +92,6 @@ def format_model_retry(e: ev.ModelRetry) -> str:
 
 _TASK_TOOLS = frozenset({"TaskCreate", "TaskUpdate", "TaskList", "TaskGet"})
 _MAX_AGENT_SPILL_CACHE = 256
-
-
-@dataclass(frozen=True, slots=True)
-class _TaskVisual:
-    icon: str
-    style: str
-
-
-_DEFAULT_TASK_VISUAL = _TaskVisual("?", "#94a3b8")
-_TASK_VISUALS: dict[str, _TaskVisual] = {
-    "pending": _TaskVisual("☐", "#94a3b8"),
-    "in_progress": _TaskVisual("◼", "#c084fc"),
-    "completed": _TaskVisual("✓", "#34d399"),
-    "blocked": _TaskVisual("⊘", "#fbbf24"),
-    "cancelled": _TaskVisual("×", "#64748b"),
-    "needs_attention": _TaskVisual("!", "#fbbf24"),
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _TaskEntry:
-    task_id: str
-    subject: str
-    status: str
-    owner: str
-    created: bool
-
-
-@dataclass(slots=True)
-class _TaskBatch:
-    card_id: str | None
-    agent: str
-    entries: dict[str, _TaskEntry] = field(default_factory=dict)
-
-    def add(self, e: ev.TaskChanged) -> None:
-        prev = self.entries.get(e.task_id)
-        if prev is None:
-            self.entries[e.task_id] = _TaskEntry(
-                task_id=e.task_id,
-                subject=e.subject,
-                status=e.status,
-                owner=e.owner,
-                created=(e.action == "created"),
-            )
-            return
-        self.entries[e.task_id] = _TaskEntry(
-            task_id=e.task_id,
-            subject=e.subject or prev.subject,
-            status=e.status,
-            owner=e.owner,
-            created=prev.created or (e.action == "created"),
-        )
-
-
-def _short_task_subject(subject: str, limit: int = 24) -> str:
-    clean = " ".join(subject.split())
-    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
-
-
-def _format_id_range(entries: list[_TaskEntry], dash: str) -> str:
-    if entries and all(item.task_id.isdigit() for item in entries):
-        nums = sorted(int(item.task_id) for item in entries)
-        if nums == list(range(nums[0], nums[0] + len(nums))):
-            return f"（#{nums[0]}{dash}#{nums[-1]}）"
-        shown = ", ".join(f"#{n}" for n in nums[:3])
-        return f"（{shown}{'…' if len(nums) > 3 else ''}）"
-    shown = ", ".join(f"#{item.task_id}" for item in entries[:3])
-    return f"（{shown}{'…' if len(entries) > 3 else ''}）"
 
 
 def _fmt_memory_changes(created: Sequence[str], updated: Sequence[str], deleted: Sequence[str]) -> str:
@@ -242,7 +178,7 @@ class Renderer:
         self._agent_registry: object | None = None
         self._unsub_agent_registry: Callable[[], None] | None = None
         self._agent_spill_cache: dict[tuple[str, str, int], str] = {}
-        self._task_batch: _TaskBatch | None = None
+        self._task_batch: TaskBatch | None = None
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
@@ -544,6 +480,8 @@ class Renderer:
                 log = self.agent_log_fn(card.name)
             text = agent_text(self.console, card, expanded, log=log, preview_lines=self.result_preview_lines,
                               diff_lines=self.diff_preview_lines)
+        elif isinstance(card, ArtifactCard):
+            text = artifact_card_text(card, width=self.console.width)
         else:
             text = card_text(self.console, card, expanded, preview_lines=self.result_preview_lines,
                              diff_lines=self.diff_preview_lines)
@@ -1220,60 +1158,6 @@ class Renderer:
         elif e.additional_context:
             self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
 
-    def _render_task_batch(self, batch: _TaskBatch) -> Text:
-        entries = list(batch.entries.values())
-        con = self.console
-        line = Text()
-        line.append(safe(con, f"{self._g('·')} {self._prefix(batch.agent)}Tasks · "), style="dim")
-        if len(entries) == 1:
-            item = entries[0]
-            owner = f"（{item.owner}）" if item.owner and item.status == "in_progress" else ""
-            if item.created and item.status == "pending":
-                line.append(safe(con, f"新增任務 + #{item.task_id} {item.subject}"), style="#94a3b8")
-            else:
-                vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
-                icon = self._g(vis.icon)
-                line.append(safe(con, f"{icon} #{item.task_id} {item.subject}{owner}"), style=vis.style)
-            return line
-
-        if all(item.created and item.status == "pending" for item in entries):
-            range_label = _format_id_range(entries, self._g("–"))
-            line.append(safe(con, f"新增 {len(entries)} 項{range_label}"), style="#94a3b8")
-            return line
-
-        if len(entries) == 2 and {entries[0].status, entries[1].status} == {"completed", "in_progress"}:
-            done_item, active_item = (
-                (entries[0], entries[1]) if entries[0].status == "completed" else (entries[1], entries[0])
-            )
-            done_vis = _TASK_VISUALS["completed"]
-            active_vis = _TASK_VISUALS["in_progress"]
-            owner = f"（{active_item.owner}）" if active_item.owner else ""
-            line.append(
-                safe(con, f"{self._g(done_vis.icon)} #{done_item.task_id} {_short_task_subject(done_item.subject)}"),
-                style=done_vis.style,
-            )
-            line.append(safe(con, f" {self._g('→')} "), style="dim")
-            line.append(
-                safe(con, f"{self._g(active_vis.icon)} #{active_item.task_id} {_short_task_subject(active_item.subject)}{owner}"),
-                style=active_vis.style,
-            )
-            return line
-
-        for idx, item in enumerate(entries[:3]):
-            if idx:
-                line.append(safe(con, " · "), style="dim")
-            if item.created and item.status == "pending":
-                line.append(safe(con, f"+ #{item.task_id} {_short_task_subject(item.subject, 18)}"), style="#94a3b8")
-            else:
-                vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
-                line.append(
-                    safe(con, f"{self._g(vis.icon)} #{item.task_id} {_short_task_subject(item.subject, 18)}"),
-                    style=vis.style,
-                )
-        if len(entries) > 3:
-            line.append(safe(con, f" +{len(entries) - 3}"), style="dim")
-        return line
-
     def _reset_task_batch(self) -> None:
         batch = self._task_batch
         if batch is None:
@@ -1281,7 +1165,7 @@ class Renderer:
         self._task_batch = None
         if batch.card_id is None and batch.entries:
             self.end_stream()
-            self.console.print(self._render_task_batch(batch), soft_wrap=True)
+            self.console.print(render_task_batch(self.console, batch), soft_wrap=True)
 
     def _on_task_changed(self, e: ev.TaskChanged) -> None:
         self.end_stream()
@@ -1292,11 +1176,11 @@ class Renderer:
             if self.card_sink is not None:
                 self._card_seq += 1
                 card_id = f"task{self._card_seq}"
-            batch = _TaskBatch(card_id=card_id, agent=e.agent)
+            batch = TaskBatch(card_id=card_id, agent=e.agent)
             self._task_batch = batch
         batch.add(e)
         if batch.card_id is not None and self.card_sink is not None:
-            self.card_sink(batch.card_id, self._render_task_batch(batch))
+            self.card_sink(batch.card_id, render_task_batch(self.console, batch))
         if self.console.is_terminal:
             self.print_status(inline=True)
 
@@ -1384,6 +1268,43 @@ class Renderer:
     def _on_steering_injected(self, e: ev.SteeringInjected) -> None:
         preview = e.text.replace("\n", " ")[:80]
         self._line(f"· 已注入你的中途指示：{preview}", "cyan")
+
+    def _on_artifact_written(self, e: ev.ArtifactWritten) -> None:
+        self._last_read_card_id = None
+        self._reset_task_batch()
+        self.end_stream()
+        card = ArtifactCard(
+            id=f"artifact:{e.artifact_id}",
+            artifact_id=e.artifact_id,
+            title=e.title,
+            kind=e.kind,
+            format=e.format,
+            version=e.version,
+            summary=e.summary,
+            size_bytes=e.size_bytes,
+            review_state=e.review_state,
+            created=e.created,
+        )
+        if self.card_sink is not None:
+            self._set_card(card)
+        else:
+            self.ui_store.update(put_card(card))
+            self.console.print(artifact_card_text(card, width=self.console.width), soft_wrap=True)
+        self._status_stale()
+
+    def _on_artifact_updated(self, e: ev.ArtifactUpdated) -> None:
+        if e.action == "review_changed" and self.card_sink is not None:
+            existing = next(
+                (
+                    c
+                    for c in reversed(self.ui_store.get().cards)
+                    if isinstance(c, ArtifactCard) and c.artifact_id == e.artifact_id
+                ),
+                None,
+            )
+            if existing is not None:
+                self._set_card(replace(existing, review_state=e.review_state))
+        self._status_stale()
 
     def _on_memory_selected(self, e: ev.MemorySelected) -> None:
         if e.agent != "lead" or not e.memories:
@@ -1483,6 +1404,8 @@ _EVENT_HANDLERS: dict[type[ev.Event], Callable[[Renderer, Any], None]] = {
     ev.ModelRetry: Renderer._on_model_retry,
     ev.StreamRestart: Renderer._on_stream_restart,
     ev.SteeringInjected: Renderer._on_steering_injected,
+    ev.ArtifactWritten: Renderer._on_artifact_written,
+    ev.ArtifactUpdated: Renderer._on_artifact_updated,
     ev.MemorySelected: Renderer._on_memory_selected,
     ev.MemoryExtracted: Renderer._on_memory_extracted,
     ev.MemoryConsolidated: Renderer._on_memory_consolidated,

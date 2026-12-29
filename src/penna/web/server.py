@@ -22,6 +22,7 @@ from penna.web.approvals import ApprovalAction, ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.manager import SessionManager
 from penna.web.projects import ProjectRegistry, is_forbidden_project_root
+from penna.web.routes_artifacts import artifact_routes
 from penna.web.routes_core import core_routes
 from penna.web.routes_files import file_routes
 from penna.web.routes_manage import build_manage_routes
@@ -203,6 +204,7 @@ def create_app(
 
     routes: list[BaseRoute] = [
         *core_routes(),
+        *artifact_routes(),
         *file_routes(),
         *build_manage_routes(manager),
         WebSocketRoute("/ws", ws_endpoint),

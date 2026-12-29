@@ -25,7 +25,7 @@ from .agent_factory import scoped_engine
 RANK = {"deny": 0, "ask": 1, "allow": 2}
 RULE_KINDS = ("deny", "ask", "allow")
 MERGE_TOOL = Tool("MergeWorktree", "", {}, run=None, kind="git_merge", read_only=False)
-PLAN_SIDE_EFFECT_EXCEPTIONS = {"AskUser"}
+PLAN_SIDE_EFFECT_EXCEPTIONS = {"AskUser", "WriteArtifact"}
 SYNTHETIC_KINDS = ("bash", "read", "edit", "web", "browser", "git_merge", "other")
 CASE_VARIANTS = ("new.py", "NEW.PY", "New.Py")
 CASE_DIRECTORY_VARIANTS = ("secrets/x.txt", "SECRETS/x.txt", "Secrets/X.TXT")
@@ -164,7 +164,9 @@ def test_plan_mode_never_allows_a_tool_that_is_neither_read_only_nor_tool_approv
     offenders = []
     for tool in (t for t in [*registry_tools(workdir), *synthetic_tools()] if t.kind != "bash"):
         for rules in ({}, {"allow": [tool.name]}, {"allow": ["Bash", "Read", "Edit", "WebFetch"]}):
-            if plan_allows_without_asking(workdir, tool, rules) and not (tool.is_read_only(GENERIC_ARGS) or tool.needs_user):
+            allowed = plan_allows_without_asking(workdir, tool, rules)
+            permitted = tool.is_read_only(GENERIC_ARGS) or tool.needs_user or tool.name == "WriteArtifact"
+            if allowed and not permitted:
                 offenders.append((tool.name, rules))
     assert offenders == []
 

@@ -10,6 +10,7 @@ discoverable without forced migration.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import time
@@ -27,11 +28,35 @@ CONTROLLER_LEASE_FILENAME = "controller.json"
 SUBAGENTS_DIR_NAME = "subagents"
 SPILLS_DIR_NAME = "spills"
 ATTACHMENTS_DIR_NAME = "attachments"
+ARTIFACTS_DIR_NAME = "artifacts"
 DELETING_PREFIX = ".deleting-"
 RESERVED_PROJECT_DIRS: frozenset[str] = frozenset({"traces", "memory", "tasks", "worktrees", "plans"})
 
 _DELETE_RETRY_DELAYS_S: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2)
 _LOCK_PROBE_TIMEOUT_S = 0.05
+_UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+
+
+def _safe_plan_segment(raw: str, *, max_len: int = 96) -> str:
+    cleaned = _MULTI_DASH_RE.sub("-", _UNSAFE_SEGMENT_RE.sub("-", raw.strip())).strip(".-")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    return cleaned[:max_len].rstrip(".-")
+
+
+def _delete_legacy_plan(sessions_root: Path, sid: str) -> bool:
+    safe_session = _safe_plan_segment(sid, max_len=96)
+    if not safe_session:
+        return False
+    plans_dir = sessions_root / "plans"
+    if not plans_dir.is_dir():
+        return False
+    legacy_plan = plans_dir / f"{safe_session}.md"
+    if not legacy_plan.resolve().is_relative_to(plans_dir.resolve()) or not legacy_plan.is_file():
+        return False
+    _unlink_with_retry(legacy_plan)
+    return True
 
 
 def is_valid_session_id(session_id: str) -> bool:
@@ -75,6 +100,7 @@ class SessionLayout:
     subagents_dir: Path
     spills_dir: Path
     attachments_dir: Path
+    artifacts_dir: Path
     traces_root: Path
 
     @classmethod
@@ -100,6 +126,7 @@ class SessionLayout:
             subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
             spills_dir=bundle_dir / SPILLS_DIR_NAME,
             attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+            artifacts_dir=bundle_dir / ARTIFACTS_DIR_NAME,
             traces_root=traces_root if traces_root is not None else sessions_root / "traces",
         )
 
@@ -130,6 +157,7 @@ class SessionLayout:
             subagents_dir=subagents_dir,
             spills_dir=bundle_dir / SPILLS_DIR_NAME,
             attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+            artifacts_dir=parent.artifacts_dir,
             traces_root=traces_root if traces_root is not None else parent.traces_root,
         )
 
@@ -151,6 +179,7 @@ class SessionLayout:
                 subagents_dir=wal_path.parent,
                 spills_dir=bundle_dir / SPILLS_DIR_NAME,
                 attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+                artifacts_dir=bundle_dir / ARTIFACTS_DIR_NAME,
                 traces_root=traces_root if traces_root is not None else sessions_root / "traces",
             )
 
@@ -168,6 +197,7 @@ class SessionLayout:
                 subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
                 spills_dir=bundle_dir / SPILLS_DIR_NAME,
                 attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+                artifacts_dir=bundle_dir / ARTIFACTS_DIR_NAME,
                 traces_root=traces_root if traces_root is not None else sessions_root / "traces",
             )
 
@@ -185,6 +215,7 @@ class SessionLayout:
                 subagents_dir=sessions_root,
                 spills_dir=sessions_root / f"{parent_sid}.spills",
                 attachments_dir=penna_home() / "attachments" / parent_sid,
+                artifacts_dir=sessions_root / f"{parent_sid}.artifacts",
                 traces_root=traces_root if traces_root is not None else sessions_root / "traces",
             )
 
@@ -200,6 +231,7 @@ class SessionLayout:
             subagents_dir=sessions_root,
             spills_dir=sessions_root / f"{sid}.spills",
             attachments_dir=penna_home() / "attachments" / sid,
+            artifacts_dir=sessions_root / f"{sid}.artifacts",
             traces_root=traces_root if traces_root is not None else sessions_root / "traces",
         )
 
@@ -271,6 +303,7 @@ def list_session_layouts(
                     subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
                     spills_dir=bundle_dir / SPILLS_DIR_NAME,
                     attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+                    artifacts_dir=bundle_dir / ARTIFACTS_DIR_NAME,
                     traces_root=resolved_traces_root,
                 )
                 discovered[name] = (st.st_mtime_ns, layout)
@@ -304,6 +337,7 @@ def list_session_layouts(
                     subagents_dir=sessions_root,
                     spills_dir=sessions_root / f"{stem}.spills",
                     attachments_dir=legacy_attachments_root / stem,
+                    artifacts_dir=sessions_root / f"{stem}.artifacts",
                     traces_root=resolved_traces_root,
                 )
                 discovered[stem] = (st.st_mtime_ns, layout)
@@ -393,6 +427,7 @@ def _delete_legacy_session_files(
     legacy_controller: Path,
     legacy_spills: Path,
     legacy_attachments: Path,
+    legacy_artifacts: Path,
     sibling_files: list[Path],
     *,
     flush_hook: Callable[[Path], None] | None,
@@ -428,6 +463,9 @@ def _delete_legacy_session_files(
     if legacy_attachments.is_dir():
         _rename_before_delete_dir(legacy_attachments, legacy_attachments.parent, f"{sid}-attachments")
         existed = True
+    if legacy_artifacts.is_dir():
+        _rename_before_delete_dir(legacy_artifacts, sessions_root, f"{sid}-artifacts")
+        existed = True
     return existed
 
 
@@ -452,6 +490,7 @@ def delete_session_data(
     legacy_controller = sessions_root / f"{sid}.{CONTROLLER_LEASE_FILENAME}"
     legacy_spills = sessions_root / f"{sid}.spills"
     legacy_attachments = penna_home() / "attachments" / sid
+    legacy_artifacts = sessions_root / f"{sid}.artifacts"
 
     if check_deletable is not None:
         for target_wal in _collect_delete_check_targets(
@@ -492,6 +531,7 @@ def delete_session_data(
         or (legacy_controller.resolve().is_relative_to(root_resolved) and legacy_controller.is_file())
         or bool(sibling_files)
         or (legacy_spills.resolve().is_relative_to(root_resolved) and legacy_spills.is_dir())
+        or (legacy_artifacts.resolve().is_relative_to(root_resolved) and legacy_artifacts.is_dir())
         or legacy_attachments.is_dir()
     )
     if has_legacy:
@@ -504,12 +544,16 @@ def delete_session_data(
                 legacy_controller,
                 legacy_spills,
                 legacy_attachments,
+                legacy_artifacts,
                 sibling_files,
                 flush_hook=flush_hook,
                 layout=layout,
             )
             or existed
         )
+
+    if _delete_legacy_plan(sessions_root, sid):
+        existed = True
 
     if with_traces:
         traces_dir = sessions_root / "traces"
@@ -526,6 +570,7 @@ def delete_session_data(
 
 
 __all__ = [
+    "ARTIFACTS_DIR_NAME",
     "ATTACHMENTS_DIR_NAME",
     "BUNDLE_LOCK_NAME",
     "BUNDLE_WAL_NAME",

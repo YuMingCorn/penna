@@ -41,6 +41,21 @@ _GC_USAGE = (
     "說明：清理未使用的對話存檔（略過仍有作用中 controller lock 的對話，預設保留 traces）。\n"
 )
 
+_UPDATE_USAGE = (
+    "usage: penna update [-h] [--check] [--version TAG] [--force] [--skip-checksum] [--repo OWNER/REPO] [--json]\n"
+    "\n"
+    "Check for or install a newer version of Penna from GitHub Releases.\n"
+    "\n"
+    "options:\n"
+    "  -h, --help            show this help message and exit\n"
+    "  --check               check for updates without installing\n"
+    "  --version TAG         install a specific release tag (for example v0.14.0)\n"
+    "  --force               reinstall even if already at the target version\n"
+    "  --skip-checksum       skip SHA-256 verification (not recommended)\n"
+    "  --repo OWNER/REPO     GitHub repository to check (default: YuMingCorn/penna)\n"
+    "  --json                emit machine-readable JSON output\n"
+)
+
 
 def _reconfigure_win32_stdio(*streams: object) -> None:
     if sys.platform != "win32":
@@ -102,7 +117,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         from penna.cli.gc_cli import run_gc_cli
 
         raise SystemExit(run_gc_cli(gc_args))
-    if {"-h", "--help", "--version"} & set(args):
+    if args[:1] == ["update"]:
+        _reconfigure_win32_stdio(sys.stdout, sys.stderr)
+        update_args = args[1:]
+        if _has_help_flag(update_args):
+            sys.stdout.write(_UPDATE_USAGE)
+            sys.stdout.flush()
+            raise SystemExit(0)
+    elif {"-h", "--help", "--version"} & set(args):
         _reconfigure_win32_stdio(sys.stdout, sys.stderr)
         from penna.cli.args import parse_args
 

@@ -24,7 +24,17 @@ def default_tools(
     is_remote: bool = False,
     remote_shell_label: str | None = None,
 ) -> ToolRegistry:
-    from penna.tools import archive, ask_user, bash, files, lsp, notebook, symbols, web
+    from penna.tools import (
+        archive,
+        artifacts,
+        ask_user,
+        bash,
+        files,
+        lsp,
+        notebook,
+        symbols,
+        web,
+    )
 
     reg = ToolRegistry()
     deferred_symbols = [] if is_remote else [replace(t, defer=True) for t in symbols.symbol_tools()]
@@ -40,6 +50,7 @@ def default_tools(
         *bash.bash_tools(is_remote=is_remote, shell_label=remote_shell_label),
         *web.web_tools(),
         *ask_user.ask_user_tools(),
+        *artifacts.artifact_tools(),
         *archive.archive_tools(defer=True),
         *deferred_symbols,
         *deferred_lsp,

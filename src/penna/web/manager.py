@@ -84,6 +84,7 @@ from penna.web.projection import (
     cap_payload_text,
     first_user_preview,
     is_display_subagent_row,
+    list_session_artifacts_payload,
     project_messages_for_web,
     serialize_active_memory_activities,
     serialize_agent_row,
@@ -97,6 +98,7 @@ from penna.web.projects import (
     scan_session_summaries,
 )
 from penna.web.session_wiring import (
+    WebIdleWake,
     build_session_hooks_and_mcp,
     build_trust_downgrade_payload,
     replay_session_permission_mode,
@@ -105,6 +107,7 @@ from penna.web.session_wiring import (
 from penna.web.turns import (
     ManagedSession,
     SessionTurnMixin,
+    launch_turn,
     serialize_queued_turn,
     sync_session_classifier,
 )
@@ -350,6 +353,8 @@ class SessionManager(SessionTurnMixin):
     async def _teardown_session(self, key: tuple[str, str], managed: ManagedSession) -> None:
         self._sessions.pop(key, None)
         managed.cancel_event.set()
+        if managed.idle_wake_hook is not None:
+            managed.idle_wake_hook("stop")
         self.approvals.cancel_session(managed.session_id)
         if managed.active_task is not None and not managed.active_task.done():
             managed.active_task.cancel()
@@ -721,7 +726,74 @@ class SessionManager(SessionTurnMixin):
         agent.scope.approve_plan_exit = _approve_plan_exit
         agent.services.permission_queue.set_handler(_bg_perm_handler)
 
+        def _has_bg_notices() -> bool:
+            return agent.services.background_tasks.has_notices(
+                agent.scope.task_owner
+            ) or agent.services.jobs.has_notices(agent.scope.name)
+
+        def _can_auto_wake() -> bool:
+            return (
+                self._sessions.get((pid, sid)) is managed
+                and not managed.running
+                and not managed.read_only
+                and not managed.queued_turns
+                and not managed.cancel_event.is_set()
+            )
+
+        def _run_auto_wake() -> None:
+            try:
+                self.ensure_controller_writable(managed)
+                launch_turn(
+                    self,
+                    managed,
+                    prompt="",
+                    optimistic_id="",
+                    allow_empty=True,
+                )
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttachmentError) as exc:
+                self.hub.broadcast(
+                    "turn_error",
+                    {
+                        "projectId": pid,
+                        "sessionId": sid,
+                        "message": f"Auto-wake turn failed: {type(exc).__name__}: {exc}",
+                    },
+                    droppable=False,
+                )
+
+        def _on_wake_cap(text: str) -> None:
+            self.hub.broadcast(
+                "session_notice",
+                {
+                    "projectId": pid,
+                    "sessionId": sid,
+                    "text": text,
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+
+        wake = WebIdleWake(
+            has_notices=_has_bg_notices,
+            can_wake=_can_auto_wake,
+            on_wake=_run_auto_wake,
+            on_cap_reached=_on_wake_cap,
+        )
+
+        def _idle_wake_hook(reason: str) -> None:
+            if reason == "user_turn":
+                wake.reset()
+            elif reason == "stop":
+                wake.cancel()
+            elif reason == "subagent_finished":
+                wake.schedule(wait_for_settle=True)
+            elif reason == "turn_end":
+                wake.schedule()
+
+        managed.idle_wake_hook = _idle_wake_hook
+
         last_memory_activity_sig: tuple[tuple[str, str, str, str, str], ...] = ()
+        seen_finished_bg_ids: set[str] = set()
 
         def _on_registry_change() -> None:
             nonlocal last_memory_activity_sig
@@ -736,6 +808,17 @@ class SessionManager(SessionTurnMixin):
                 {"projectId": pid, "sessionId": sid, "subagents": rows},
                 droppable=True,
             )
+            finished_now = {
+                r.id
+                for r in snapshot
+                if is_display_subagent_row(r)
+                and r.background
+                and r.status not in ("running", "queued")
+            }
+            new_finished = finished_now - seen_finished_bg_ids
+            seen_finished_bg_ids.update(new_finished)
+            if new_finished or _has_bg_notices():
+                wake.schedule(wait_for_settle=bool(new_finished))
             mem_activities = serialize_active_memory_activities(snapshot)
             sig = tuple(
                 (
@@ -974,6 +1057,7 @@ class SessionManager(SessionTurnMixin):
         rows = [serialize_agent_row(r) for r in all_rows if is_display_subagent_row(r)]
         mem_activities = serialize_active_memory_activities(all_rows)
         pool = managed.agent.services.model_pool
+        artifacts_payload, pending_artifact_reviews = list_session_artifacts_payload(session)
         return {
             "projectId": project_id,
             "sessionId": session_id,
@@ -995,6 +1079,8 @@ class SessionManager(SessionTurnMixin):
             ),
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
+            "artifacts": artifacts_payload,
+            "pendingArtifactReviews": pending_artifact_reviews,
             "subagents": rows,
             "memoryActivities": mem_activities,
             "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],

@@ -298,14 +298,22 @@ async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     if bad_meta is not None:
         return ToolOutput(f"Error: {bad_meta}", True)
     try:
-        t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
-                         isolation, _first(args, "activeForm") or "",
-                         verification_criteria=_first(args, "verification_criteria") or "",
-                         metadata=metadata, owner=_first(args, "owner") or "")
+        t = await asyncio.to_thread(
+            store.create,
+            subject,
+            _first(args, "description") or "",
+            _ids(args.get("blockedBy")),
+            isolation,
+            _first(args, "activeForm") or "",
+            verification_criteria=_first(args, "verification_criteria") or "",
+            metadata=metadata,
+            owner=_first(args, "owner") or "",
+        )
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     _changed(tctx, t, "created")
-    return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
+    rendered = await asyncio.to_thread(store.render)
+    return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{rendered}")
 
 
 async def _check_dirty_worktree_before_complete(
@@ -534,9 +542,11 @@ def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, 
         open_n = cached if cached is not None else await asyncio.to_thread(store.open_count)
         if not open_n:
             return None
+        body = await asyncio.to_thread(store.render_compact, 20, open_only=True)
+        if not body or body == "(no tasks)":
+            return None
         last_reminded[agent] = turn
         last_task_turn[agent] = turn
-        body = await asyncio.to_thread(store.render)
         return ("<task-reminder>\n你已經好幾輪沒有更新任務清單。目前的任務：\n" + body +
                 "\n開始做某項時把它改成 in_progress，做完改成 completed；不再需要的任務也要更新。\n</task-reminder>")
 

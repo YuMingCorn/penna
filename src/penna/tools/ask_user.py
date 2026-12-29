@@ -17,10 +17,9 @@ NO_USER = ("沒有使用者可以回答這個問題（non-interactive run: no us
            "Continue with your best judgment and state the assumption you made in your final reply.")
 SKIPPED_TEXT = "略過"
 DESCRIPTION = (
-    "Ask the user 1-4 questions only for decisions files/tools cannot settle (preferences, missing facts, "
-    "real tradeoffs)—not to confirm plans or request permission. Put the recommended option first; "
-    "omit \"Other\" (free-text is built in). Returns JSON {\"answers\":[{header,question,selected,text,skipped}]}; "
-    "if skipped=true, decide yourself and note the assumption.")
+    "Ask 1-4 questions only for decisions files/tools cannot settle (not plans/permissions). "
+    'Put recommended option first; omit "Other". Returns JSON {"answers":[{header,question,selected,text,skipped}]}; '
+    "if skipped=true, decide and note the assumption.")
 
 
 def _text(value: object) -> str:
@@ -152,18 +151,17 @@ async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 def ask_user_tools() -> list[Tool]:
-    option = obj({"label": {"type": "string", "description": "Short choice (1-5 words)"},
-                  "description": {"type": "string", "description": "One-line meaning"}}, ["label"])
+    option = obj({"label": {"type": "string", "description": "1-5 words"},
+                  "description": {"type": "string"}}, ["label"])
     question = obj({
-        "header": {"type": "string", "description": f"Tab label (<={MAX_HEADER_CHARS} chars)"},
-        "question": {"type": "string", "description": "Question text"},
+        "header": {"type": "string", "description": f"<={MAX_HEADER_CHARS} chars"},
+        "question": {"type": "string"},
         "options": {"type": "array", "items": option,
                     "description": f"0-{MAX_OPTIONS} choices; omit for free text"},
-        "multi_select": {"type": "boolean", "description": "Allow multiple selections"},
+        "multi_select": {"type": "boolean"},
     }, ["header", "question"])
     return [Tool(
         "AskUser", DESCRIPTION,
-        obj({"questions": {"type": "array", "items": question,
-                           "description": f"1-{MAX_QUESTIONS} questions"}}, ["questions"]),
+        obj({"questions": {"type": "array", "items": question}}, ["questions"]),
         _run, kind="other", read_only=False, auto_allow=True, needs_user=True,
         timeout_s=float_constant("MAX_TOOL_TIMEOUT"))]

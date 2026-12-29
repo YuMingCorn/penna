@@ -30,6 +30,7 @@ from penna.cli.render import (
 )
 from penna.cli.theme import current_theme
 from penna.config.primitives import mask_url_password
+from penna.context.artifacts import ARTIFACT_MANIFEST_NAME, ArtifactError, ArtifactStore
 from penna.context.compact import MessageTokenMemo, estimate_text, estimate_tokens
 from penna.context.session import Session, list_session_layouts, sessions_dir
 from penna.model.dialect import WindowFact
@@ -705,3 +706,42 @@ def project_shell_rows(
             finished_at=fin_m,
         ))
     return out
+
+
+_PENDING_ARTIFACTS_CACHE: dict[Path, tuple[int, int]] = {}
+
+
+def cached_pending_artifacts(session: object | None) -> int:
+    """Return pending-review artifact count cached by ``manifest.json`` mtime_ns."""
+    if session is None:
+        return 0
+    use_layout = bool(getattr(session, "persist", False)) or bool(
+        getattr(session, "controller_read_only", False)
+    )
+    artifacts_dir: Path | None
+    if use_layout:
+        layout = getattr(session, "layout", None)
+        raw_dir = getattr(layout, "artifacts_dir", None) if layout is not None else None
+        artifacts_dir = raw_dir if isinstance(raw_dir, Path) else None
+    else:
+        ephemeral = getattr(session, "ephemeral_root", None)
+        artifacts_dir = (ephemeral / "artifacts") if isinstance(ephemeral, Path) else None
+    if artifacts_dir is None:
+        return 0
+    manifest_path = artifacts_dir / ARTIFACT_MANIFEST_NAME
+    try:
+        mtime_ns = manifest_path.stat().st_mtime_ns
+    except OSError:
+        _PENDING_ARTIFACTS_CACHE.pop(manifest_path, None)
+        return 0
+    cached = _PENDING_ARTIFACTS_CACHE.get(manifest_path)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    try:
+        count = ArtifactStore(artifacts_dir).pending_review_count()
+    except (OSError, ArtifactError):
+        count = 0
+    if len(_PENDING_ARTIFACTS_CACHE) >= 32:
+        _PENDING_ARTIFACTS_CACHE.clear()
+    _PENDING_ARTIFACTS_CACHE[manifest_path] = (mtime_ns, count)
+    return count

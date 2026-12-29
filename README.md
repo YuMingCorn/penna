@@ -55,7 +55,7 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 A fresh install starts with an empty model pool. Inside the interactive terminal, run `/model` to save an endpoint permanently, or run `penna setup` before starting.
 
-Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/attach`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Both the TUI and Web UI share the Sunset dark palette and support file drag-and-drop, clipboard image paste, and multimodal attachments. The TUI renders assistant output through a newline-gated streaming Markdown buffer with syntax highlighting, and writes raw output in `-p` and non-TTY modes. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
+Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/attach`, `/artifact`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Both the TUI and Web UI share the Sunset dark palette and support file drag-and-drop, clipboard image paste, and multimodal attachments. The TUI renders assistant output through a newline-gated streaming Markdown buffer with syntax highlighting, and writes raw output in `-p` and non-TTY modes. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
 
 ### Local Web Studio (`penna web`)
 
@@ -99,7 +99,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | Area | Summary | Guide |
 |---|---|---|
-| Slash commands and tools | 45 slash commands, TUI streaming Markdown, shortcuts, `!cmd` escape, `/attach`, deferred `LspQuery` with warm post-edit diagnostics, and `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
+| Slash commands and tools | 46 slash commands, TUI streaming Markdown, shortcuts, `!cmd` escape, `/attach`, `/artifact`, deferred `LspQuery` with warm post-edit diagnostics, and `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
 | Lifecycle hooks & sandbox | 13 hook events, 4 handler types, `bwrap` `AF_UNIX` network bridge, Windows `mxc` backend, and domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
 | Skills & plugin packs | Ranked skill discovery, `SKILL.md` frontmatter, marketplaces, trust-gated hooks and MCP. | [Skills and plugins](docs/guides/skills-and-plugins.md) |
 | Memory, subagents & worktrees | Repo-scoped memory with SHA-256 manifest, named agents, task DAG, Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
@@ -137,6 +137,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias `plugins`; `update` alias `upgrade`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, diagnose cache misses, diff, replay, and export recorded traces. |
+| `penna update [--check] [--version <tag>] [--force] [--yes]` | Self-update standalone or source installations from GitHub Releases with SHA-256 verification (alias `upgrade`). |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |
 | `penna acp` | Run the Agent Client Protocol `stdio` server. |
 

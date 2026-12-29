@@ -432,22 +432,24 @@ def test_h7_catches_posix_pty_missing_ctty_wrapper_mutation(tmp_path: Path) -> N
 def test_expected_ci_check_names_and_orphaned_detection() -> None:
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     names = harness_audit.expected_ci_check_names(ci_text)
-    assert len(names) == 17
+    assert len(names) == 20
     for required in (
         "gates",
         "web",
+        "unit-py312",
         "macos-smoke",
         "e2e (ubuntu-latest, 3.11, 1)",
         "e2e (ubuntu-latest, 3.11, 2)",
+        "e2e (ubuntu-latest, 3.11, 3)",
         "unit-and-package (windows-latest, 3.13)",
     ):
         assert required in names
 
     orphaned = harness_audit.find_orphaned_required_checks(
         ci_text,
-        ["gates", "e2e (ubuntu-latest, 3.11, 3)"],
+        ["gates", "e2e (ubuntu-latest, 3.11, 4)"],
     )
-    assert orphaned == ["e2e (ubuntu-latest, 3.11, 3)"]
+    assert orphaned == ["e2e (ubuntu-latest, 3.11, 4)"]
 
     # Matrix include/exclude entries must not corrupt Cartesian product names.
     with_include = (
