@@ -1,31 +1,29 @@
+"""Session lifecycle, transcript, attachment, trace, and general slash commands."""
+
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import logging
 import re
 import shlex
 import time
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from penna.model.client import ModelClient
-    from penna.model.endpoint import SlotReservation
-    from penna.tools.remote import RemoteWorkspace
+from typing import Literal
 
 from rich.console import Console
-from rich.markdown import Markdown
+from rich.table import Table
 from rich.text import Text
-
-logger = logging.getLogger(__name__)
 
 import penna.cli.clipboard as clipboard
 from penna import __version__
 from penna.cli.banner import print_welcome
+from penna.cli.commands.context_cmd import (
+    build_btw_messages,
+    snapshot_prefix_messages,
+    strip_incomplete_trailing_tool_group,
+)
 from penna.cli.commands.registry import (
     COMMANDS,
     GROUP_LABELS,
@@ -40,41 +38,20 @@ from penna.cli.commands.registry import (
     can_prompt,
     command,
     one_line_snippet,
-    print_all,
-    record_setting,
-    refresh_project,
-    reload_agent_defs,
     restore_session_permission_mode,
-    set_mode,
-    settings_reload_inputs,
-    short,
-    sync_slash_commands,
 )
-from penna.cli.commands.settings_cmd import open_settings
+from penna.cli.commands.workspace_cmd import (
+    cmd_build,
+    cmd_diff,
+    cmd_init,
+    cmd_worktrees,
+)
 from penna.cli.lifecycle import live_background_count
 from penna.cli.pager import PagerPanel
-from penna.cli.panels.btw import BtwOverlayState, format_btw_subtitle
-from penna.cli.render import data_table, fmt_n, kv_table, section
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import Choice
-from penna.cli.views import (
-    build_context_skill_rows,
-    context_panel,
-    context_parts,
-    effective_window,
-    project_shell_rows,
-    stats_view,
-    status_view,
-    usage_view,
-    window_fact,
-)
-from penna.config.defaults import int_constant
-from penna.config.modes import MODES, normalize_mode
+from penna.cli.views import effective_window, window_fact
 from penna.config.primitives import penna_home
-from penna.config.rules import parse_rule
-from penna.context.compact import content_text, estimate_text, estimate_tokens
-from penna.context.config import legacy_memory_hints
-from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import (
     Session,
     SessionControllerError,
@@ -85,30 +62,49 @@ from penna.context.session import (
     resolve_session_layout,
     sessions_dir,
 )
-from penna.permission.engine import MODE_LABELS, mode_table
-from penna.permission.trust import TrustStore, normalize_dir, scan_workspace_risks
-from penna.runtime.core.compaction import compact_now
-from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
-from penna.runtime.subagent.registry import MAIN
-from penna.task.worktree import WorktreeManager
-from penna.tools.plan_mode import plan_file_path, write_plan_file
-from penna.tools.remote import RemoteError
 from penna.trace.export import export_trace
+from penna.utils.async_ops import accepts_kwarg
 from penna.utils.attachments import (
     AttachmentError,
     ImageAttachment,
     load_file_attachment,
 )
-from penna.utils.events import stream_text
-from penna.utils.gitroot import project_trust_root
 from penna.utils.humanize import fmt_bytes
-from penna.utils.remote import normalize_remote_posix
 from penna.utils.shell import current_shell
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "RECAP_RESUME_HINT",
+    "cmd_attach",
+    "cmd_build",
+    "cmd_clear",
+    "cmd_copy",
+    "cmd_diff",
+    "cmd_exit",
+    "cmd_help",
+    "cmd_init",
+    "cmd_new",
+    "cmd_pager",
+    "cmd_resume",
+    "cmd_select",
+    "cmd_session",
+    "cmd_sessions",
+    "cmd_takeover",
+    "cmd_trace",
+    "cmd_worktrees",
+    "last_assistant_code_block",
+    "last_assistant_text",
+    "print_help",
+]
+
+# Backward-compatible private aliases for existing direct session_cmd test imports.
+_build_btw_messages = build_btw_messages
+_snapshot_prefix_messages = snapshot_prefix_messages
+_strip_incomplete_trailing_tool_group = strip_incomplete_trailing_tool_group
 
 
 def print_help(console: Console) -> None:
-    from rich.table import Table
-
     console.print(HELP_TITLE)
     table = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
     table.add_column(no_wrap=True)
@@ -129,16 +125,20 @@ def print_help(console: Console) -> None:
     for note in KEY_NOTES:
         console.print(note)
 
+
 @command("/help", "", "顯示說明", "general")
 def cmd_help(app: App, args: str) -> Result | None:
     print_help(app.console)
+    return None
+
 
 @command("/exit", "", "離開（空白輸入框按 Ctrl-D 也行，全螢幕要連按兩次）", "general", aliases=("/quit", "/q"))
 async def cmd_exit(app: App, args: str) -> Result:
     n = live_background_count(app.agent)
-    if n > 0 and app.input_layer is not None and bool(getattr(app.input_layer, "is_interactive_tty", False)):
+    layer = app.input_layer
+    if n > 0 and layer is not None and bool(getattr(layer, "is_interactive_tty", False)):
         ans = await ask(
-            app.input_layer.ask_choice,
+            layer.ask_choice,
             f"尚有 {n} 個背景工作執行中，確定強制中止並離開？",
             [Choice("n", "返回對話"), Choice("y", "強制中止並離開")],
             default="n",
@@ -148,6 +148,7 @@ async def cmd_exit(app: App, args: str) -> Result:
         app.console.print(Text("已取消離開", style="dim"))
         return Result()
     return Result(exit=True)
+
 
 @command("/pager", "", "以分頁器檢視超長工具輸出（預設開啟最近一次落盤的輸出檔）", "general")
 async def cmd_pager(app: App, args: str) -> Result:
@@ -188,6 +189,7 @@ async def cmd_pager(app: App, args: str) -> Result:
         app.console.print(ln, soft_wrap=True)
     return Result()
 
+
 @command("/select", "", "切換終端機原生滑鼠選取模式（同 F2）", "general")
 def cmd_select(app: App, args: str) -> Result:
     screen = active_screen(app)
@@ -200,34 +202,6 @@ def cmd_select(app: App, args: str) -> Result:
     app.console.print(Text(msg, style="dim"))
     return Result()
 
-@command("/approve", "", "展開待核准的背景子代理權限請求（同 Alt+A）", "perm")
-def cmd_approve(app: App, args: str) -> Result:
-    screen = active_screen(app)
-    opener = getattr(screen, "open_deferred_approval", None)
-    if not callable(opener):
-        app.console.print(Text("目前沒有待核准的背景權限請求", style="dim"))
-        return Result()
-    if opener():
-        app.console.print(Text("已展開待核准的背景權限請求", style="dim"))
-    else:
-        app.console.print(Text("目前沒有待核准的背景權限請求", style="dim"))
-    return Result()
-
-@command("/usage", "", "token 用量與上下文使用率（開啟 Settings 頁的 Usage 分頁）", "info",
-         aliases=("/tokens", "/cost"))
-async def cmd_usage(app: App, args: str) -> Result | None:
-    if not await open_settings(app, "Usage"):
-        print_all(app, usage_view(app, app.console))
-
-@command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
-async def cmd_status(app: App, args: str) -> Result | None:
-    if not await open_settings(app, "Status"):
-        print_all(app, status_view(app, app.console))
-
-@command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
-async def cmd_stats(app: App, args: str) -> Result | None:
-    if not await open_settings(app, "Stats"):
-        print_all(app, stats_view(app, app.console))
 
 def _session_workspace_key(app: App) -> str | None:
     key = getattr(app.agent.scope.session, "workspace_key", None)
@@ -236,6 +210,7 @@ def _session_workspace_key(app: App) -> str | None:
 
 def _list_sessions(workdir: Path, *, workspace_key: str | None = None) -> list[SessionLayout]:
     return list_session_layouts(sessions_dir(workdir, workspace_key=workspace_key))
+
 
 @command("/sessions", "", "列出或刪除這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result | None:
@@ -304,6 +279,8 @@ def cmd_sessions(app: App, args: str) -> Result | None:
     if len(layouts) > 20:
         c.print(Text(f"  … 只列最近 20 個（共 {len(layouts)} 個）", style="dim"))
     c.print(Text("輸入 /resume 可選擇並接續對話，或 /sessions delete <id> [--with-traces] 刪除", style="dim"))
+    return None
+
 
 def _message_text(content: object) -> str:
     if isinstance(content, str):
@@ -318,7 +295,8 @@ def _message_text(content: object) -> str:
         return "\n".join(p for p in parts if p)
     return ""
 
-def last_assistant_text(messages: Iterable[dict[str, Any]]) -> str | None:
+
+def last_assistant_text(messages: Iterable[Mapping[str, object]]) -> str | None:
     """回傳對話裡最後一則非空白的助理回覆文字；沒有時回傳 None。"""
     for m in reversed(list(messages)):
         if m.get("role") != "assistant":
@@ -328,9 +306,11 @@ def last_assistant_text(messages: Iterable[dict[str, Any]]) -> str | None:
             return body
     return None
 
+
 _FENCED_CODE_RX = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
 
-def last_assistant_code_block(messages: Iterable[dict[str, Any]]) -> str | None:
+
+def last_assistant_code_block(messages: Iterable[Mapping[str, object]]) -> str | None:
     """回傳對話裡最後一段助理回覆中的 fenced code block 內容；沒有時回傳 None。"""
     for m in reversed(list(messages)):
         if m.get("role") != "assistant":
@@ -338,8 +318,9 @@ def last_assistant_code_block(messages: Iterable[dict[str, Any]]) -> str | None:
         body = _message_text(m.get("content"))
         matches = _FENCED_CODE_RX.findall(body)
         if matches:
-            return matches[-1].rstrip("\r\n")
+            return str(matches[-1]).rstrip("\r\n")
     return None
+
 
 def _truncate_replay(text: str, *, max_lines: int = 3, max_chars: int = 240) -> str:
     cleaned = text.strip()
@@ -356,9 +337,10 @@ def _truncate_replay(text: str, *, max_lines: int = 3, max_chars: int = 240) -> 
         clipped = True
     return out + "…" if clipped else out
 
+
 def _session_preview(path: Path) -> tuple[int, str, bool]:
     """唯讀重播對話存檔的 message／compact 紀錄，回傳 (有效訊息數, 主題摘要片段, 是否經 /clear 清空)。"""
-    messages: list[dict[str, Any]] = []
+    messages: list[dict[str, object]] = []
     had_messages = False
     was_cleared = False
     try:
@@ -400,7 +382,11 @@ def _session_preview(path: Path) -> tuple[int, str, bool]:
             break
     return len(messages), snippet, (was_cleared or (len(messages) == 0 and had_messages))
 
-def _recent_replay_messages(messages: list[dict[str, Any]], max_turns: int = 4) -> tuple[list[tuple[str, str]], int]:
+
+def _recent_replay_messages(
+    messages: list[dict[str, object]],
+    max_turns: int = 4,
+) -> tuple[list[tuple[str, str]], int]:
     """取出最近 max_turns 輪的 user／assistant 文字訊息，回傳 (清單, 前面略過的訊息數)。"""
     items: list[tuple[str, str]] = []
     for m in messages:
@@ -410,7 +396,7 @@ def _recent_replay_messages(messages: list[dict[str, Any]], max_turns: int = 4) 
         body = _message_text(m.get("content")).strip()
         if not body:
             continue
-        items.append((role, body))
+        items.append((str(role), body))
     if not items:
         return [], 0
     user_indices = [i for i, (role, _) in enumerate(items) if role == "user"]
@@ -420,7 +406,9 @@ def _recent_replay_messages(messages: list[dict[str, Any]], max_turns: int = 4) 
         start = max(0, len(items) - max_turns)
     return items[start:], start
 
+
 RECAP_RESUME_HINT = "提示：輸入 /recap 可產生這段對話的完整摘要回顧。"
+
 
 async def _switch_session(app: App, new: Session) -> Result:
     old = app.agent.scope.session
@@ -469,14 +457,16 @@ async def _switch_session(app: App, new: Session) -> Result:
         app.renderer.handle(e)
     return Result()
 
+
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
     old = app.agent.scope.session
-    return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
-                                                     traces_root=old.traces_root,
-                                                     workspace_key=_session_workspace_key(app)))
-
-from penna.utils.async_ops import accepts_kwarg
+    return await _switch_session(app, Session.create(
+        app.agent.scope.workdir,
+        persist=old.persist,
+        traces_root=old.traces_root,
+        workspace_key=_session_workspace_key(app),
+    ))
 
 
 @command("/takeover", "", "取得目前對話的寫入控制權並重新載入最新紀錄", "session")
@@ -630,13 +620,16 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             logger.debug("background session teardown failed", exc_info=True)
 
     app.spawn_background_task(_teardown())
+    return None
+
 
 @command("/resume", "", "選擇並接續對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
     ws_key = _session_workspace_key(app)
     target = args.strip()
+    layer = app.input_layer
     if not target:
-        if not can_prompt(app):
+        if not can_prompt(app) or layer is None:
             app.console.print(Text("請指定對話存檔 ID，或在互動模式直接輸入 /resume 選擇", style="red"))
             return Result()
         layouts = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)[:20]
@@ -655,30 +648,36 @@ async def cmd_resume(app: App, args: str) -> Result:
                 parts.append(f"「{snippet}」")
             desc = " · ".join(parts) + mark
             choices.append(Choice(str(i), layout.session_id, desc, value=layout.session_id))
-        target = await ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
+        target = await ask(layer.ask_choice, "選擇要接續的對話存檔：", choices)
         if not target:
             return Result()
     if target.removesuffix(".jsonl") == app.agent.scope.session.id:
         app.console.print(Text(f"已經在對話 {app.agent.scope.session.id} 中", style="dim"))
         return Result()
     try:
-        s = Session.load(app.agent.scope.workdir, target, app.agent.scope.session.traces_root,
-                         workspace_key=ws_key)
+        s = Session.load(
+            app.agent.scope.workdir,
+            target,
+            app.agent.scope.session.traces_root,
+            workspace_key=ws_key,
+        )
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
     return await _switch_session(app, s)
 
+
 @command("/copy", "", "複製最後一則助理回覆或最後一段程式碼區塊", "session")
 async def cmd_copy(app: App, args: str) -> Result | None:
     c = app.console
     raw = args.strip().lower()
-    if not raw and can_prompt(app):
+    layer = app.input_layer
+    if not raw and can_prompt(app) and layer is not None:
         choices = [
             Choice("last", "複製最後回覆", value="last"),
             Choice("code", "複製最後程式碼區塊", value="code"),
         ]
-        mode = (await ask(app.input_layer.ask_choice, "選擇要複製的內容：", choices, default="last")).lower()
+        mode = (await ask(layer.ask_choice, "選擇要複製的內容：", choices, default="last")).lower()
         if not mode:
             return Result()
     else:
@@ -701,6 +700,7 @@ async def cmd_copy(app: App, args: str) -> Result | None:
     what = "最後一段程式碼區塊" if mode == "code" else "最後一則助理回覆"
     c.print(Text(f"已複製{what}（{len(text):,} 字，{info}）", style="green"))
     return Result()
+
 
 def _parse_attach_args(raw: str, workdir: Path) -> tuple[str, str]:
     stripped = raw.strip()
@@ -774,856 +774,6 @@ def cmd_attach(app: App, args: str) -> Result:
     return Result(run_prompt=prompt_text, attachments=(att,))
 
 
-@command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
-async def cmd_compact(app: App, args: str) -> Result | None:
-    if not app.agent.scope.session.messages:
-        app.console.print("還沒有對話可以壓縮")
-        return Result()
-    extra = args.strip()
-    if not extra and can_prompt(app):
-        choices = [
-            Choice("1", "標準摘要壓縮", "使用預設壓縮方式", value=""),
-            Choice("2", "保留檔案路徑與修改細節", value="保留所有檔案路徑與修改細節"),
-            Choice("3", "保留測試與錯誤訊息", value="保留測試結果與錯誤訊息"),
-            Choice("4", "自訂指示", "自行輸入額外壓縮指示", value="__custom__"),
-        ]
-        try:
-            picked = (await app.input_layer.ask_choice("選擇壓縮方式：", choices, default="1",
-                                                       allow_free_text=True)).strip()
-        except EOFError:
-            return Result()
-        if picked == "__custom__":
-            try:
-                extra = (await app.input_layer.ask_text("輸入壓縮指示（可留空）：", default="")).strip()
-            except EOFError:
-                return Result()
-        else:
-            extra = picked
-    async for e in compact_now(app.agent, extra=extra):
-        app.renderer.handle(e)
-
-@command("/recap", "[重點]", "整理目前對話的摘要：目標、做了什麼、改了哪些檔、未完成任務、下一步（唯讀）", "session")
-async def cmd_recap(app: App, args: str) -> Result | None:
-    from rich.markdown import Markdown
-
-    c = app.console
-    messages = app.agent.scope.session.messages
-    if not messages:
-        c.print("還沒有對話可以摘要；先聊幾句或做點事，再用 /recap 回顧。")
-        return Result()
-    focus = args.strip()
-    store = app.agent.services.tasks
-    try:
-        tasks = store.list() if store is not None else []
-    except Exception:                    # 任務清單讀不到時照樣摘要
-        tasks = []
-    models = pick_models(app.agent.services.model_pool, app.agent.scope.model)
-    c.print(Text("正在整理對話摘要…", style="dim"))
-    recap = await build_recap(list(messages), tasks, models, stream_text, focus,
-                               edit_tools=app.agent.scope.tools.edit_names())
-    subtitle = f"重點：{focus}" if focus else ""
-    c.print(section(c, RECAP_TITLE, Markdown(recap.text), subtitle=subtitle))
-    if recap.fallback_reason:
-        c.print(Text(f"模型摘要失敗（{recap.fallback_reason}），以上是本機整理的摘要", style="dim"), soft_wrap=True)
-    return Result()
-
-
-_BTW_SYSTEM_PROMPT = (
-    "Answer the user's side question concisely in the same language the user uses. "
-    "Use the read-only conversation excerpt below only as context. "
-    "Do not call tools or claim to modify any files or conversation state."
-)
-
-_BTW_SIDE_QUESTION_TEMPLATE = (
-    '<side-question ephemeral="true">\n'
-    "This is a read-only side question (/btw) asked by the user mid-conversation.\n"
-    "Answer concisely in the same language as the question using only the conversation context above.\n"
-    "Do NOT call any tools, do NOT claim to edit files or change state, and do NOT continue the previous task.\n"
-    "This exchange is ephemeral and will NOT be saved to the main conversation history.\n\n"
-    "Question: {question}\n"
-    "</side-question>"
-)
-
-_BTW_NO_SLOT_MSG = "目前沒有可用的輔助節點或空閒 slot 可執行 /btw（請稍後再試或設定 tier2 節點）。"
-
-
-def _strip_incomplete_trailing_tool_group(messages: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Trim any trailing assistant(tool_calls) whose matching role='tool' results are incomplete."""
-    out = list(messages)
-    while out:
-        last_role = out[-1].get("role")
-        if last_role == "assistant":
-            tcs = out[-1].get("tool_calls")
-            if isinstance(tcs, Sequence) and not isinstance(tcs, (str, bytes)) and len(tcs) > 0:
-                out.pop()
-                continue
-            break
-        if last_role == "tool":
-            tool_start = len(out) - 1
-            while tool_start > 0 and out[tool_start - 1].get("role") == "tool":
-                tool_start -= 1
-            if tool_start == 0 or out[tool_start - 1].get("role") != "assistant":
-                del out[tool_start:]
-                continue
-            tcs = out[tool_start - 1].get("tool_calls")
-            if not isinstance(tcs, Sequence) or isinstance(tcs, (str, bytes)) or not tcs:
-                del out[tool_start:]
-                continue
-            expected_ids = {str(tc.get("id")) for tc in tcs if isinstance(tc, Mapping) and tc.get("id")}
-            got_ids = {str(m.get("tool_call_id")) for m in out[tool_start:] if m.get("tool_call_id")}
-            if (expected_ids and not expected_ids.issubset(got_ids)) or (
-                not expected_ids and len(out) - tool_start < len(tcs)
-            ):
-                del out[tool_start - 1 :]
-                continue
-            break
-        break
-    return out
-
-
-def _clone_json_value(val: object) -> object:
-    """Clone mutable JSON-like containers without copy.deepcopy memo overhead on immutable scalars."""
-    if val is None or isinstance(val, (str, bytes, int, float, bool)):
-        return val
-    if isinstance(val, dict):
-        return {k: _clone_json_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_clone_json_value(item) for item in val]
-    if isinstance(val, tuple):
-        return tuple(_clone_json_value(item) for item in val)
-    return copy.deepcopy(val)
-
-
-def _snapshot_prefix_messages(
-    system_prompt: str,
-    session_messages: Sequence[Mapping[str, object]],
-    question: str,
-) -> list[dict[str, object]]:
-    """Create a read-only isolated prefix snapshot for KV-cache reuse, trimming incomplete trailing tool calls."""
-    copied: list[dict[str, object]] = [
-        {k: _clone_json_value(v) for k, v in m.items()}
-        for m in session_messages
-    ]
-    clean_prefix = _strip_incomplete_trailing_tool_group(copied)
-    wrapped = _BTW_SIDE_QUESTION_TEMPLATE.format(question=question.strip())
-    return [
-        {"role": "system", "content": system_prompt},
-        *clean_prefix,
-        {"role": "user", "content": wrapped},
-    ]
-
-
-def _messages_fit_window(messages: list[dict[str, object]], target_model: object) -> bool:
-    """Return True when ``messages`` fit within the target model's context window with reply headroom."""
-    fact = getattr(target_model, "window", None)
-    tokens = getattr(fact, "tokens", 0)
-    if not isinstance(tokens, int) or tokens <= 0:
-        return True
-    budget = max(1, int(tokens * 0.9) if tokens >= 5120 else tokens - 512)
-    return estimate_tokens(messages) <= budget
-
-
-def _session_model_messages(session: object) -> Sequence[Mapping[str, object]]:
-    model_msgs = getattr(session, "model_messages", None)
-    if callable(model_msgs):
-        result = model_msgs()
-        return result if isinstance(result, Sequence) else ()
-    msgs = getattr(session, "messages", ())
-    return msgs if isinstance(msgs, Sequence) else ()
-
-
-def _select_btw_messages(
-    app: App,
-    *,
-    pool: object,
-    btw_model: object,
-    question: str,
-) -> tuple[list[dict[str, object]], bool]:
-    """Choose prefix-reusing messages when sharing the lead server and fitting the window; else condensed."""
-    raw_messages = _session_model_messages(app.agent.scope.session)
-    lead_model = getattr(app.agent, "lead_model", None) or getattr(app.agent.scope, "model", None)
-    shares_server_fn = getattr(pool, "shares_server", None) if pool is not None else None
-    same_server = bool(
-        lead_model is not None
-        and callable(shares_server_fn)
-        and shares_server_fn(btw_model, lead_model)
-    )
-    if same_server:
-        sys_prompt_fn = getattr(app.agent, "system_prompt", None)
-        sys_prompt = str(sys_prompt_fn() or "") if callable(sys_prompt_fn) else ""
-        if sys_prompt:
-            prefix_msgs = _snapshot_prefix_messages(sys_prompt, raw_messages, question)
-            if _messages_fit_window(prefix_msgs, btw_model):
-                return prefix_msgs, True
-    condensed: list[dict[str, object]] = _build_btw_messages([dict(m) for m in raw_messages], question)
-    return condensed, False
-
-
-def _build_btw_messages(
-    session_messages: Sequence[dict[str, Any]],
-    question: str,
-    *,
-    max_context_chars: int = 16000,
-) -> list[dict[str, Any]]:
-    """Build a fresh read-only message list for /btw without mutating session_messages."""
-    budget = max(0, int(max_context_chars))
-    picked: list[dict[str, Any]] = []
-    used = 0
-    for m in reversed(session_messages):
-        if budget <= 0:
-            break
-        role = m.get("role")
-        if role not in ("user", "assistant"):
-            continue
-        text = content_text(m.get("content")).strip()
-        if not text:
-            continue
-        cost = len(text)
-        if used + cost > budget:
-            if not picked:
-                picked.append({"role": role, "content": text[-budget:]})
-            break
-        picked.append({"role": role, "content": text})
-        used += cost
-    picked.reverse()
-    return [
-        {"role": "system", "content": _BTW_SYSTEM_PROMPT},
-        *picked,
-        {"role": "user", "content": question.strip()},
-    ]
-
-
-def _set_overlay_error(screen: object, overlay: BtwOverlayState | None, message: str) -> None:
-    if overlay is None:
-        return
-    overlay.status = "error"
-    overlay.error = message
-    overlay.cancel_fn = None
-    refresh = getattr(screen, "refresh_btw_overlay", None)
-    if callable(refresh):
-        refresh()
-
-
-@dataclass(frozen=True)
-class _BtwTarget:
-    model: ModelClient | None = None
-    reservation: SlotReservation | None = None
-    node_name: str = ""
-    shared: bool = False
-    error_msg: str = ""
-    is_error: bool = False
-
-
-async def _stream_btw_to_overlay(
-    model: ModelClient,
-    btw_messages: list[dict[str, object]],
-    *,
-    overlay: BtwOverlayState,
-    screen: object,
-) -> str:
-    """Stream model deltas directly into the ephemeral overlay without blocking the main turn."""
-    refresh = getattr(screen, "refresh_btw_overlay", None)
-    chunks: list[str] = []
-    async for event in model.stream(btw_messages, []):
-        ev_type = getattr(event, "type", "")
-        if ev_type == "stream_restart":
-            chunks.clear()
-            overlay.text = ""
-            if callable(refresh):
-                refresh()
-            continue
-        if ev_type == "text_delta":
-            delta = str(getattr(event, "text", "") or "")
-            if not delta:
-                continue
-            if overlay.status == "waiting":
-                overlay.status = "streaming"
-            chunks.append(delta)
-            overlay.text = "".join(chunks)
-            if callable(refresh):
-                refresh()
-    overlay.status = "done"
-    overlay.cancel_fn = None
-    if callable(refresh):
-        refresh()
-    return "".join(chunks)
-
-
-async def _resolve_btw_target(
-    app: App,
-    *,
-    has_overlay: bool,
-) -> _BtwTarget:
-    """Resolve the model, reservation, node name, and error status for /btw."""
-    pool = app.agent.services.model_pool
-    if pool is not None and hasattr(pool, "dispatch_auxiliary"):
-        decision = await pool.dispatch_auxiliary("btw", deferrable=True, background=False)
-        if decision is None and has_overlay:
-            decision = await pool.dispatch_auxiliary("btw", deferrable=False, background=True)
-        if decision is None:
-            return _BtwTarget(error_msg=_BTW_NO_SLOT_MSG)
-        model = decision.model
-        reservation = getattr(decision, "reservation", None)
-        node_name = str(getattr(decision, "node_name", "") or "")
-        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-        shared = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
-        return _BtwTarget(model=model, reservation=reservation, node_name=node_name, shared=shared)
-    if pool is None:
-        model = getattr(app.agent.scope, "model", None)
-        if model is None:
-            return _BtwTarget(error_msg="目前沒有可用的模型可執行 /btw。", is_error=True)
-        return _BtwTarget(model=model, node_name=str(getattr(model, "name", "") or ""))
-    return _BtwTarget(error_msg="目前沒有可用的模型可執行 /btw。", is_error=True)
-
-
-@command("/btw", "<問題>", "唯讀側問（透過輔助節點回答，不寫入主對話脈絡）", "session")
-async def cmd_btw(app: App, args: str) -> Result:
-    c = app.console
-    question = args.strip()
-    if not question:
-        c.print(Text("用法：/btw <問題>", style="yellow"))
-        return Result()
-
-    screen = active_screen(app)
-    has_overlay = screen is not None and callable(getattr(screen, "set_btw_overlay", None))
-    overlay: BtwOverlayState | None = None
-    cur_task = asyncio.current_task()
-    if has_overlay:
-        def _cancel_btw_task() -> None:
-            if cur_task is not None:
-                cur_task.cancel()
-
-        overlay = BtwOverlayState(
-            question=question,
-            status="waiting",
-            cancel_fn=_cancel_btw_task if cur_task is not None else None,
-        )
-        screen.set_btw_overlay(overlay)
-
-    target = await _resolve_btw_target(
-        app,
-        has_overlay=has_overlay,
-    )
-    if target.model is None:
-        if has_overlay:
-            _set_overlay_error(screen, overlay, target.error_msg)
-        else:
-            c.print(Text(target.error_msg, style="red" if target.is_error else "yellow"), soft_wrap=True)
-        return Result(error=target.is_error)
-
-    pool = app.agent.services.model_pool
-    btw_messages, cache_reused = _select_btw_messages(
-        app,
-        pool=pool,
-        btw_model=target.model,
-        question=question,
-    )
-    if overlay is not None:
-        overlay.model_label = target.node_name
-        overlay.cache_reused = cache_reused
-        refresh = getattr(screen, "refresh_btw_overlay", None)
-        if callable(refresh):
-            refresh()
-
-    try:
-        if target.reservation is not None:
-            async with target.reservation.hold(shared_with_lead=target.shared, background=False):
-                if overlay is not None:
-                    reply = await _stream_btw_to_overlay(target.model, btw_messages, overlay=overlay, screen=screen)
-                else:
-                    reply = await stream_text(target.model.stream(btw_messages, []))
-        else:
-            if overlay is not None:
-                reply = await _stream_btw_to_overlay(target.model, btw_messages, overlay=overlay, screen=screen)
-            else:
-                reply = await stream_text(target.model.stream(btw_messages, []))
-    except asyncio.CancelledError:
-        if overlay is not None:
-            overlay.status = "cancelled"
-            overlay.cancel_fn = None
-            refresh = getattr(screen, "refresh_btw_overlay", None)
-            if callable(refresh) and getattr(screen, "btw", None) is overlay:
-                refresh()
-        raise
-    except Exception as e:  # noqa: BLE001
-        if has_overlay:
-            _set_overlay_error(screen, overlay, f"側問執行失敗：{e}")
-        else:
-            c.print(Text(f"側問執行失敗：{e}", style="red"), soft_wrap=True)
-        return Result(error=True)
-    finally:
-        if target.reservation is not None:
-            target.reservation.release()
-
-    if not has_overlay:
-        subtitle = format_btw_subtitle(target.node_name, cache_reused=cache_reused)
-        c.print(section(c, "側問（/btw）", Markdown(reply), subtitle=subtitle))
-    return Result()
-
-def _plan_path(app: App) -> Path:
-    remote = _remote_workspace(app)
-    return plan_file_path(
-        app.agent.scope.workdir,
-        app.agent.scope.session.id,
-        is_remote=remote is not None,
-        remote_uri=remote.canonical_uri if remote is not None else "",
-    )
-
-@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 ~/.penna/projects/.../plans/）", "plan")
-def cmd_plan(app: App, args: str) -> Result:
-    set_mode(app, "plan", "/plan")
-    plan_file = _plan_path(app)
-    plan_file.parent.mkdir(parents=True, exist_ok=True)
-    ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
-    if not plan_file.exists():
-        plan_file.write_text(f"# Plan ({app.agent.scope.session.id})\n\nRequest: {ask}\n", encoding="utf-8")
-    app.console.print(f"已切到 plan 模式（只讀；計畫檔：{plan_file}）")
-    return Result(run_prompt=(
-        f"(I switched to plan mode. Investigate read-only, then present a concrete plan for: {ask}\n"
-        "Number the steps, list the files you will touch, and call out risks and verification steps. "
-        "Do not modify anything yet — wait for the user to approve with /build.)"
-    ))
-
-INIT_GUIDE = (
-    "Cover: what the project is, the directory layout, the exact build, test and lint commands, coding "
-    "conventions, and rules an agent must not break. Take every command and rule from files you read "
-    "(package manifests, CI config, existing docs); never invent one. Keep it under {limit} characters, "
-    "because penna loads at most that much. Write it in {language}."
-)
-
-def _remote_workspace(app: App) -> RemoteWorkspace | None:
-    if bool(getattr(app.agent, "is_remote", False)):
-        remote = getattr(app.agent, "remote", None)
-        if remote is not None:
-            return remote
-    services = getattr(app.agent, "services", None)
-    return getattr(services, "remote", None) if services is not None else None
-
-
-@command("/init", "[補充說明]", "掃描專案並寫出根目錄的 AGENTS.md（已存在時先列出修改並等你確認）", "plan")
-async def cmd_init(app: App, args: str) -> Result:
-    guide = INIT_GUIDE.format(limit=app.cfg.instruction_max_chars, language=app.agent.config.language or "English")
-    extra = f"\nExtra instructions from the user: {args.strip()}" if args.strip() else ""
-    remote = _remote_workspace(app)
-    if remote is not None:
-        target_label = normalize_remote_posix(remote.cwd, "AGENTS.md")
-        try:
-            st = await remote.stat(target_label)
-            exists = st.exists
-        except (RemoteError, OSError) as e:
-            app.console.print(Text(f"無法檢查遠端 {target_label}：{e}", style="red"), soft_wrap=True)
-            return Result(error=True)
-    else:
-        target = app.agent.scope.workdir / "AGENTS.md"
-        target_label = str(target)
-        exists = target.exists()
-    if exists:
-        app.console.print(f"{target_label} 已存在：模型會先列出要修改的內容，你確認後才寫入。")
-        prompt = (f"(/init) {target_label} already exists. Read it, then scan the project. {guide}\n"
-                  "Reply with a numbered list of the changes you propose (additions, corrections, removals) and "
-                  "stop. Do not edit the file in this turn; apply the changes only after the user confirms.")
-    else:
-        app.console.print(f"掃描專案後寫出 {target_label}")
-        prompt = f"(/init) Scan the project, then create {target_label} with the Write tool. {guide}"
-    return Result(run_prompt=prompt + extra)
-
-@command("/build", "", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
-async def cmd_build(app: App, args: str) -> Result:
-    cfg = app.agent.config
-    was_plan = cfg.mode == "plan"
-    cp_id = await app.agent.take_pre_build_checkpoint()
-    if cp_id is not None:
-        app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp_id}（可用 /rewind 還原）", style="dim"))
-    if was_plan:
-        back = cfg.pre_plan_mode or "default"
-        set_mode(app, back, "/build")
-        app.console.print(f"已切回 {back} 模式"
-                          + ("（寫入類工具會再詢問）" if back == "default" else ""))
-    plan_file = _plan_path(app)
-    has_assistant_plan = False
-    if was_plan:
-        for m in reversed(app.agent.scope.session.messages):
-            if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
-                    and m.get("content") not in (INTERRUPTED_NOTE, ERROR_NOTE):
-                write_plan_file(plan_file, str(m["content"]))
-                has_assistant_plan = True
-                break
-    plan_note = ""
-    if has_assistant_plan and plan_file.is_file():
-        body = plan_file.read_text(encoding="utf-8", errors="replace").strip()
-        if body:
-            plan_note = f"\n\n<approved-plan path=\"{plan_file.name}\">\n{body[:8000]}\n</approved-plan>"
-    ask = args.strip() or "照你剛才提出的計畫實作，做完一步就簡短回報一次。"
-    return Result(run_prompt=ask + plan_note)
-
-async def _run_remote_diff(
-    remote: RemoteWorkspace,
-    raw_stripped: str,
-    stat_only: bool,
-    console: Console,
-) -> tuple[str | None, bool, bool]:
-    """Run `git diff` over RemoteWorkspace. Returns (diff_text_or_None, effective_stat_only, had_error)."""
-    if stat_only:
-        remote_argv = ["git", "diff", "--stat"]
-    elif raw_stripped:
-        try:
-            extra_args = shlex.split(raw_stripped)
-        except ValueError as e:
-            console.print(Text(f"無法解析 /diff 參數：{e}", style="red"))
-            return None, stat_only, True
-        remote_argv = ["git", "diff", *extra_args]
-        stat_only = any(tok in ("--stat", "-s") for tok in extra_args)
-    else:
-        remote_argv = ["git", "diff"]
-    try:
-        await remote.ensure_connected()
-        res = await remote.run_bash(shlex.join(remote_argv), cwd=remote.active_cwd, timeout=30.0)
-    except (RemoteError, OSError) as e:
-        console.print(Text(f"無法執行遠端 git diff：{e}", style="red"))
-        return None, stat_only, False
-    if res.timed_out:
-        console.print(Text("無法執行遠端 git diff：命令逾時（超過 30 秒）", style="red"))
-        return None, stat_only, False
-    if res.cancelled:
-        console.print(Text("遠端 git diff 已取消", style="yellow"))
-        return None, stat_only, False
-    if res.exit_code != 0:
-        console.print(Text(res.output.strip() or "目前遠端目錄不是 git repo", style="yellow"))
-        return None, stat_only, False
-    return res.output.strip(), stat_only, False
-
-
-@command("/diff", "", "檢視目前工作區尚未 commit 的 git diff", "plan")
-async def cmd_diff(app: App, args: str) -> Result | None:
-    import subprocess
-
-    from rich.syntax import Syntax
-
-    c = app.console
-    raw_stripped = args.strip()
-    raw = raw_stripped.lower()
-    if not raw and can_prompt(app):
-        choices = [
-            Choice("full", "完整 diff", value="full"),
-            Choice("stat", "變更摘要 (stat)", value="stat"),
-        ]
-        picked = (await ask(app.input_layer.ask_choice, "選擇 diff 檢視方式：", choices, default="full")).lower()
-        if not picked:
-            return Result()
-        stat_only = picked == "stat"
-    else:
-        stat_only = raw in ("stat", "--stat", "-s")
-    remote = _remote_workspace(app)
-    if remote is not None:
-        out_or_none, stat_only, had_error = await _run_remote_diff(remote, raw_stripped, stat_only, c)
-        if out_or_none is None:
-            return Result(error=had_error)
-        out = out_or_none
-    else:
-        cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
-        try:
-            r = subprocess.run(cmd, cwd=str(app.agent.scope.workdir), capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=30)
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
-            c.print(Text(f"無法執行 git diff：{e}", style="red"))
-            return Result()
-        if r.returncode != 0:
-            c.print(Text(r.stderr.strip() or "目前目錄不是 git repo", style="yellow"))
-            return Result()
-        out = r.stdout.strip()
-    if not out:
-        c.print("工作區沒有未 commit 的變更")
-        return Result()
-    lines = out.splitlines()
-    if len(lines) > 200 and not stat_only:
-        out = "\n".join(lines[:200]) + f"\n... ({len(lines) - 200} more lines)"
-    if stat_only:
-        c.print(section(c, "工作區變更統計（git diff --stat）", Text(out)))
-    else:
-        c.print(section(c, "工作區變更（git diff）", Syntax(out, "diff", theme="ansi_dark", word_wrap=False)))
-
-@command("/mcp", "", "檢視或重新連線設定好的 MCP 伺服器", "config")
-async def cmd_mcp(app: App, args: str) -> Result | None:
-    c = app.console
-    mgr = app.agent.services.mcp
-    if mgr is None or not getattr(mgr, "configs", None):
-        c.print("尚未設定任何 MCP 伺服器（可在 .penna/mcp.json 或 .penna/settings.json 新增 mcpServers）")
-        return Result()
-    raw = args.strip()
-    parts = raw.split()
-    if not parts and can_prompt(app):
-        choices = [
-            Choice("status", "查看伺服器狀態", value="status"),
-            Choice("reload", "全部重載", "重新連線所有 MCP 伺服器", value="reload"),
-        ]
-        for sname in mgr.configs:
-            choices.append(Choice(f"reconnect:{sname}", f"重連 {sname}", value=f"reconnect:{sname}"))
-        picked = await ask(app.input_layer.ask_choice, "選擇 MCP 操作：", choices, default="status")
-        if not picked:
-            return Result()
-        if picked == "reload":
-            parts = ["reload"]
-        elif picked.startswith("reconnect:"):
-            parts = ["reconnect", picked.split(":", 1)[1]]
-        else:
-            parts = ["status"]
-    if parts and parts[0].lower() in ("reconnect", "reload", "restart"):
-        target = parts[1] if len(parts) > 1 else None
-        statuses = await mgr.reconnect(app.agent.scope.tools, name=target)
-        for st in statuses:
-            if st.connected:
-                c.print(Text(f"MCP {st.name} 已重新連線（{st.tool_count} 個延遲工具）", style="green"))
-            else:
-                c.print(Text(f"MCP {st.name} 連線失敗：{st.error}", style="red"))
-        return Result()
-    rows = []
-    for st in mgr.status_list():
-        rows.append([
-            st.name,
-            "connected" if st.connected else "disconnected",
-            str(st.tool_count),
-            st.error or "—",
-        ])
-    c.print(section(c, "MCP 伺服器狀態",
-                    data_table(["名稱", "狀態", "工具數", "備註"], rows, align="left")))
-
-@command("/mode", "", "切換權限模式", "perm")
-async def cmd_mode(app: App, args: str) -> Result | None:
-    c = app.console
-    want = args.strip()
-    if not want:
-        if can_prompt(app):
-            choices = [Choice(str(i), m, MODE_LABELS[m], value=m) for i, m in enumerate(MODES, 1)]
-            want = await ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
-            if not want:
-                return Result()
-        else:
-            c.print(f"目前權限模式：{app.agent.config.mode}")
-            c.print(mode_table())
-            return Result()
-    try:
-        mode = normalize_mode(want)
-    except ValueError as e:
-        c.print(Text(str(e), style="red"))
-        c.print(mode_table())
-        return Result()
-    set_mode(app, mode, "/mode")
-    screen = getattr(getattr(app, "input_layer", None), "screen", None)
-    invalidate = getattr(screen, "invalidate_status", None)
-    if callable(invalidate):
-        invalidate()
-    c.print(f"權限模式：{app.agent.config.mode}")
-
-@command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
-def cmd_permissions(app: App, args: str) -> Result | None:
-    p, c = app.agent.services.permissions, app.console
-    mode = app.agent.config.mode
-    c.print(f"權限模式：{mode}")
-    c.print(Text(f"  {MODE_LABELS[mode]}", style="dim"))
-    for label, rules in (("allow", p.allow), ("本次對話 allow", p.session_allow),
-                         ("ask", p.ask), ("deny", p.deny)):
-        c.print(f"  {label}：", end="")
-        c.print((Text("、".join(r.with_source_label() for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
-    if p.local_settings:
-        c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
-
-def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
-    try:
-        rule = parse_rule(raw.strip(), "session")
-    except ValueError as e:
-        app.console.print(Text(str(e), style="red"))
-        return Result()
-    old = [str(r) for r in target]
-    target.append(rule)
-    record_setting(app, "session", key, old, [*old, str(rule)], source)
-    app.console.print(f"本次對話{label}：{rule}")
-    return Result()
-
-@command("/allow", "<規則>", "本次對話一律允許，例：/allow Bash(git *)", "perm")
-def cmd_allow(app: App, args: str) -> Result:
-    return _add_permission_rule(app, args, app.agent.services.permissions.session_allow, "一律允許", "permissions.allow", "/allow")
-
-@command("/deny", "<規則>", "本次對話一律拒絕，例：/deny Bash(rm *)", "perm")
-def cmd_deny(app: App, args: str) -> Result:
-    return _add_permission_rule(app, args, app.agent.services.permissions.deny, "一律拒絕", "permissions.deny", "/deny")
-
-@command("/tools", "", "列出已註冊的工具", "perm")
-def cmd_tools(app: App, args: str) -> Result | None:
-    c = app.console
-    tools = sorted(app.agent.scope.tools.tools.values(), key=lambda t: t.name)
-    rows = [[t.name, "唯讀" if t.read_only else t.kind, t.description.splitlines()[0]] for t in tools]
-    c.print(section(c, f"工具（{len(tools)} 個）",
-                    data_table(["名稱", "種類", "說明"],
-                               [[r[0], r[1], Text(r[2], style="dim")] for r in rows],
-                               align="left", wrap_columns=(2,))))
-
-@command("/context", "", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
-def cmd_context(app: App, args: str) -> Result | None:
-    flags = {tok.lower() for tok in args.split()}
-    show_all = bool(flags & {"--all", "-a", "--verbose", "-v"})
-
-    refresh_project(app)
-    agent, session, c = app.agent, app.agent.scope.session, app.console
-    window = effective_window(agent, app.cfg)
-    panel = context_panel(
-        c,
-        context_parts(agent),
-        window,
-        agent.effective_compaction().summarize_at if window else 0,
-        fact=window_fact(agent),
-    )
-    parts: list[Any] = [panel]
-
-    msgs = session.messages
-    by_role: dict[str, list[int]] = {}
-    for m in session.model_messages():
-        n_count = by_role.setdefault(m.get("role", "?"), [0, 0])
-        n_count[0] += 1
-        n_count[1] += estimate_tokens([m])
-    sub = [[f"{role} × {by_role[role][0]}", fmt_n(by_role[role][1])]
-           for role in ("user", "assistant", "tool", "system") if by_role.get(role)]
-    if sub:
-        parts.append(section(c, "對話訊息依角色", data_table(["角色", "tokens"], sub)))
-
-    think_chars = sum(len(m.get("_thinking") or "") for m in msgs)
-    notes = []
-    if think_chars:
-        notes.append(f"思考內容 {fmt_n(think_chars)} 字只存進對話存檔，不會送回模型")
-    if agent.scope.usage.compactions:
-        notes.append(f"已壓縮 {agent.scope.usage.compactions} 次（/compact 手動壓縮）")
-    if notes:
-        parts.append(section(c, "不在上下文裡", kv_table([("·", n) for n in notes])))
-
-    p = agent.services.project
-    detail: list[list] = []
-    if p is not None:
-        for path, text in p.instruction_sizes():
-            detail.append([short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
-        if detail:
-            parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
-                                 data_table(["檔案", "tokens"], detail)))
-        total_skills = len(p.skills)
-        if total_skills:
-            skill_rows, hidden_skills = build_context_skill_rows(
-                p.skills.values(),
-                show_all=show_all,
-                max_per_prefix=int_constant("SKILL_LISTING_MAX_PER_PREFIX"),
-            )
-            skill_title = (
-                f"Skill（{total_skills} 個，只送名稱與說明；… +{hidden_skills} more）"
-                if hidden_skills > 0
-                else f"Skill（{total_skills} 個，只送名稱與說明）"
-            )
-            parts.append(section(c, skill_title, data_table(["名稱", "說明"], skill_rows, align="left")))
-        if p.memory_stores:
-            counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
-                      else {store.scope: len(store.headers()) for store in p.memory_stores})
-            mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", short(store.root, agent.scope.workdir)]
-                        for store in p.memory_stores]
-            parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
-    hints = [] if getattr(agent.services, "remote", None) is not None else legacy_memory_hints(agent.scope.workdir)
-    if hints:
-        print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
-        parts = []
-        for hint in hints:
-            c.print(Text(f"· {hint}", style="yellow"), soft_wrap=True)
-    parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
-
-    print_all(app, parts)
-
-@command("/hooks", "", "列出已載入的 hooks", "config")
-def cmd_hooks(app: App, args: str) -> Result | None:
-    c = app.console
-    if not app.agent.services.hooks.specs:
-        c.print("沒有設定任何 hook")
-    for spec in app.agent.services.hooks.specs:
-        m = f"[{spec.matcher}] " if spec.matcher else ""
-        c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
-    return None
-
-@command("/jobs", "", "開啟背景活動檢視器（檢視背景子代理、背景 Shell 與系統活動）", "config")
-def cmd_jobs(app: App, args: str) -> Result | None:
-    arg = args.strip().lower()
-    c = app.console
-    if arg:
-        c.print(Text("未知的選項，請直接輸入 /jobs 開啟背景活動檢視器", style="yellow"))
-        return Result(error=True)
-    screen = getattr(getattr(app, "input_layer", None), "screen", None)
-    open_viewer = getattr(screen, "open_activity_viewer", None)
-    if callable(open_viewer) and open_viewer():
-        return Result()
-    now = time.monotonic()
-    reg = getattr(app.agent.services, "agent_registry", None)
-    jobs_mgr = getattr(app.agent.services, "jobs", None)
-    reg_rows = [r for r in (reg.snapshot(now) if reg is not None else ()) if r.name != MAIN]
-    sh_rows = project_shell_rows(jobs_mgr.jobs, now) if jobs_mgr is not None else []
-    rows_all = [*reg_rows, *sh_rows]
-    if not rows_all:
-        c.print(Text("目前沒有背景活動紀錄", style="dim"))
-        return Result()
-    table_rows = [
-        [r.title or r.name, r.kind, r.status, r.activity or "—"]
-        for r in rows_all
-    ]
-    c.print(section(c, f"背景活動摘要（{len(table_rows)} 項）",
-                    data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,))))
-    return Result()
-
-
-@command("/agents", "", "列出所有具名代理（Named Agents）定義", "config")
-def cmd_agents(app: App, args: str) -> Result | None:
-    arg = args.strip().lower()
-    c = app.console
-    if arg not in ("", "list", "--defs"):
-        c.print(Text("未知的選項，請輸入 /agents 列出具名代理，或輸入 /jobs 開啟背景活動檢視器", style="yellow"))
-        return Result(error=True)
-    refresh_project(app)
-    defs = app.agent.services.agent_defs
-    if defs is None or not (defs.agents or defs.errors):
-        c.print("沒有任何具名 agent（放在 ~/.penna/agents 或 <專案>/.penna/agents 的 <名稱>.md，"
-                "frontmatter 要有 description，name 缺省時使用檔名）")
-        return Result()
-    if defs.agents:
-        labels = {"builtin": "內建", "user": "使用者", "project": "專案", "plugin": "外掛套件"}
-        rows = [[a.name, labels.get(a.source, a.source), a.description] for a in (defs.agents[n] for n in defs.names())]
-        c.print(section(c, f"具名 agent（{len(rows)} 個）",
-                        data_table(["名稱", "來源", "說明"], rows, align="left", wrap_columns=(2,)),
-                        subtitle="Agent 工具的 subagent_type 參數用名稱呼叫 · 已自動熱重載"))
-    for err in defs.errors:
-        c.print(Text(f"載入問題：{err}", style="yellow"), soft_wrap=True)
-    return Result()
-
-@command("/worktrees", "", "列出任務的 worktree", "config")
-def cmd_worktrees(app: App, args: str) -> Result | None:
-    c = app.console
-    wt_mgr = app.agent.services.worktrees
-    if wt_mgr is None:
-        c.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
-        return Result()
-    if not isinstance(wt_mgr, WorktreeManager):
-        active = app.agent.scope.active_worktree
-        if active is not None and active.is_remote:
-            c.print(f"目前位於遠端 SSH worktree：{active.path}（分支 {active.branch}）")
-        else:
-            c.print("遠端 SSH worktree 可由 EnterWorktree / ExitWorktree / MergeWorktree 管理")
-        return Result()
-    wts = wt_mgr.list()
-    if not wts:
-        c.print("沒有任務 worktree" + ("" if wt_mgr.is_git() else "（工作目錄不是 git repo）"))
-        return Result()
-    rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
-    c.print(section(c, f"任務 worktree（{len(wts)} 個）",
-                    data_table(["任務", "分支", "路徑"], rows, align="left", wrap_columns=(2,))))
-    return None
-
-@command("/tasks", "", "列出任務清單", "plan")
-def cmd_tasks(app: App, args: str) -> Result | None:
-    if app.agent.services.tasks is None:
-        app.console.print("這個工作階段尚未啟用任務清單。")
-        return Result()
-    app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
-    return None
-
 @command("/session", "", "顯示對話存檔位置", "info")
 def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
@@ -1636,8 +786,9 @@ async def cmd_trace(app: App, args: str) -> Result:
     session = app.agent.scope.session
     trace = getattr(session, "trace", None)
     active = trace is not None
+    layer = app.input_layer
 
-    if not can_prompt(app):
+    if not can_prompt(app) or layer is None:
         if active:
             trace_root = getattr(trace, "root", "")
             c.print(Text(f"Execution Trace 錄製中：{trace_root}", style="green"), soft_wrap=True)
@@ -1650,7 +801,7 @@ async def cmd_trace(app: App, args: str) -> Result:
             Choice("1", "從現在起開啟本場 Trace 錄製", "僅記錄開啟後的回合，存於 user 端", value="enable"),
             Choice("2", "取消", value="cancel"),
         ]
-        picked = await ask(app.input_layer.ask_choice, "Execution Trace 狀態：未開啟", choices, default="cancel")
+        picked = await ask(layer.ask_choice, "Execution Trace 狀態：未開啟", choices, default="cancel")
         if picked != "enable":
             return Result()
         enable_fn = getattr(session, "enable_trace", None)
@@ -1673,9 +824,9 @@ async def cmd_trace(app: App, args: str) -> Result:
     ]
     trace_root = getattr(trace, "root", None)
     prompt = f"Execution Trace 狀態：錄製中（{trace_root}）" if trace_root else "Execution Trace 狀態：錄製中"
-    picked = await ask(app.input_layer.ask_choice, prompt, choices, default="cancel")
+    picked = await ask(layer.ask_choice, prompt, choices, default="cancel")
     if picked in ("export_sft", "export_atif"):
-        fmt = "sft" if picked == "export_sft" else "atif"
+        fmt: Literal["sft", "atif"] = "sft" if picked == "export_sft" else "atif"
         flush_fn = getattr(trace, "flush", None)
         if callable(flush_fn):
             flush_fn()
@@ -1701,119 +852,3 @@ async def cmd_trace(app: App, args: str) -> Result:
         c.print(Text("已停止本場 Trace 錄製（已寫入的紀錄保留於磁碟）", style="yellow"))
         return Result()
     return Result()
-
-@command("/trust", "", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
-async def cmd_trust(app: App, args: str) -> Result | None:
-    sub = args.strip().lower()
-    store = TrustStore.load()
-    remote = getattr(app.agent.services, "remote", None)
-    if remote is not None:
-        trust_uri = remote.canonical_uri
-        if not sub and can_prompt(app):
-            trusted = store.is_trusted(trust_uri)
-            state_label = "已信任" if trusted else "未信任"
-            choices = [
-                Choice("trust", "信任此遠端工作區", f"寫入 {trust_uri}", value="add"),
-                Choice("untrust", "撤銷信任", f"移除 {trust_uri} 信任記錄", value="remove"),
-                Choice("cancel", "取消", value="cancel"),
-            ]
-            sub = (await ask(
-                app.input_layer.ask_choice,
-                f"遠端工作區信任狀態：{state_label}（{trust_uri}）",
-                choices,
-                default="cancel" if trusted else "trust",
-            )).lower()
-            if not sub or sub == "cancel":
-                return Result()
-        if sub in ("add", "yes", "on"):
-            ok = store.trust(trust_uri)
-            if not ok:
-                app.console.print(Text("寫入失敗", style="red"))
-                return Result()
-            app.cfg.restrict_project = False
-            app.console.print(Text(f"已信任 {trust_uri} 並寫入 {store.path}。", style="green"), soft_wrap=True)
-            return Result()
-        if sub in ("remove", "rm", "revoke", "off"):
-            ok = store.untrust(trust_uri)
-            msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
-            app.console.print(Text(msg, style="yellow" if ok else "red"))
-            return Result()
-        if sub:
-            app.console.print(Text("無效的選項，請直接輸入 /trust 開啟選單", style="yellow"))
-            return Result()
-        trusted = store.is_trusted(trust_uri)
-        rows = [
-            ("遠端工作區", trust_uri),
-            ("信任狀態", "已信任（持久化）" if trusted else "未持久化"),
-            ("狀態檔位置", str(store.path)),
-        ]
-        app.console.print(section(app.console, "遠端工作區信任狀態", kv_table(rows)))
-        return Result()
-    workdir = app.agent.scope.workdir
-    trust_root = project_trust_root(workdir)
-    if not sub and can_prompt(app):
-        trusted = store.is_trusted(workdir)
-        state_label = "已信任" if trusted else "未信任"
-        choices = [
-            Choice("trust", "信任此工作區", f"寫入 {normalize_dir(trust_root)}", value="add"),
-            Choice("untrust", "撤銷信任", f"移除 {normalize_dir(trust_root)} 信任記錄", value="remove"),
-            Choice("cancel", "取消", value="cancel"),
-        ]
-        sub = (await ask(
-            app.input_layer.ask_choice,
-            f"工作區信任狀態：{state_label}（{normalize_dir(trust_root)}）",
-            choices,
-            default="cancel" if trusted else "trust",
-        )).lower()
-        if not sub or sub == "cancel":
-            return Result()
-    if sub in ("add", "yes", "on"):
-        ok = store.trust(trust_root)
-        if not ok:
-            app.console.print(Text("寫入失敗", style="red"))
-            return Result()
-        app.cfg.restrict_project = False
-        if callable(getattr(app.agent, "reconfigure", None)):
-            app.agent.reconfigure(memory_read_only=False)
-        project = app.agent.services.project
-        if project is not None:
-            loaded = settings_reload_inputs(project)
-            if loaded is None:
-                fresh = project.reloaded(trusted=True)
-            else:
-                skill_paths, plugin_paths, disabled_plugins = loaded
-                fresh = project.reloaded(
-                    skill_paths=skill_paths,
-                    plugin_paths=plugin_paths,
-                    disabled_plugins=disabled_plugins,
-                    trusted=True,
-                )
-            app.agent.use_project(fresh)
-            reload_agent_defs(app, fresh)
-            sync_slash_commands(app, fresh)
-        risks = scan_workspace_risks(workdir, cwd=workdir)
-        restart_kinds = {item.kind for item in risks.items} & {"hook", "hooks", "mcp", "endpoint", "env", "permissions", "constants"}
-        tail = "專案的 .env、hook、MCP 或端點設定要重新啟動 penna 才會載入。" if restart_kinds else ""
-        msg = f"已信任 {normalize_dir(trust_root)} 並寫入 {store.path}；專案 Skill、Agent 與記憶已即時重載。{tail}"
-        app.console.print(Text(msg, style="green"), soft_wrap=True)
-        return Result()
-    if sub in ("remove", "rm", "revoke", "off"):
-        ok = store.untrust(trust_root)
-        if normalize_dir(workdir) != normalize_dir(trust_root):
-            ok = store.untrust(workdir) and ok
-        msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
-        app.console.print(Text(msg, style="yellow" if ok else "red"))
-        return Result()
-    if sub:
-        app.console.print(Text("無效的選項，請直接輸入 /trust 開啟選單", style="yellow"))
-        return Result()
-
-    trusted = store.is_trusted(workdir)
-    rows = [
-        ("目前工作區", normalize_dir(workdir)),
-        ("信任根目錄", normalize_dir(trust_root)),
-        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（沒有信任記錄；專案有風險資產時受限）"),
-        ("狀態檔位置", str(store.path)),
-    ]
-    app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
-    return None

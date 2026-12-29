@@ -1,3 +1,5 @@
+"""Append-only session WAL, crash recovery, controller leases, and rewind history."""
+
 from __future__ import annotations
 
 import atexit
@@ -35,12 +37,10 @@ from penna.context.session_controller import (
     verify_controller_lease,
 )
 from penna.context.session_layout import (
-    ATTACHMENTS_DIR_NAME,
     BUNDLE_LOCK_NAME,
     BUNDLE_WAL_NAME,
     DELETING_PREFIX,
     RESERVED_PROJECT_DIRS,
-    SPILLS_DIR_NAME,
     SUBAGENTS_DIR_NAME,
     SessionLayout,
     is_valid_session_id,
@@ -1516,7 +1516,6 @@ class Session:
 
 
 __all__ = [
-    "ATTACHMENTS_DIR_NAME",
     "BUNDLE_LOCK_NAME",
     "BUNDLE_WAL_NAME",
     "CONTROLLER_LEASE_FILENAME",
@@ -1530,11 +1529,7 @@ __all__ = [
     "RESERVED_PROJECT_DIRS",
     "SESSION_LOCK_SECONDS",
     "SIDE_EFFECTS_UNKNOWN",
-    "SPILLS_DIR_NAME",
-    "SUBAGENTS_DIR_NAME",
     "TASK_KIND_LABEL",
-    "ControllerAcquireResult",
-    "ControllerInterface",
     "ControllerLease",
     "Orphan",
     "OrphanKind",
@@ -1556,6 +1551,4 @@ __all__ = [
     "safe_tool_arguments",
     "session_turn_lock",
     "sessions_dir",
-    "takeover_controller",
-    "verify_controller_lease",
 ]

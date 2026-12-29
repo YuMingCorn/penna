@@ -121,6 +121,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "prompt_toolkit fullscreen app, transcript ring buffer, overlays, pager, ask form, kitty/VT keys, @path & /cmd completion, !cmd shell escape",
         (
             "cli/screen/fullscreen.py",
+            "cli/screen/attachments.py",
             "cli/screen/bindings.py",
             "cli/screen/controls.py",
             "cli/screen/transcript.py",
@@ -164,6 +165,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Settings/Model/Activity/Memory/Plugins/Btw panels, shared widgets/sliders, lazy @command registry & handlers",
         (
             "cli/panels/panel.py",
+            "cli/panels/settings_views.py",
+            "cli/panels/settings_models.py",
             "cli/panels/model.py",
             "cli/panels/activity.py",
             "cli/panels/agent.py",
@@ -176,6 +179,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "cli/commands/__init__.py",
             "cli/commands/registry.py",
             "cli/commands/session_cmd.py",
+            "cli/commands/context_cmd.py",
+            "cli/commands/workspace_cmd.py",
             "cli/commands/settings_cmd.py",
             "cli/commands/model_cmd.py",
             "cli/commands/model_ops.py",

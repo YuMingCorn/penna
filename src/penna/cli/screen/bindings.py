@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, is_searching
 from prompt_toolkit.key_binding import KeyBindings
@@ -21,14 +24,21 @@ from penna.cli.screen.controls import (
     CANCEL_ESCALATE_NOTICE,
     CANCEL_ESCALATE_S,
     SECOND_PRESS_S,
+    Question,
 )
-from penna.cli.screen.overlays import read_clipboard_for_composer
+from penna.cli.screen.overlays import (
+    read_clipboard_for_composer,
+    resolve_footer_selection,
+)
 from penna.cli.tui_state import Focus
 
 if TYPE_CHECKING:
+    from prompt_toolkit.completion import Completion
     from prompt_toolkit.key_binding import KeyPressEvent
 
+    from penna.cli.screen.controls import PanelLike
     from penna.cli.screen.fullscreen import FullScreen
+    from penna.cli.tui_state import Choice
 
 
 def build_key_bindings(screen: FullScreen) -> KeyBindings:
@@ -589,3 +599,185 @@ def ensure_panel_bindings(screen: FullScreen) -> None:
                        filter=Condition(lambda: screen.panel is not None),
                        on_edit_change=lambda event, editing: screen._focus_panel(editing))
     screen._panel_bound = True
+
+
+def commit_completion_choice(screen: FullScreen, chosen: Completion, *, submit_if_command: bool) -> None:
+    """Apply a selected completion and submit slash commands when requested."""
+    buf = screen.input_area.buffer
+    had_space = " " in buf.text.strip()
+    buf.apply_completion(chosen)
+    if not submit_if_command:
+        if chosen.text.endswith("/") and screen.app.is_running:
+            buf.start_completion(select_first=False, complete_event=CompleteEvent(text_inserted=True))
+        return
+    if not chosen.text.startswith("/") or chosen.text.endswith(" ") or had_space:
+        return
+    screen._submit()
+
+
+def answer_active_question(screen: FullScreen, value: str, shown: str) -> None:
+    """Echo the chosen answer and resolve the active question future."""
+    from rich.text import Text
+
+    q, screen.question = screen.question, None
+    if q is None:
+        return
+    screen.console.print(Text(f"  {q.prompt.strip()} {shown}", style="dim"), soft_wrap=True)
+    if q.future is not None and not q.future.done():
+        q.future.set_result(value)
+
+
+def pick_active_choice(screen: FullScreen, index: int) -> None:
+    """Select the choice at `index` for the active question."""
+    if screen.question is None:
+        return
+    ch = screen.question.choices[index]
+    answer_active_question(screen, ch.resolved_value(), f"[{ch.key}] {ch.label}")
+
+
+def fail_active_question(screen: FullScreen) -> None:
+    """Cancel the active question future with EOFError."""
+    q, screen.question = screen.question, None
+    if q is not None and q.future is not None and not q.future.done():
+        q.future.set_exception(EOFError())
+
+
+def build_choice_question(
+    prompt: str,
+    choices: list[Choice],
+    *,
+    default: str | None = None,
+    allow_free_text: bool = False,
+    on_highlight: Callable[[Choice], None] | None = None,
+) -> Question:
+    """Construct a Question with initial highlight resolved from `default`."""
+    index = 0
+    if default is not None:
+        low = default.lower()
+        index = next(
+            (i for i, ch in enumerate(choices) if ch.key.lower() == low or (ch.value is not None and ch.value.lower() == low)),
+            0,
+        )
+    return Question(
+        prompt=prompt,
+        choices=list(choices),
+        index=index,
+        allow_free_text=allow_free_text,
+        on_highlight=on_highlight,
+    )
+
+
+def footer_selectable_rows(screen: FullScreen) -> list[object]:
+    """Return currently selectable Live Task Dock rows or an empty list on callback failure."""
+    if screen.footer_selectable_fn is None:
+        return []
+    try:
+        return list(screen.footer_selectable_fn(screen._footer_sel, screen._footer_pause_fade()))
+    except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+        return []
+
+
+def resolve_footer_sel_for_screen(screen: FullScreen) -> str | None:
+    """Reconcile the active dock selection against current selectable row IDs."""
+    if screen._footer_sel is None:
+        return None
+    ids = [str(getattr(r, "name", r)) for r in footer_selectable_rows(screen)]
+    resolved = resolve_footer_selection(screen._footer_sel, screen._footer_order, ids)
+    if resolved is None:
+        select_footer_for_screen(screen, None)
+        return None
+    screen._footer_sel = resolved
+    screen._footer_order = ids
+    return resolved
+
+
+def select_footer_for_screen(screen: FullScreen, sel: str | None) -> None:
+    """Update footer dock selection, waking deferred approvals when leaving the dock."""
+    was_in = screen._footer_sel is not None
+    screen._footer_sel = sel
+    if sel is None:
+        screen._footer_order = []
+        if was_in:
+            screen._wake_deferred_approvals()
+    screen.mark_dirty("footer")
+    screen.app.invalidate()
+
+
+def open_activity_viewer_panel(
+    screen: FullScreen,
+    *,
+    initial_id: str | None = None,
+    initial_subview: str = "list",
+    single_item: bool = False,
+) -> bool:
+    """Open the background activity viewer modal if no modal panel is currently active."""
+    if screen.panel is not None or screen.on_open_activity_viewer is None:
+        return False
+    panel: PanelLike | None = screen.on_open_activity_viewer(
+        initial_id=initial_id,
+        initial_subview=initial_subview,
+        single_item=single_item,
+    )
+    if panel is None:
+        return False
+    if screen._footer_sel is not None:
+        screen._footer_sel = None
+        screen._footer_order = []
+        screen.mark_dirty("footer")
+    async def _run_panel() -> None:
+        await screen.open_panel(panel)
+
+    screen.app.create_background_task(_run_panel())
+    return True
+
+
+def clear_screen_transcript(screen: FullScreen) -> None:
+    """Reset visible transcript, cards, footer selection, and trigger optimistic redraw."""
+    screen.transcript.clear()
+    screen.ui.store.update(lambda state: replace(state, cards=(), unseen_output=False))
+    was_in_footer = screen._footer_sel is not None
+    screen._footer_sel = None
+    screen._footer_order = []
+    screen._footer_visible_rows = 0
+    screen.mark_dirty("footer", "tasks", "status", "transcript")
+    if screen.on_reset_footer is not None:
+        screen.on_reset_footer()
+    if was_in_footer:
+        screen._wake_deferred_approvals()
+    if screen.on_clear_transcript is not None:
+        screen.on_clear_transcript()
+    screen._writes += 1
+    screen._last_write = time.monotonic()
+    screen.flush_now()
+
+
+def trigger_screen_forced_exit(screen: FullScreen) -> None:
+    """Clear exit confirmation state, signal forced exit, and send EOF to the input loop."""
+    screen._confirm_exit_count = None
+    screen._confirm_exit_forced = False
+    screen.reset_cancel_state()
+    screen._armed = None
+    screen.forced_exit_requested = True
+    screen._notice = ""
+    screen._notice_until = None
+    if screen.on_force_exit is not None:
+        screen.on_force_exit()
+    screen._deliver(None)
+
+
+def cleanup_screen_after_run(screen: FullScreen) -> None:
+    """Cancel timers/tickers, resolve open prompts/panels/forms, send EOF, and replay transcript."""
+    timer, screen._frame_timer = screen._frame_timer, None
+    if timer is not None:
+        timer.cancel()
+    ticker, screen._ticker = screen._ticker, None
+    if ticker is not None:
+        ticker.cancel()
+    fail_active_question(screen)
+    screen._close_panel()
+    if screen.form is not None:
+        screen.form.handle("c-c")
+    if screen._form_done is not None and not screen._form_done.done():
+        screen._form_done.set_result(None)
+    screen._deliver(None)
+    screen.replay()
