@@ -7,6 +7,25 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-29
+
+### Added
+
+- Standard harness evaluation gate and offline record-replay cassette harness (`benchmarks/manifests/harness_gate_v1.json`, `benchmarks/core/cassette_replay.py`, `benchmarks/core/metering_proxy.py`, `benchmarks/run_bench.py`):
+  - Enforces dual KV-cache invariants (`prefix_retention_pct >= 95%` and `steady_state_kv_hit_pct >= 90%`), 0 unexpected cache busts, and 0 LLM-compaction/summary calls in single-slot mode via `--gate`.
+  - Supports `--record-cassette <dir>` and `--replay-cassette <dir>` for zero-GPU deterministic offline regression replay with strict prompt-prefix and schema matching.
+- Automated Google Colab GPU benchmark runner (`scripts/colab_bench.py`):
+  - Provisions Colab GPUs via `colab` CLI over OpenSSH port-forwarding, auto-applies `qwen4` tool/reasoning parsers and `--trust-remote-code` for Qwen4 models, supports `--phase coverage` (100% full security & core harness probes + deduplicated stratified workspace/AA/open pools), skips `raw` on tool-mandatory tracks, deduplicates `open_livecodebench`, records cassettes by default, and guarantees VM shutdown in `finally`.
+- Added harness audit guardrails `H9` (1-slot LLM compaction block), `H10` (KV prefix stability & aux eviction attribution), and `H11` (Windows-safe timing/mtime test hygiene) in `scripts/harness_audit.py`.
+
+### Fixed
+
+- Fixed PyInstaller standalone binary crash when invoking bundled skills (`packaging/penna_entry.py`, #61).
+- Fixed shared-KV prefix cache busting on single-slot servers, blocked LLM-based compaction and summarization on 1-slot endpoints to keep main-conversation KV residency intact, and accurately attributed auxiliary-request KV evictions in `penna trace` diagnostics (`src/penna/context/project.py`, `src/penna/model/dialect.py`, `src/penna/model/dispatch.py`, `src/penna/runtime/agent/agent.py`, `src/penna/runtime/core/compaction.py`, `src/penna/runtime/core/compaction_sidecar.py`, `src/penna/runtime/core/loop.py`, `src/penna/trace/diagnostics.py`, #62).
+- Fixed `/plugins` panel returning to the main screen unexpectedly after actions instead of staying on-page (`src/penna/cli/commands/plugins_cmd.py`, `src/penna/cli/panels/plugins.py`, `src/penna/cli/screen/fullscreen.py`, `src/penna/cli/screen/overlays.py`, #63).
+- Fixed missing memory activity visibility in TUI and memory extraction wiring (`src/penna/cli/interactive.py`, `src/penna/context/memory/extract.py`, #64).
+- Widened `FileMemoryStore` racy-mtime window from `20ms` to `100ms` (`src/penna/context/memory/store.py`) and pinned test clock in `tests/test_memory_hygiene_and_write_guard.py` to prevent Windows coarse-tick CI flakes.
+
 ## [0.14.0] - 2026-12-29
 
 ### Added
