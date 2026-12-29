@@ -41,6 +41,7 @@ EXCLUDED_TOOLS: frozenset[str] = frozenset({
     "ExitPlanMode",
     "EnterWorktree",
     "ExitWorktree",
+    "WriteArtifact",
 })
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 

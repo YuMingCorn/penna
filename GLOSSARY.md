@@ -229,8 +229,12 @@ The ordered sequence of user, assistant, and tool messages belonging to a single
 _Avoid_: Input history, prompt recall
 
 **Session Bundle**:
-The single per-session container that owns a session's **Conversation History**, **Subagent** logs, spilled tool outputs, attachments, and lock state as one atomic unit for archiving and deletion, separate from opt-in **Execution Trace** data.
-_Avoid_: Flat session files, scattered session artifacts
+The single per-session container that owns a session's **Conversation History**, **Artifacts**, **Subagent** logs, spilled tool outputs, attachments, and lock state as one atomic unit for archiving and deletion, separate from opt-in **Execution Trace** data.
+_Avoid_: Flat session files, scattered session files
+
+**Artifact**:
+A versioned, human-facing deliverable—such as a **Plan Mode** plan, design report, specification, or static visual—owned by a **Session Bundle** with optional review status, distinct from workspace source files, raw tool spills behind a **Context Pointer**, and cross-session **Memory Store** notes until explicitly exported.
+_Avoid_: Session spill, runtime file, workspace scratch file, hosted canvas
 
 **Session Controller Lock**:
 An active-owner lease bound to a **Session Bundle** that identifies which interface (terminal or **Web Surface**) holds interactive write control, defaulting secondary viewers to read-only until explicit takeover.

@@ -61,8 +61,7 @@ from penna.tools.plan_mode import (
     PlanExitAction,
     PlanExitDecision,
     PlanExitRequest,
-    plan_file_path,
-    write_plan_file,
+    write_plan_artifact,
 )
 from penna.utils import events as ev
 from penna.utils.redact import redact
@@ -1271,15 +1270,28 @@ def wire_interactive_session(
                 cp_id = await agent.take_pre_build_checkpoint()
                 if cp_id is not None:
                     console.print(Text(f"· 已建立 pre-build 檢查點 #{cp_id}（可用 /rewind 還原）", style="dim"))
-                remote = getattr(agent.services, "remote", None)
-                target = plan_file_path(
-                    agent.scope.workdir,
-                    agent.scope.session.id,
-                    is_remote=remote is not None,
-                    remote_uri=remote.canonical_uri if remote is not None else "",
+                result = await asyncio.to_thread(
+                    write_plan_artifact,
+                    agent.scope.session,
+                    req.plan,
+                    title=req.title,
                 )
-                saved = await asyncio.to_thread(write_plan_file, target, req.plan, title=req.title)
-                return PlanExitDecision(action=action, saved_path=str(saved), checkpoint_id=cp_id)
+                rec = result.record
+                agent.scope.session.record(
+                    ev.ArtifactWritten(
+                        artifact_id=rec.id,
+                        title=rec.title,
+                        kind=rec.kind,
+                        format=rec.format,
+                        version=rec.version,
+                        summary=rec.summary,
+                        size_bytes=rec.size_bytes,
+                        review_state=rec.review_state,
+                        created=result.created,
+                        path=str(result.path),
+                    )
+                )
+                return PlanExitDecision(action=action, saved_path=str(result.path), checkpoint_id=cp_id)
             feedback = "" if picked in ("", "reject") else picked
             return PlanExitDecision(action="reject", feedback=feedback)
 

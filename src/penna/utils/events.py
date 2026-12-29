@@ -418,6 +418,37 @@ class WorkspaceRewound(Event):
 
 
 @dataclass(kw_only=True, slots=True)
+class ArtifactWritten(Event):
+    """Emitted when the lead agent creates or updates a versioned session Artifact."""
+
+    artifact_id: str
+    title: str
+    kind: str
+    format: str
+    version: int
+    summary: str = ""
+    size_bytes: int = 0
+    review_state: str = "none"
+    created: bool = True
+    path: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
+class ArtifactUpdated(Event):
+    """Emitted when an Artifact's review state, deletion, or export metadata changes."""
+
+    artifact_id: str
+    title: str = ""
+    kind: str = ""
+    format: str = ""
+    version: int = 1
+    action: str = ""
+    review_state: str = "none"
+    review_note: str = ""
+    export_path: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
 class ModelRetry(Event):
     """模型連線或串流重試中的即時進度通知（attempt 是第幾次重試，delay_s 是等待秒數）。"""
     attempt: int

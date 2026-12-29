@@ -25,6 +25,7 @@ from penna.cli.render.tools import (
     semantic_summary_for,
 )
 from penna.cli.tui_state import Choice
+from penna.context.artifacts import ArtifactStore, resolve_session_artifacts_dir
 from penna.permission.checkpoint import CheckpointManager
 from penna.runtime.agent.agent import Agent
 from penna.runtime.core.executor import NO_EARLY_LAUNCH
@@ -378,11 +379,16 @@ async def test_exit_plan_mode_approval_creates_checkpoint_saves_plan_and_switche
     assert agent.config.mode == expected_mode
     assert agent.config.pre_plan_mode is None
 
-    expected_plan = plan_file_path(repo, agent.scope.session.id)
-    assert expected_plan.is_file()
-    saved_body = expected_plan.read_text(encoding="utf-8")
-    assert saved_body.startswith("# App Update\n\n")
-    assert "1. Update app.py" in saved_body
+    store = ArtifactStore(resolve_session_artifacts_dir(agent.scope.session))
+    loaded = store.read("plan")
+    assert loaded.record.kind == "plan"
+    assert loaded.record.format == "markdown"
+    assert loaded.record.review_state == "approved"
+    assert loaded.record.title == "App Update"
+    assert loaded.path == agent.scope.session.layout.artifacts_dir / "plan.md"
+    assert loaded.text.startswith("# App Update\n\n")
+    assert "1. Update app.py" in loaded.text
+    assert not plan_file_path(repo, agent.scope.session.id).exists()
 
     checkpoints = cp_mgr.list()
     assert len(checkpoints) == 1
@@ -447,16 +453,15 @@ async def test_exit_plan_mode_on_remote_target_writes_only_locally(
     assert not results[1].is_error
     assert len(router.choice_calls) == 1
 
-    expected_remote_plan = plan_file_path(
-        local_dir,
-        agent.scope.session.id,
-        is_remote=True,
-        remote_uri="ssh://edge@10.0.0.5/srv/app",
-    )
-    assert expected_remote_plan.is_file()
-    assert expected_remote_plan.parent == user_project_dir("ssh://edge@10.0.0.5/srv/app") / "plans"
-    assert "Patch remote service" in expected_remote_plan.read_text(encoding="utf-8")
+    store = ArtifactStore(resolve_session_artifacts_dir(agent.scope.session))
+    loaded = store.read("plan")
+    assert loaded.record.kind == "plan"
+    assert loaded.record.review_state == "approved"
+    assert loaded.record.title == "Remote Fix"
+    assert "Patch remote service" in loaded.text
+    assert loaded.path.is_relative_to(agent.scope.session.layout.artifacts_dir)
     assert not (local_dir / ".penna" / "plans").exists()
+    assert not (user_project_dir("ssh://edge@10.0.0.5/srv/app") / "plans").exists()
     assert cp_mgr.list() == []
 
 

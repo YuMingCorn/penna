@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from penna.config.defaults import CONSTANTS, float_constant, int_constant
+from penna.context.artifacts import session_artifact_catalog
 from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
@@ -506,15 +507,17 @@ def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]]
     kept = kept_context(carried, (cfg.summarize_at // 2 if overflow else cfg.summarize_at) // 4,
                         _output_path_for(agent), sources)
     task_text = _task_state(agent)
+    artifacts_text = session_artifact_catalog(agent.scope.session)
     # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
     structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
                                           fallback_goal_from_messages=bool(request),
                                           workdir=agent.scope.workdir)
     if nine:
         return recovery_header(summary, request, task_text, sources, kept, structured_state=structured,
-                               tools_used=tool_names_used(originals[:cut]), rehydrated=rehydrated)
+                               tools_used=tool_names_used(originals[:cut]), rehydrated=rehydrated,
+                               artifacts=artifacts_text)
     return summary_message(summary, request, task_text, sources, kept, structured_state=structured,
-                           rehydrated=rehydrated)
+                           rehydrated=rehydrated, artifacts=artifacts_text)
 
 
 def _check_base_inflation(

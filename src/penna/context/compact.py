@@ -1497,19 +1497,16 @@ def progressive_hard_truncate(
     return out, len(truncated)
 
 
-def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "",
-                    kept: str = "", structured_state: str = "", rehydrated: str = "") -> dict[str, Any]:
+def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
+                    structured_state: str = "", rehydrated: str = "", artifacts: str = "") -> dict[str, Any]:
     clean_summary = sanitize_summary_tags(summary)
-    structured_block = f"{structured_state}\n\n" if structured_state else ""
-    rehydrated_block = f"{rehydrated}\n\n" if rehydrated else ""
-    kept_block = f"{kept}\n\n" if kept else ""
-    task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
+    art = f"<session-artifacts>\n{artifacts}\n</session-artifacts>" if artifacts else ""
+    task_block = f"<current-tasks>\n{tasks}\n</current-tasks>" if tasks else ""
+    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, art, kept, task_block) if b)
     source_note = f" {sources}" if sources else ""
-    request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" \
-        if current_request else ""
+    request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" if current_request else ""
     return {"role": "user", "content":
-            f"<conversation-summary>\n{clean_summary}\n</conversation-summary>\n\n{structured_block}{rehydrated_block}"
-            f"{kept_block}{task_block}"
+            f"<conversation-summary>\n{clean_summary}\n</conversation-summary>\n\n{blocks}"
             "The earlier conversation was compacted into the summary above to save context."
             f"{source_note} Continue the current task from where it left off.{request}"}
 
@@ -1535,7 +1532,7 @@ def tool_names_used(messages: list[dict[str, Any]]) -> list[str]:
 
 
 def recovery_header(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
-                    structured_state: str = "", tools_used: Iterable[str] = (), rehydrated: str = "") -> dict[str, Any]:
+                    structured_state: str = "", tools_used: Iterable[str] = (), rehydrated: str = "", artifacts: str = "") -> dict[str, Any]:
     """The first message of a conversation compacted by the precompute strategy. <conversation-summary> stays the first
     tag (parse_kept and progressive_hard_truncate look for it). Order: the tools used before the summary, the Summary,
     where the full record is, the boundary notes; then the state blocks computed at swap time, the current request,
@@ -1545,7 +1542,8 @@ def recovery_header(summary: str, current_request: str, tasks: str = "", sources
     tools_block = f"<tools-used-before-summary>\n{names}\n</tools-used-before-summary>\n\n" if names else ""
     record = f"\n\n{sources}" if sources else ""
     notes = "\n".join(f"- {n}" for n in RECOVERY_BOUNDARY_NOTES)
-    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, kept) if b)
+    artifacts_block = f"<session-artifacts>\n{artifacts}\n</session-artifacts>" if artifacts else ""
+    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, artifacts_block, kept) if b)
     task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
     request = (f"Current user request (verbatim):\n<current-request>\n{current_request}\n</current-request>\n\n"
                if current_request else "")
