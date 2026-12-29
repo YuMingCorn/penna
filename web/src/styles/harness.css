@@ -1,0 +1,518 @@
+/* ==================== User Message Skill Chips ==================== */
+.msg-skill-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(251, 146, 60, 0.35);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+/* ==================== Inline Slash Result Card ==================== */
+.slash-result-card {
+  margin: 14px 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  overflow: hidden;
+  transform-origin: bottom center;
+  animation: penna-enter-scale var(--dur-enter) var(--ease-out);
+}
+
+.slash-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.slash-result-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slash-result-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-result-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid rgba(251, 191, 36, 0.2);
+  background: rgba(251, 191, 36, 0.06);
+  font-size: 12px;
+  color: var(--amber);
+}
+
+.slash-result-body {
+  padding: 12px 14px 14px;
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.slash-result-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* Harness Lifecycle Pills (Memory Recall/Extract/Consolidate, Compaction Boundary, Live Activity) */
+.harness-system-event {
+  margin: 8px 0;
+}
+
+.harness-memory-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 6px;
+}
+
+.harness-memory-row.is-post-user {
+  margin: 4px 0 10px;
+}
+
+.harness-memory-row.is-live {
+  margin: 6px 0 10px;
+}
+
+.harness-memory-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 100%;
+}
+
+.harness-memory-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  transition: background var(--dur-press) var(--ease-out),
+    border-color var(--dur-press) var(--ease-out),
+    color var(--dur-press) var(--ease-out);
+}
+
+.harness-memory-pill:hover,
+.harness-memory-pill.is-open {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.harness-memory-wrap.is-selected .harness-pill-icon {
+  color: var(--accent-text);
+}
+
+.harness-memory-wrap.is-extracted .harness-pill-icon {
+  color: var(--emerald);
+}
+
+.harness-memory-wrap.is-consolidated .harness-pill-icon {
+  color: var(--mode-plan);
+}
+
+.harness-pill-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+}
+
+.harness-pill-sep {
+  color: var(--text-muted);
+}
+
+.harness-pill-label {
+  color: var(--text-secondary);
+}
+
+.harness-pill-chev {
+  color: var(--text-muted);
+  margin-left: 1px;
+}
+
+.harness-memory-detail {
+  margin-top: 6px;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 11.5px;
+  max-width: min(560px, 100%);
+  box-shadow: var(--specular);
+}
+
+.harness-detail-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+
+.harness-detail-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.harness-detail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.harness-detail-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--text-primary);
+}
+
+.harness-detail-name {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.harness-detail-scope {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10px;
+}
+
+.harness-detail-path {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.harness-detail-age,
+.harness-detail-desc {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.harness-detail-op {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.harness-detail-op.is-add {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.harness-detail-op.is-mod {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.harness-detail-op.is-del {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
+/* Compaction Boundary Divider */
+.compaction-divider-block {
+  margin: 14px 0;
+}
+
+.compaction-divider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.compaction-hairline {
+  flex: 1;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.compaction-divider-block.is-running .compaction-hairline {
+  background: linear-gradient(90deg, transparent, rgba(251, 146, 60, 0.35), transparent);
+}
+
+.compaction-divider-block.is-failed .compaction-hairline {
+  background: rgba(251, 191, 36, 0.3);
+}
+
+.compaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-width: 85%;
+  transition: background var(--dur-press) var(--ease-out),
+    border-color var(--dur-press) var(--ease-out),
+    color var(--dur-press) var(--ease-out);
+}
+
+button.compaction-pill:hover,
+button.compaction-pill.is-open {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.compaction-pill.is-static {
+  cursor: default;
+}
+
+.compaction-divider-block.is-running .compaction-pill {
+  border-color: rgba(251, 146, 60, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.compaction-divider-block.is-done .compaction-pill-icon {
+  color: var(--accent-text);
+}
+
+.compaction-divider-block.is-failed .compaction-pill {
+  border-color: rgba(251, 191, 36, 0.42);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.compaction-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compaction-pill-chev {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.compaction-detail-card {
+  margin: 8px auto 0;
+  max-width: min(640px, 100%);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 11.5px;
+  box-shadow: var(--specular);
+}
+
+.compaction-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+.compaction-detail-note {
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.compaction-summary-excerpt {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* Live In-Flight Harness Activity Strip (above composer) */
+.live-harness-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.live-harness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.live-harness-pill.is-memory {
+  border-color: rgba(251, 146, 60, 0.25);
+  color: var(--accent-text);
+}
+
+.live-harness-pill.is-sidecar.is-started,
+.live-harness-pill.is-sidecar.is-waiting {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.live-harness-pill.is-sidecar.is-ready {
+  border-color: rgba(52, 211, 153, 0.3);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.live-harness-pill.is-sidecar.is-failed {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.live-harness-model {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.live-harness-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  margin-left: 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  border-radius: 999px;
+}
+
+.live-harness-dismiss:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Tactile Press Feedback */
+.btn:active:not(:disabled),
+.btn-term:active:not(:disabled),
+.new-chat-btn:active:not(:disabled),
+.header-pill-btn:active:not(:disabled),
+.header-icon-btn:active:not(:disabled),
+.starter-chip:active:not(:disabled),
+.composer-send-btn:active:not(:disabled),
+.composer-plus-btn:active:not(:disabled),
+.composer-menu-trigger:active:not(:disabled),
+.composer-menu-option:active:not(:disabled),
+.composer-menu-footer-btn:active:not(:disabled),
+.surface-item:active:not(:disabled),
+.palette-item:active:not(:disabled),
+.mention-item:active:not(:disabled),
+.slash-item:active:not(:disabled),
+.slash-refresh-btn:active:not(:disabled),
+.project-row:active,
+.session-item:active,
+.subtab:active:not(:disabled),
+.jump-to-latest-btn:active:not(:disabled),
+.btn-icon:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .spin,
+  .rachis-line.streaming::after {
+    animation: none !important;
+  }
+  .composer-menu-popover,
+  .slash-popover,
+  .slash-result-card {
+    animation: none !important;
+  }
+  .btn:active:not(:disabled),
+  .btn-term:active:not(:disabled),
+  .new-chat-btn:active:not(:disabled),
+  .header-pill-btn:active:not(:disabled),
+  .header-icon-btn:active:not(:disabled),
+  .starter-chip:active:not(:disabled),
+  .composer-send-btn:active:not(:disabled),
+  .composer-plus-btn:active:not(:disabled),
+  .composer-menu-trigger:active:not(:disabled),
+  .composer-menu-option:active:not(:disabled),
+  .composer-menu-footer-btn:active:not(:disabled),
+  .surface-item:active:not(:disabled),
+  .palette-item:active:not(:disabled),
+  .mention-item:active:not(:disabled),
+  .slash-item:active:not(:disabled),
+  .slash-refresh-btn:active:not(:disabled),
+  .project-row:active,
+  .session-item:active,
+  .subtab:active:not(:disabled),
+  .jump-to-latest-btn:active:not(:disabled),
+  .btn-icon:active:not(:disabled) {
+    transform: none !important;
+  }
+}

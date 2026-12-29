@@ -132,13 +132,13 @@
     "model/client.py": 28,
     "model/dialect.py": 7,
     "model/endpoint.py": 2,
-    "model/pool.py": 24,
+    "model/pool.py": 23,
     "model/providers/__init__.py": 1,
     "model/providers/anthropic.py": 59,
     "model/providers/base.py": 14,
     "model/providers/codex.py": 39,
     "model/providers/gemini.py": 34,
-    "model/sampling.py": 7,
+    "model/sampling.py": 5,
     "model/structured.py": 20,
     "permission/checkpoint.py": 4,
     "permission/engine.py": 41,
@@ -363,14 +363,13 @@
   },
   "oversized_modules": {
     "cli/commands/session_cmd.py": 1819,
-    "cli/panels/model.py": 1523,
+    "cli/panels/model.py": 1519,
     "cli/panels/panel.py": 1816,
     "cli/screen/fullscreen.py": 1884,
-    "context/compact.py": 1647,
-    "context/memory/extract.py": 1507,
-    "context/memory/store.py": 2174,
+    "context/compact.py": 1641,
+    "context/memory/store.py": 2149,
     "context/session.py": 1561,
-    "model/pool.py": 2078,
+    "model/pool.py": 2076,
     "permission/engine.py": 1817,
     "utils/attachments.py": 1580
   },
@@ -383,8 +382,7 @@
     "web/manager.py": 32
   },
   "web_oversized_files": {
-    "components/ModelsSettingsPanel.tsx": 807,
-    "markdown/parser.ts": 1086
+    "components/ModelsSettingsPanel.tsx": 807
   },
   "mypy_cli_errors": {
     "cli/acp.py": 3,

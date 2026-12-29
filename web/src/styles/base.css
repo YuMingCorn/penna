@@ -1,0 +1,137 @@
+/* Penna Web Studio — Calm Obsidian Shell, AGY Proportions & Unified Panel System */
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+html,
+body,
+#root {
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: rgba(251, 146, 60, 0.28);
+  color: var(--text-primary);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+.md-body a:focus-visible,
+.project-row:focus-visible,
+.session-item:focus-visible,
+.tree-row:focus-visible,
+[tabindex]:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+summary:focus-visible,
+.md-body a:focus-visible,
+.project-row:focus-visible,
+.session-item:focus-visible,
+.tree-row:focus-visible,
+[tabindex]:focus-visible {
+  border-radius: var(--radius-sm);
+}
+
+.palette-input:focus-visible,
+.composer-input:focus-visible {
+  outline: none;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* ==================== Signature 2px Rachis Progress Line ==================== */
+@keyframes rachisFlow {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0%, 0, 0);
+  }
+}
+
+.rachis-line {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  background: transparent;
+  flex-shrink: 0;
+  overflow: hidden;
+  contain: strict;
+}
+
+.rachis-line.streaming::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 200%;
+  background: var(--vane-gradient);
+  will-change: transform;
+  animation: rachisFlow 2.2s linear infinite;
+}
+
+/* ==================== Pixel-Art Quill Emblem ==================== */
+.pixel-quill {
+  display: block;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+
+.penna-wordmark {
+  font-family: var(--font-sans);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+

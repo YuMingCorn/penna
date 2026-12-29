@@ -1,0 +1,323 @@
+/* ==================== Markdown & Virtualized Code/Diff Blocks ==================== */
+.md-body {
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text-primary);
+}
+
+.md-body p {
+  margin: 0 0 11px;
+  text-wrap: pretty;
+}
+
+.md-body p:last-child {
+  margin-bottom: 0;
+}
+
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  margin: 16px 0 8px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  scroll-margin-top: 16px;
+  text-wrap: balance;
+}
+
+.md-body h1 {
+  font-size: 1.38em;
+  margin-top: 18px;
+}
+
+.md-body h2 {
+  font-size: 1.2em;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+}
+
+.md-body h3 {
+  font-size: 1.08em;
+}
+
+.md-body h4 {
+  font-size: 1em;
+}
+
+.md-body h5 {
+  font-size: 0.94em;
+}
+
+.md-body h6 {
+  font-size: 0.88em;
+  color: var(--text-secondary);
+}
+
+.md-body blockquote {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 2.5px solid var(--accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.md-body blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.md-body hr {
+  border: none;
+  border-top: 1px solid var(--border-strong);
+  margin: 14px 0;
+}
+
+.md-body ul,
+.md-body ol {
+  margin: 0 0 11px;
+  padding-left: 22px;
+}
+
+.md-body ul ul,
+.md-body ul ol,
+.md-body ol ul,
+.md-body ol ol {
+  margin: 4px 0 4px;
+}
+
+.md-body li {
+  margin: 3px 0;
+  text-wrap: pretty;
+}
+
+.md-task-list {
+  list-style: none;
+  padding-left: 4px;
+}
+
+.md-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.md-task-box {
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  margin-top: 4px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.md-task-box.checked {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--emerald);
+}
+
+.md-body del {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.md-table-wrap {
+  overflow-x: auto;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.md-table-wrap th,
+.md-table-wrap td {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  text-align: left;
+}
+
+.md-table-wrap th:last-child,
+.md-table-wrap td:last-child {
+  border-right: none;
+}
+
+.md-table-wrap tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table-wrap th {
+  background: var(--bg-panel);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.md-table-wrap tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.tok-kw {
+  color: var(--syn-kw);
+}
+
+.tok-str {
+  color: var(--syn-str);
+}
+
+.tok-num {
+  color: var(--syn-num);
+}
+
+.tok-com {
+  color: var(--syn-com);
+  font-style: italic;
+}
+
+.tok-fn {
+  color: var(--syn-fn);
+}
+
+.tok-type {
+  color: var(--syn-type);
+}
+
+.tok-op {
+  color: var(--syn-op);
+}
+
+.tok-punc {
+  color: var(--syn-punc);
+}
+
+.tok-prop {
+  color: var(--syn-prop);
+}
+
+.tok-tag {
+  color: var(--syn-tag);
+}
+
+.tok-attr {
+  color: var(--syn-attr);
+}
+
+.md-body code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--accent-text);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.md-body a {
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+.md-body a:hover {
+  text-decoration: underline;
+}
+
+.code-block-wrap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #0d0c0b;
+  overflow: hidden;
+  margin: 10px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.spine-detail .code-block-wrap,
+.approval-dock .code-block-wrap {
+  margin: 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  border-radius: 0;
+}
+
+.approval-dock .code-block-wrap {
+  border: 1px solid var(--border);
+  border-radius: max(0px, calc(var(--outer-r) - var(--pad)));
+  margin: 8px 0;
+}
+
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.vblock-scroll {
+  overflow: auto;
+  position: relative;
+}
+
+.vblock-line {
+  display: flex;
+  padding: 0 10px 0 0;
+  white-space: pre;
+  line-height: 20px;
+  color: var(--text-primary);
+}
+
+.vblock-ln {
+  display: inline-block;
+  min-width: 40px;
+  padding: 0 8px;
+  margin-right: 8px;
+  text-align: right;
+  color: var(--text-muted);
+  border-right: 1px solid var(--border);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.vblock-line.diff-add {
+  background: var(--diff-add-bg);
+  color: var(--text-primary);
+}
+
+.vblock-line.diff-add .vblock-ln {
+  color: var(--diff-add);
+}
+
+.vblock-line.diff-del {
+  background: var(--diff-del-bg);
+  color: var(--text-secondary);
+}
+
+.vblock-line.diff-del .vblock-ln {
+  color: var(--diff-del);
+}
+
+.vblock-line.diff-hunk {
+  background: var(--bg-panel);
+  color: var(--accent-text);
+}
+

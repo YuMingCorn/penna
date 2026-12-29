@@ -1,0 +1,263 @@
+/* ==================== AGY-Style Floating Two-Tier Composer Dock ==================== */
+.bottom-wrap {
+  background: linear-gradient(180deg, rgba(9, 8, 8, 0) 0%, var(--bg-canvas) 24%);
+  padding: 6px 20px 18px;
+  flex-shrink: 0;
+}
+
+.bottom-inner {
+  width: 100%;
+  max-width: min(100%, 1000px);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.approval-dock {
+  --outer-r: 15px;
+  --pad: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: var(--outer-r);
+  background: var(--bg-panel);
+  padding: var(--pad) 14px;
+  box-shadow: var(--shadow-composer);
+  transform-origin: bottom center;
+  animation: penna-enter-scale var(--dur-enter) var(--ease-out);
+}
+
+.approval-dock.destructive {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.approval-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.approval-tool {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.approval-reason {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 6px;
+  text-wrap: pretty;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.question-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.question-card {
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  padding: 10px 12px;
+  border-radius: max(0px, calc(var(--outer-r, 15px) - var(--pad, 10px)));
+}
+
+.question-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+/* Two-Tier Floating Composer Shell */
+.composer-shell {
+  --outer-r: var(--radius-xl);
+  --pad: 5px;
+  background: #12100f;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--outer-r);
+  padding: var(--pad);
+  box-shadow: var(--shadow-composer);
+  transition: border-color 150ms var(--ease-out);
+}
+
+.composer-shell:focus-within {
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.composer-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 7px;
+  gap: 10px;
+}
+
+.composer-context-left,
+.composer-context-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.composer-project-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.composer-project-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.composer-usage {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.composer-card {
+  position: relative;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: max(0px, calc(var(--outer-r) - var(--pad)));
+  overflow: visible;
+  transition: border-color 150ms var(--ease-out);
+}
+
+.composer-card .rachis-line {
+  border-radius: max(0px, calc(var(--outer-r) - var(--pad))) max(0px, calc(var(--outer-r) - var(--pad))) 0 0;
+}
+
+.composer-card:focus-within {
+  border-color: rgba(251, 146, 60, 0.35);
+}
+
+.composer-body {
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.composer-input {
+  width: 100%;
+  min-height: 28px;
+  max-height: 180px;
+  resize: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.composer-input:focus-visible {
+  outline: none;
+}
+
+.composer-input::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-toolbar-left,
+.composer-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-plus-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.composer-plus-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Circular High-Contrast Send / Stop Button */
+.composer-send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: none;
+  background: var(--text-primary);
+  color: #090808;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform var(--dur-press) var(--ease-out), background-color 120ms var(--ease-out),
+    opacity 120ms var(--ease-out);
+}
+
+.composer-send-btn:hover:not(:disabled) {
+  background: #ffffff;
+  transform: scale(1.04);
+}
+
+.composer-send-btn:disabled {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.composer-send-btn.stop {
+  background: var(--rose-soft);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: var(--rose);
+}
+
+.composer-send-btn.stop:hover {
+  background: rgba(248, 113, 113, 0.24);
+}
+
