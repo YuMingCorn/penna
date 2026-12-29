@@ -114,6 +114,7 @@ jobs:
           PENNA_HOME="$PWD/smoke_home" "$BIN" config list >/dev/null
           PENNA_HOME="$PWD/smoke_home" "$BIN" trace --help >/dev/null
           PENNA_HOME="$PWD/smoke_home" "$BIN" acp --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" update --help >/dev/null
           PENNA_HOME="$PWD/smoke_home" "$BIN" skills >/dev/null
           PENNA_HOME="$PWD/smoke_home" "$BIN" plugin list >/dev/null
           shopt -s nullglob

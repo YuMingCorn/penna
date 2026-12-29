@@ -43,6 +43,7 @@ from penna.web.projection import (
     cap_payload_text,
     is_display_subagent_row,
     match_checkpoint_for_turn,
+    project_artifact_event,
     project_messages_for_web,
     serialize_agent_row,
     serialize_timeline_item,
@@ -896,6 +897,14 @@ def broadcast_runtime_event(
             },
             droppable=False,
         )
+    elif isinstance(event, (ev.ArtifactWritten, ev.ArtifactUpdated)):
+        frame_type, frame_payload = project_artifact_event(
+            managed.agent.scope.session,
+            managed.project_id,
+            managed.session_id,
+            event,
+        )
+        hub.broadcast(frame_type, frame_payload, droppable=False)
     elif isinstance(event, ev.SidecarWaiting):
         hub.broadcast(
             "sidecar_status",

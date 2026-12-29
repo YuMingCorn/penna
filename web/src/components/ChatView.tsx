@@ -1,9 +1,10 @@
 /** AGY-proportioned Chat View with vertically centered calm welcome stage, structured tool-call spine, docked Approval Bar, and floating two-tier composer. */
 
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import { ArrowDown, FolderOpen, Loader2, Trash2, Upload, X } from "lucide-react";
+import { ArrowDown, FolderOpen, Layers, Loader2, Upload } from "lucide-react";
 import type { PendingAttachment, SessionLedgerEntry } from "../state/ledger";
 import type {
+  ArtifactSummary,
   PendingApproval,
   PendingQuestion,
   PermissionMode,
@@ -15,7 +16,9 @@ import type {
   WebAttachment,
 } from "../types";
 import { ApprovalBar } from "./chat/ApprovalBar";
+import { ArtifactDrawer, countPendingArtifactReviews } from "./chat/ArtifactDrawer";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { QueueStrip } from "./chat/QueueStrip";
 import {
   CompactionBoundaryDivider,
   LiveHarnessActivityStrip,
@@ -45,6 +48,8 @@ export interface DraftOverride {
 export interface ChatViewHandle {
   openModeMenu: () => void;
   openModelMenu: () => void;
+  toggleArtifactsDrawer: () => void;
+  openArtifactsDrawer: (artifactId?: string) => void;
 }
 
 export const CLIENT_SLASH_COMMANDS = new Set([
@@ -58,6 +63,8 @@ export const CLIENT_SLASH_COMMANDS = new Set([
   "/subagents",
   "/memory",
   "/plugins",
+  "/artifact",
+  "/artifacts",
   "/trust",
   "/help",
 ]);
@@ -98,6 +105,10 @@ export interface ChatViewProps {
   onOpenPalette: () => void;
   onOpenTrustModal?: () => void;
   onSelectTab: (tab: ViewTab) => void;
+  onArtifactChanged?: (artifact: ArtifactSummary) => void;
+  onArtifactDeleted?: (deletedId: string) => void;
+  onArtifactsSynced?: (artifacts: ArtifactSummary[]) => void;
+  onNotify?: (text: string, isError?: boolean) => void;
   onDecideApproval: (
     requestId: string,
     action: "allow_once" | "allow_always" | "deny",
@@ -176,6 +187,10 @@ export const ChatView = React.memo(
         onOpenPalette,
         onOpenTrustModal,
         onSelectTab,
+        onArtifactChanged,
+        onArtifactDeleted,
+        onArtifactsSynced,
+        onNotify,
         onDecideApproval,
         onAnswerQuestion,
       },
@@ -185,6 +200,13 @@ export const ChatView = React.memo(
       const slashCardRef = useRef<HTMLDivElement | null>(null);
       const prevSlashRef = useRef<SlashResultCardData | null>(null);
       const composerRef = useRef<ChatComposerHandle | null>(null);
+      const [artifactDrawerOpen, setArtifactDrawerOpen] = useState(false);
+      const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+
+      const handleOpenArtifact = useCallback((artifactId?: string) => {
+        if (artifactId) setSelectedArtifactId(artifactId);
+        setArtifactDrawerOpen(true);
+      }, []);
 
       useImperativeHandle(
         ref,
@@ -195,8 +217,14 @@ export const ChatView = React.memo(
           openModelMenu() {
             composerRef.current?.openModelMenu();
           },
+          toggleArtifactsDrawer() {
+            setArtifactDrawerOpen((v) => !v);
+          },
+          openArtifactsDrawer(artifactId?: string) {
+            handleOpenArtifact(artifactId);
+          },
         }),
-        []
+        [handleOpenArtifact]
       );
 
       const dragDepthRef = useRef(0);
@@ -493,6 +521,27 @@ export const ChatView = React.memo(
             onOpenTrustModal={onOpenTrustModal}
           />
 
+          <div className="chat-workspace-split">
+            <div className="chat-workspace-main">
+              <div className="chat-artifact-header">
+                <button
+                  type="button"
+                  className={`artifact-toggle-btn${artifactDrawerOpen ? " active" : ""}`}
+                  onClick={() => setArtifactDrawerOpen((v) => !v)}
+                  aria-expanded={artifactDrawerOpen}
+                  title="切換產出預覽面板 (/artifacts)"
+                >
+                  <Layers size={13} aria-hidden="true" />
+                  <span>Artifacts</span>
+                  <span className="artifact-count-pill">{entry.artifacts.length}</span>
+                  {countPendingArtifactReviews(entry.artifacts) > 0 && (
+                    <span className="artifact-pending-badge">
+                      {countPendingArtifactReviews(entry.artifacts)}
+                    </span>
+                  )}
+                </button>
+              </div>
+
           {/* Main Transcript or Vertically Centered AGY Welcome Stage */}
           <div className="chat-scroll-host">
             <div className="chat-scroll" ref={scrollRef}>
@@ -531,6 +580,7 @@ export const ChatView = React.memo(
                   modelNode={entry.modelNode}
                   pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   onOpenLightbox={setLightboxItem}
+                  onOpenArtifact={handleOpenArtifact}
                 />
 
                 {entry.liveCompaction && (
@@ -673,79 +723,11 @@ export const ChatView = React.memo(
                 onAnswerQuestion={onAnswerQuestion}
               />
 
-              {entry.queuedTurns.length > 0 && (
-                <div
-                  className="queue-strip"
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                    marginBottom: 8,
-                    padding: "6px 10px",
-                    borderRadius: 10,
-                    border: "1px solid var(--border)",
-                    background: "var(--bg-elevated, var(--surface))",
-                    fontSize: 12,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      color: "var(--text-muted)",
-                    }}
-                  >
-                    <span>已排隊 {entry.queuedTurns.length} 則訊息（回合結束後依序送出）</span>
-                    {onClearQueue && entry.queuedTurns.length > 1 && (
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ padding: "1px 6px", fontSize: 11 }}
-                        onClick={onClearQueue}
-                      >
-                        <Trash2 size={11} /> 清空
-                      </button>
-                    )}
-                  </div>
-                  {entry.queuedTurns.map((q) => (
-                    <div
-                      key={q.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "3px 6px",
-                        borderRadius: 6,
-                        background: "var(--bg-subtle, rgba(128,128,128,0.08))",
-                      }}
-                    >
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {q.prompt || `(${q.attachments.length} 個附件)`}
-                      </span>
-                      {onRemoveQueuedTurn && (
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: "1px 4px", minWidth: 0 }}
-                          title="取消排隊"
-                          aria-label="取消排隊"
-                          onClick={() => onRemoveQueuedTurn(q.id)}
-                        >
-                          <X size={11} />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
+              <QueueStrip
+                queuedTurns={entry.queuedTurns}
+                onRemoveQueuedTurn={onRemoveQueuedTurn}
+                onClearQueue={onClearQueue}
+              />
 
               <ChatComposer
                 ref={composerRef}
@@ -779,6 +761,22 @@ export const ChatView = React.memo(
                 onSelectTab={onSelectTab}
               />
             </div>
+          </div>
+            </div>
+
+            <ArtifactDrawer
+              open={artifactDrawerOpen}
+              projectId={entry.projectId || project?.id || ""}
+              sessionId={entry.sessionId}
+              artifacts={entry.artifacts}
+              selectedId={selectedArtifactId}
+              onSelectArtifact={setSelectedArtifactId}
+              onClose={() => setArtifactDrawerOpen(false)}
+              onArtifactChanged={onArtifactChanged}
+              onArtifactDeleted={onArtifactDeleted}
+              onArtifactsSynced={onArtifactsSynced}
+              onNotify={onNotify}
+            />
           </div>
 
           {lightboxItem && (

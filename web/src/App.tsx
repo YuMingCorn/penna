@@ -127,6 +127,9 @@ export const App: React.FC = () => {
     handleStop,
     handleDecideApproval,
     handleAnswerQuestion,
+    handleArtifactChanged,
+    handleArtifactDeleted,
+    handleArtifactsSynced,
     restoreRewoundDraft,
   } = session;
 
@@ -451,6 +454,10 @@ export const App: React.FC = () => {
                 activeProject ? () => setTrustModalProjectId(activeProject.id) : undefined
               }
               onSelectTab={setActiveTab}
+              onArtifactChanged={handleArtifactChanged}
+              onArtifactDeleted={handleArtifactDeleted}
+              onArtifactsSynced={handleArtifactsSynced}
+              onNotify={notify}
               onDecideApproval={handleDecideApproval}
               onAnswerQuestion={handleAnswerQuestion}
             />

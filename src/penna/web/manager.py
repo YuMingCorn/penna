@@ -84,6 +84,7 @@ from penna.web.projection import (
     cap_payload_text,
     first_user_preview,
     is_display_subagent_row,
+    list_session_artifacts_payload,
     project_messages_for_web,
     serialize_active_memory_activities,
     serialize_agent_row,
@@ -974,6 +975,7 @@ class SessionManager(SessionTurnMixin):
         rows = [serialize_agent_row(r) for r in all_rows if is_display_subagent_row(r)]
         mem_activities = serialize_active_memory_activities(all_rows)
         pool = managed.agent.services.model_pool
+        artifacts_payload, pending_artifact_reviews = list_session_artifacts_payload(session)
         return {
             "projectId": project_id,
             "sessionId": session_id,
@@ -995,6 +997,8 @@ class SessionManager(SessionTurnMixin):
             ),
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
+            "artifacts": artifacts_payload,
+            "pendingArtifactReviews": pending_artifact_reviews,
             "subagents": rows,
             "memoryActivities": mem_activities,
             "queuedTurns": [serialize_queued_turn(q) for q in managed.queued_turns],

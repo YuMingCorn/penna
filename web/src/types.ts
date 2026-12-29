@@ -230,9 +230,11 @@ export interface WebMessage {
   slotId: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
-  eventKind?: "compaction" | "memory";
+  /** Inline harness event kind for system messages. */
+  eventKind?: "compaction" | "memory" | "artifact";
   memoryEvents?: MemoryLifecycleEvent[];
   compactionBoundary?: CompactionEventData;
+  artifactEvent?: ArtifactEventData;
   statusNotice?: "interrupted" | "error" | "crashed";
   skills?: LoadedSkillRef[];
   attachments?: WebAttachment[];
@@ -372,6 +374,66 @@ export interface SessionTaskInfo {
   updatedAt: string;
 }
 
+export type ArtifactReviewState =
+  | "none"
+  | "pending_review"
+  | "approved"
+  | "changes_requested";
+
+export interface ArtifactSummary {
+  id: string;
+  title: string;
+  kind: string;
+  format: string;
+  ext: string;
+  filename: string;
+  summary: string;
+  version: number;
+  sha256: string;
+  sizeBytes: number;
+  reviewState: ArtifactReviewState;
+  reviewNote: string;
+  createdAt: string;
+  updatedAt: string;
+  historyVersions: number[];
+}
+
+export interface ArtifactDetailResponse {
+  artifact: ArtifactSummary;
+  version: number;
+  content: string | null;
+  isBinary: boolean;
+  previewUrl: string;
+  readOnly: boolean;
+}
+
+export interface ArtifactListResponse {
+  artifacts: ArtifactSummary[];
+  pendingReviewCount: number;
+  readOnly: boolean;
+}
+
+export interface ArtifactReviewResponse {
+  artifact: ArtifactSummary;
+  pendingReviewCount: number;
+  feedbackQueued: boolean;
+}
+
+export interface ArtifactExportResponse {
+  artifact: ArtifactSummary;
+  exportPath: string;
+}
+
+export interface ArtifactDeleteResponse {
+  deletedId: string;
+  pendingReviewCount: number;
+}
+
+export interface ArtifactEventData {
+  artifact: ArtifactSummary;
+  created: boolean;
+}
+
 export interface SessionDetailPayload {
   projectId: string;
   sessionId: string;
@@ -387,6 +449,8 @@ export interface SessionDetailPayload {
   subagents: SubagentRow[];
   memoryActivities?: MemoryActivityItem[];
   queuedTurns?: QueuedTurn[];
+  artifacts?: ArtifactSummary[];
+  pendingArtifactReviews?: number;
   usage: UsageInfo;
 }
 
@@ -596,6 +660,28 @@ export interface RunningSnapshotPayload {
   subagentsBySession: Record<string, SubagentRow[]>;
   memoryActivitiesBySession?: Record<string, MemoryActivityItem[]>;
   queuedTurnsBySession?: Record<string, QueuedTurn[]>;
+}
+
+export interface ArtifactWrittenWsFrame {
+  type: "artifact_written";
+  projectId: string;
+  sessionId: string;
+  artifact: ArtifactSummary;
+  created: boolean;
+  pendingReviewCount: number;
+}
+
+export interface ArtifactUpdatedWsFrame {
+  type: "artifact_updated";
+  projectId: string;
+  sessionId: string;
+  artifactId: string;
+  action: "review_changed" | "deleted" | "exported";
+  artifact: ArtifactSummary | null;
+  reviewState: ArtifactReviewState;
+  reviewNote: string;
+  exportPath: string;
+  pendingReviewCount: number;
 }
 
 export interface WsFrame {

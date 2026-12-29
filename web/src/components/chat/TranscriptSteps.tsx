@@ -18,6 +18,7 @@ import {
   groupTranscriptSteps,
   type SpineEntry,
 } from "./ExplorationGroup";
+import { ArtifactCard } from "./ArtifactCard";
 import { CompactionBoundaryDivider, MemoryEventPill } from "./HarnessEventPills";
 import { MessageAttachments } from "./TranscriptParts";
 
@@ -521,7 +522,8 @@ export const TranscriptHistory: React.FC<{
   modelNode: string;
   pendingApprovalToolCallIds?: ReadonlySet<string>;
   onOpenLightbox: (att: WebAttachment) => void;
-}> = React.memo(({ messages, modelNode, pendingApprovalToolCallIds, onOpenLightbox }) => {
+  onOpenArtifact?: (artifactId: string) => void;
+}> = React.memo(({ messages, modelNode, pendingApprovalToolCallIds, onOpenLightbox, onOpenArtifact }) => {
   const blocks = useMemo(() => groupMessages(messages), [messages]);
   return (
     <>
@@ -530,7 +532,8 @@ export const TranscriptHistory: React.FC<{
           const msg = block.msg;
           const hasBoundary = Boolean(msg.compactionBoundary);
           const hasMem = Boolean(msg.memoryEvents && msg.memoryEvents.length > 0);
-          if (!hasBoundary && !hasMem) return null;
+          const hasArtifact = Boolean(msg.artifactEvent);
+          if (!hasBoundary && !hasMem && !hasArtifact) return null;
           return (
             <div key={msg.slotId} className="harness-system-event">
               {msg.compactionBoundary && (
@@ -545,6 +548,13 @@ export const TranscriptHistory: React.FC<{
                     />
                   ))}
                 </div>
+              )}
+              {msg.artifactEvent && (
+                <ArtifactCard
+                  artifact={msg.artifactEvent.artifact}
+                  created={msg.artifactEvent.created}
+                  onOpenArtifact={onOpenArtifact}
+                />
               )}
             </div>
           );

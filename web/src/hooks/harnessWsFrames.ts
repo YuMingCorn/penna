@@ -1,12 +1,20 @@
-/** Pure WebSocket frame reducers for memory lifecycle, compaction, and sidecar status events. */
+/** Pure WebSocket frame reducers for memory lifecycle, compaction, sidecar status, and artifact events. */
 
-import type { SessionLedgerEntry } from "../state/ledger";
+import {
+  nextFenceTimestamp,
+  removeLedgerArtifact,
+  upsertLedgerArtifact,
+  type SessionLedgerEntry,
+} from "../state/ledger";
 import type {
+  ArtifactReviewState,
+  ArtifactSummary,
   CompactionEventData,
   MemoryActivityItem,
   MemoryLifecycleEvent,
   MemoryRecallEntry,
   SidecarStatusData,
+  WebMessage,
   WsFrame,
 } from "../types";
 
@@ -18,7 +26,24 @@ export const HARNESS_WS_FRAME_TYPES = new Set([
   "compaction_started",
   "compaction_done",
   "sidecar_status",
+  "artifact_written",
+  "artifact_updated",
 ]);
+
+function isArtifactSummary(value: unknown): value is ArtifactSummary {
+  if (typeof value !== "object" || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return typeof rec.id === "string" && rec.id.length > 0 && typeof rec.version === "number";
+}
+
+function isArtifactReviewState(value: unknown): value is ArtifactReviewState {
+  return (
+    value === "none" ||
+    value === "pending_review" ||
+    value === "approved" ||
+    value === "changes_requested"
+  );
+}
 
 function appendMemoryEvent(
   cur: SessionLedgerEntry,
@@ -178,6 +203,86 @@ export function applyHarnessWsFrame(
       updatedAt: Date.now(),
     };
     return { ...cur, sidecarStatus: sidecar };
+  }
+
+  if (type === "artifact_written") {
+    if (!isArtifactSummary(frame.artifact)) return cur;
+    const artifact = frame.artifact;
+    const created = Boolean(frame.created);
+    const updated = upsertLedgerArtifact(cur, artifact);
+    const slotId = `${sid}:artifact:${artifact.id}:v${artifact.version}`;
+    const eventMsg: WebMessage = {
+      slotId,
+      role: "system",
+      eventKind: "artifact",
+      content: "",
+      artifactEvent: { artifact, created },
+    };
+    const existingIdx = updated.ephemeralEvents.findIndex((m) => m.slotId === slotId);
+    const ephemeralEvents =
+      existingIdx >= 0
+        ? updated.ephemeralEvents.map((m, idx) => (idx === existingIdx ? eventMsg : m))
+        : [...updated.ephemeralEvents, eventMsg];
+    return {
+      ...updated,
+      ephemeralEvents,
+      entryFence: Math.max(updated.entryFence, nextFenceTimestamp()),
+    };
+  }
+
+  if (type === "artifact_updated") {
+    const artifactId = String(frame.artifactId ?? "");
+    const action = String(frame.action ?? "");
+    if (!artifactId) return cur;
+    if (action === "deleted") {
+      const removed = removeLedgerArtifact(cur, artifactId);
+      const ephemeralEvents = removed.ephemeralEvents.filter(
+        (m) => m.artifactEvent?.artifact.id !== artifactId
+      );
+      if (
+        removed === cur &&
+        ephemeralEvents.length === cur.ephemeralEvents.length
+      ) {
+        return cur;
+      }
+      return {
+        ...removed,
+        ephemeralEvents,
+        entryFence: Math.max(removed.entryFence, nextFenceTimestamp()),
+      };
+    }
+    let nextArtifact: ArtifactSummary | null = isArtifactSummary(frame.artifact)
+      ? frame.artifact
+      : null;
+    if (!nextArtifact) {
+      const existing = cur.artifacts.find((a) => a.id === artifactId);
+      if (!existing) return cur;
+      nextArtifact = {
+        ...existing,
+        reviewState: isArtifactReviewState(frame.reviewState)
+          ? frame.reviewState
+          : existing.reviewState,
+        reviewNote:
+          typeof frame.reviewNote === "string" ? frame.reviewNote : existing.reviewNote,
+      };
+    }
+    const updated = upsertLedgerArtifact(cur, nextArtifact);
+    const ephemeralEvents = updated.ephemeralEvents.map((m) =>
+      m.artifactEvent && m.artifactEvent.artifact.id === nextArtifact.id
+        ? {
+            ...m,
+            artifactEvent: {
+              ...m.artifactEvent,
+              artifact: nextArtifact,
+            },
+          }
+        : m
+    );
+    return {
+      ...updated,
+      ephemeralEvents,
+      entryFence: Math.max(updated.entryFence, nextFenceTimestamp()),
+    };
   }
 
   return cur;

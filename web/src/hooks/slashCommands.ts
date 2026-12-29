@@ -167,6 +167,15 @@ export async function runSlashCommand(ctx: SlashCommandContext): Promise<void> {
     return;
   }
 
+  if (cmd === "/artifact" || cmd === "/artifacts") {
+    setActiveTab("chat");
+    window.requestAnimationFrame(() => {
+      if (trimmedArgs) chatViewRef.current?.openArtifactsDrawer(trimmedArgs);
+      else chatViewRef.current?.toggleArtifactsDrawer();
+    });
+    return;
+  }
+
   if (cmd === "/trust") {
     const proj = projects.find((p) => p.id === pid);
     if (proj) setTrustModalProjectId(proj.id);
