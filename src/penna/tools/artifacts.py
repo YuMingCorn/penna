@@ -23,15 +23,12 @@ from penna.utils import events as ev
 from penna.utils.attachments.codecs import load_image_file
 
 _WRITE_DESCRIPTION = (
-    "Create or update a versioned human-facing Artifact (plan, spec, design, report, walkthrough, "
-    "diagram, visual, data, or note) inside the active Session Bundle without polluting the workspace. "
-    "Reusing an existing id increments its version monotonically and preserves linear history. "
-    "Lead agent only; binary raster formats (png, webp, jpg) accept base64 or data URLs."
+    "Save a versioned session Artifact (plan/spec/report/visual) without touching workspace. "
+    "Reusing id bumps version; lead-only; png/webp/jpg accept base64."
 )
 _READ_DESCRIPTION = (
-    "List all versioned Artifacts in the active Session Bundle (when id is omitted) or read a target "
-    "Artifact and optional historical version. Text formats support 1-based line pagination with "
-    "offset and limit; raster image formats attach the image for inspection."
+    "List session Artifacts (omit id) or read one by id/version. "
+    "Text supports 1-based offset/limit; raster images attach directly."
 )
 
 
@@ -251,34 +248,23 @@ def artifact_tools() -> list[Tool]:
             {
                 "id": {
                     "type": "string",
-                    "description": "Stable lowercase identifier matching ^[a-z0-9][a-z0-9._-]{0,63}$ (no '..').",
+                    "description": "Lowercase id ([a-z0-9._-], <=64 chars).",
                 },
-                "title": {
-                    "type": "string",
-                    "description": "Concise human-readable title for the artifact.",
-                },
+                "title": {"type": "string"},
                 "content": {
                     "type": "string",
-                    "description": "UTF-8 content for text formats, or base64 / data URL for raster images.",
+                    "description": "UTF-8 text or base64/data URL.",
                 },
                 "kind": {
                     "type": "string",
                     "enum": list(ARTIFACT_KINDS),
-                    "description": "Artifact category (default: 'report').",
                 },
                 "format": {
                     "type": "string",
                     "enum": list(ARTIFACT_FORMATS),
-                    "description": "Static format allowlist (default: 'markdown').",
                 },
-                "summary": {
-                    "type": "string",
-                    "description": "Optional one-line summary for catalogs and lists.",
-                },
-                "request_review": {
-                    "type": "boolean",
-                    "description": "Flag this revision as pending_review without blocking (default: false).",
-                },
+                "summary": {"type": "string"},
+                "request_review": {"type": "boolean"},
             },
             ["id", "title", "content"],
         ),
@@ -296,20 +282,11 @@ def artifact_tools() -> list[Tool]:
             {
                 "id": {
                     "type": "string",
-                    "description": "Artifact id to read; omit to list all artifacts in the session.",
+                    "description": "Omit to list all.",
                 },
-                "version": {
-                    "type": "integer",
-                    "description": "Optional revision number to read instead of the latest version.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Optional 1-based starting line number for text formats.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Optional maximum number of lines to return for text formats.",
-                },
+                "version": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
             }
         ),
         run=_run_read_artifact,

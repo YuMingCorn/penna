@@ -160,8 +160,6 @@ class ArtifactPanel:
             else:
                 self.message = (ERROR, f"找不到產出物：{initial_artifact_id}")
 
-    # ---- Store & Reader Helpers ----
-
     def refresh(self) -> bool:
         """Reload Artifact records from the backing store while preserving focus when possible."""
         prev_id = self._selected_id
@@ -301,8 +299,6 @@ class ArtifactPanel:
         while len(self._wrap_cache) > _WRAP_CACHE_LIMIT:
             self._wrap_cache.popitem(last=False)
         return rows
-
-    # ---- Input & Key Handling ----
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
         """Insert single-line text (including IME commits and pastes) while in feedback/export mode."""
@@ -557,8 +553,6 @@ class ArtifactPanel:
         else:
             self.message = (ERROR, msg)
 
-    # ---- Row Actions ----
-
     def _run_action(self, rec: ArtifactRecord, action_id: str) -> None:
         if action_id == "view":
             self._enter_reader(rec)
@@ -643,8 +637,6 @@ class ArtifactPanel:
         self.strip.reset()
         self.refresh()
         self.message = (OK, f"已刪除 {deleted.id}")
-
-    # ---- Rendering ----
 
     def render(self, width: int, height: int) -> Fragments:
         """Render the active list, reader, feedback, or export view inside standard panel chrome."""

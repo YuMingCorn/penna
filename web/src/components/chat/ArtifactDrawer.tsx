@@ -153,8 +153,10 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
         setRemoteReadOnly(Boolean(res.readOnly));
         onArtifactsSynced?.(res.artifacts);
       })
-      .catch(() => {
-        // Keep current ledger list if background sync fails.
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        onNotify?.(`同步產出物清單失敗：${msg}`, true);
       });
     return () => {
       cancelled = true;

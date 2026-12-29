@@ -233,7 +233,7 @@ The single per-session container that owns a session's **Conversation History**,
 _Avoid_: Flat session files, scattered session files
 
 **Artifact**:
-A versioned, human-facing deliverable—such as a **Plan Mode** plan, design report, specification, or static visual—owned by a **Session Bundle** with optional review status, distinct from workspace source files, raw tool spills behind a **Context Pointer**, and cross-session **Memory Store** notes until explicitly exported.
+A versioned, human-facing deliverable (such as a **Plan Mode** plan, design report, specification, or static visual) owned by a **Session Bundle** with optional review status, distinct from workspace source files, raw tool spills behind a **Context Pointer**, and cross-session **Memory Store** notes until explicitly exported.
 _Avoid_: Session spill, runtime file, workspace scratch file, hosted canvas
 
 **Session Controller Lock**:

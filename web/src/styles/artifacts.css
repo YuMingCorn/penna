@@ -86,7 +86,6 @@
   font-family: var(--font-mono);
 }
 
-/* Inline transcript ArtifactCard */
 .artifact-card {
   width: 100%;
   max-width: 560px;
@@ -199,7 +198,6 @@
   color: var(--rose);
 }
 
-/* Right-side Artifact Drawer */
 .artifact-drawer {
   width: clamp(360px, 42%, 580px);
   min-width: 340px;
