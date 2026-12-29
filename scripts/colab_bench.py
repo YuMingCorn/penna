@@ -45,6 +45,7 @@ RUN_BENCH_SCRIPT = REPO_ROOT / "benchmarks" / "run_bench.py"
 DEFAULT_GATE_MANIFEST = REPO_ROOT / "benchmarks" / "manifests" / "harness_gate_v1.json"
 
 SUPPORTED_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
+SINGLE_SHAPE_GPUS: frozenset[str] = frozenset({"L4", "G4", "H100"})
 SUPPORTED_ENGINES: tuple[str, ...] = ("vllm", "llamacpp")
 SUPPORTED_PHASES: tuple[str, ...] = ("gate", "quick", "coverage", "full", "single", "serve-only")
 QUICK_TRACK_ORDER: tuple[str, ...] = ("security", "harness", "workspace", "aa", "open")
@@ -113,11 +114,11 @@ class ColabBenchConfig:
     temperature: float
     seed: int
     task_timeout: float
-    startup_timeout: int
-    identity: Path | None
-    keep_session: bool
-    reuse_session: bool
-    dry_run: bool
+    startup_timeout: int = 1200
+    identity: Path | None = None
+    keep_session: bool = False
+    reuse_session: bool = False
+    dry_run: bool = False
     record_cassette: bool = True
     include_raw_on_tool_tracks: bool = False
     keep_duplicate_axes: bool = False
@@ -256,6 +257,24 @@ def _quote_proxy_arg(value: str) -> str:
     return posix
 
 
+def effective_high_mem(gpu: str, high_mem: bool) -> bool:
+    """Return whether ``--high-mem`` should be passed for the given Colab GPU."""
+    return bool(high_mem and gpu not in SINGLE_SHAPE_GPUS)
+
+
+def build_provision_command(
+    colab_bin: str,
+    session: str,
+    gpu: str,
+    high_mem: bool,
+) -> list[str]:
+    """Build the ``colab new`` command, omitting ``--high-mem`` for single-shape GPUs."""
+    cmd = [colab_bin, "new", "-s", session, "--gpu", gpu]
+    if effective_high_mem(gpu, high_mem):
+        cmd.append("--high-mem")
+    return cmd
+
+
 def build_ssh_tunnel_command(
     *,
     ssh_bin: str,
@@ -304,8 +323,8 @@ def build_ssh_tunnel_command(
     ]
 
 
-def build_remote_server_script(config: ColabBenchConfig) -> str:
-    """Generate the self-contained Python script run on Colab to start the model server."""
+def build_remote_start_script(config: ColabBenchConfig) -> str:
+    """Generate the self-contained Python script run on Colab to start or reuse the model server."""
     if config.engine == "vllm":
         server_cmd: list[str] = [
             "vllm",
@@ -362,14 +381,20 @@ def build_remote_server_script(config: ColabBenchConfig) -> str:
         "remote_port": config.remote_port,
         "startup_timeout": config.startup_timeout,
         "server_cmd": server_cmd,
+        "min_vllm_version": "0.36.0",
+        "served_model_name": config.served_model_name,
+        "reuse_running": bool(config.reuse_session),
     }
     payload_json = json.dumps(payload, ensure_ascii=True)
-    return f"""import json
+    return f"""import importlib.metadata
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -378,8 +403,24 @@ ENGINE = CFG["engine"]
 PORT = int(CFG["remote_port"])
 TIMEOUT = int(CFG["startup_timeout"])
 SERVER_CMD = list(CFG["server_cmd"])
+MIN_VLLM_VERSION = str(CFG["min_vllm_version"])
+SERVED_MODEL_NAME = str(CFG["served_model_name"])
+REUSE_RUNNING = bool(CFG["reuse_running"])
 LOG_PATH = Path("/content/penna_eval_server.log")
 PID_PATH = Path("/content/penna_eval_server.pid")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, int, int]:
+    parts: list[int] = []
+    for token in raw.strip().split("."):
+        match = re.match(r"^(\\d+)", token.strip())
+        if match is None:
+            break
+        parts.append(int(match.group(1)))
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
 
 gpu = subprocess.run(
     ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
@@ -389,19 +430,55 @@ gpu = subprocess.run(
 )
 print("[colab-remote] GPU:", gpu.stdout.strip() if gpu.returncode == 0 else "unavailable", flush=True)
 
-if ENGINE == "vllm" and not shutil.which("vllm"):
-    print("[colab-remote] Installing vllm...", flush=True)
-    installer = ["uv", "pip", "install", "--system", "-q", "vllm"] if shutil.which("uv") else [sys.executable, "-m", "pip", "install", "-q", "vllm"]
-    subprocess.run(installer, check=True)
+engine_upgraded = False
+if ENGINE == "vllm":
+    min_ver = _parse_version_tuple(MIN_VLLM_VERSION)
+    installed_raw: str | None = None
+    try:
+        installed_raw = importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        installed_raw = None
+    has_vllm_bin = shutil.which("vllm") is not None
+    has_min_version = (
+        installed_raw is not None and _parse_version_tuple(installed_raw) >= min_ver
+    )
+    if not has_vllm_bin or not has_min_version:
+        pkg_spec = f"vllm>={{MIN_VLLM_VERSION}}"
+        print(
+            f"[colab-remote] Installing/upgrading {{pkg_spec}} (current={{installed_raw or 'missing'}})...",
+            flush=True,
+        )
+        installer = (
+            ["uv", "pip", "install", "--system", "-q", pkg_spec]
+            if shutil.which("uv")
+            else [sys.executable, "-m", "pip", "install", "-q", pkg_spec]
+        )
+        subprocess.run(installer, check=True)
+        engine_upgraded = True
 elif ENGINE == "llamacpp" and not shutil.which("llama-server"):
     raise RuntimeError("llama-server is not installed on the Colab VM. Install llama.cpp first or use --engine vllm.")
+
+if REUSE_RUNNING and not engine_upgraded:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{{PORT}}/v1/models", timeout=3) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read().decode("utf-8"))
+                ids = [item.get("id") for item in body.get("data", []) if isinstance(item, dict)]
+                if SERVED_MODEL_NAME in ids:
+                    print(
+                        f"[colab-remote] REUSING already-running server for {{SERVED_MODEL_NAME}}",
+                        flush=True,
+                    )
+                    sys.exit(0)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
 
 if PID_PATH.is_file():
     try:
         old_pid = int(PID_PATH.read_text(encoding="utf-8").strip())
         os.kill(old_pid, 15)
         time.sleep(2)
-    except Exception:
+    except (OSError, ValueError):
         pass
 
 print("[colab-remote] Launching:", " ".join(SERVER_CMD), flush=True)
@@ -429,7 +506,7 @@ while time.monotonic() < deadline:
                 ids = [item.get("id") for item in body.get("data", []) if isinstance(item, dict)]
                 print(f"[colab-remote] READY in {{elapsed}}s; models={{ids}}", flush=True)
                 sys.exit(0)
-    except Exception:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         pass
     time.sleep(3)
     elapsed += 3
@@ -439,6 +516,11 @@ while time.monotonic() < deadline:
 tail = "\\n".join(LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-50:])
 raise TimeoutError(f"Server did not become ready within {{TIMEOUT}}s. Log tail:\\n{{tail}}")
 """
+
+
+def build_remote_server_script(config: ColabBenchConfig) -> str:
+    """Backward-compatible alias for ``build_remote_start_script``."""
+    return build_remote_start_script(config)
 
 
 def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
@@ -459,6 +541,7 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
         str(config.task_timeout),
         "--metering-proxy",
         "--enforce-sampling",
+        "--export-atif",
         "--resume",
     ]
     if config.extra_bench_args:
@@ -492,12 +575,17 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
         profile: str | None = None,
         tier: int | None = None,
         axes: str = "",
+        harnesses_override: tuple[str, ...] | None = None,
     ) -> None:
         out_dir = config.results_root / label
-        track_harnesses = harnesses_for_track(
-            track,
-            config.harnesses,
-            include_raw_on_tool_tracks=config.include_raw_on_tool_tracks,
+        track_harnesses = (
+            harnesses_override
+            if harnesses_override is not None
+            else harnesses_for_track(
+                track,
+                config.harnesses,
+                include_raw_on_tool_tracks=config.include_raw_on_tool_tracks,
+            )
         )
         track_args: list[str] = ["--track", track]
         if tier is not None:
@@ -543,6 +631,13 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
                     track="harness",
                     profile="full",
                     axes=",".join(HARNESS_CORE_AXES),
+                )
+                _append_track_step(
+                    label="stage1_full_harness_compaction_stress",
+                    track="harness",
+                    profile="full",
+                    axes="compaction_retention,compaction_probes",
+                    harnesses_override=("penna_compact_stress",),
                 )
                 _append_track_step(
                     label="stage1_quick_harness_memory",
@@ -688,16 +783,19 @@ def run_colab_benchmark(config: ColabBenchConfig) -> int:
             private_key=priv_key,
             public_key=pub_key,
         )
+        use_high_mem = effective_high_mem(config.gpu, config.high_mem)
         print("=== Colab Benchmark Plan (--dry-run, 0 Compute Units spent) ===")
-        print(f"Session:      {config.session} (gpu={config.gpu}, high_mem={config.high_mem}, reuse={config.reuse_session})")
+        print(f"Session:      {config.session} (gpu={config.gpu}, high_mem={use_high_mem}, reuse={config.reuse_session})")
         print(f"Model:        {config.model} (served as: {config.served_model_name})")
         print(f"Engine:       {config.engine} (max_len={config.max_model_len}, util={config.gpu_memory_utilization}, workers={config.workers})")
         print(f"Results root: {config.results_root}")
         print(f"Auto-stop:    {not config.keep_session}")
+        if config.high_mem and not use_high_mem:
+            print(
+                f"[colab-bench] note: omitting --high-mem for single-shape GPU {config.gpu} (Colab rejects shape=hm)."
+            )
         print("\n1. Provision command:")
-        prov_cmd = [colab_bin, "new", "-s", config.session, "--gpu", config.gpu]
-        if config.high_mem:
-            prov_cmd.append("--high-mem")
+        prov_cmd = build_provision_command(colab_bin, config.session, config.gpu, config.high_mem)
         print("  ", " ".join(prov_cmd))
         print("\n2. SSH tunnel command:")
         print("  ", " ".join(tunnel_cmd))
@@ -733,22 +831,25 @@ def run_colab_benchmark(config: ColabBenchConfig) -> int:
         _print_usage(colab_bin, label="Before run")
 
         if not config.reuse_session:
-            prov_cmd = [colab_bin, "new", "-s", config.session, "--gpu", config.gpu]
-            if config.high_mem:
-                prov_cmd.append("--high-mem")
+            if config.high_mem and config.gpu in SINGLE_SHAPE_GPUS:
+                print(
+                    f"[colab-bench] note: omitting --high-mem for single-shape GPU {config.gpu} (Colab rejects shape=hm).",
+                    flush=True,
+                )
+            prov_cmd = build_provision_command(colab_bin, config.session, config.gpu, config.high_mem)
             _run_checked(prov_cmd, label="Provision Colab GPU")
             session_started = True
         else:
             session_started = True
 
-        remote_script = build_remote_server_script(config)
+        remote_script = build_remote_start_script(config)
         exec_cmd = [
             colab_bin,
             "exec",
             "-s",
             config.session,
             "--timeout",
-            str(float(max(config.startup_timeout + 120, 300))),
+            str(config.startup_timeout + 120),
         ]
         hf_token = os.environ.get(config.hf_token_env, "").strip()
         if hf_token:
@@ -851,7 +952,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, help="HuggingFace model ID (for vLLM) or remote GGUF path (for llamacpp).")
     parser.add_argument("--served-model-name", default="", help="Model alias exposed by /v1/models (defaults to --model).")
     parser.add_argument("--gpu", choices=SUPPORTED_GPUS, default="A100", help="Colab GPU accelerator (default: A100).")
-    parser.add_argument("--high-mem", action="store_true", help="Pass --high-mem to colab new.")
+    parser.add_argument(
+        "--high-mem",
+        action="store_true",
+        help="Pass --high-mem to colab new (omitted for single-shape GPUs: L4, G4, H100).",
+    )
     parser.add_argument("--session", default="penna-eval", help="Colab session name (default: penna-eval).")
     parser.add_argument("--engine", choices=SUPPORTED_ENGINES, default="vllm", help="Remote inference server engine (default: vllm).")
     parser.add_argument(
@@ -887,7 +992,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.0, help="Pinned sampling temperature (default: 0.0).")
     parser.add_argument("--seed", type=int, default=42, help="Pinned sampling seed (default: 42).")
     parser.add_argument("--task-timeout", type=float, default=300.0, help="Per-task timeout in seconds (default: 300.0).")
-    parser.add_argument("--startup-timeout", type=int, default=600, help="Remote server boot timeout in seconds (default: 600).")
+    parser.add_argument("--startup-timeout", type=int, default=1200, help="Remote server boot timeout in seconds (default: 1200).")
     parser.add_argument("--identity", type=Path, default=None, help="Optional SSH private key path for colab ssh.")
     parser.add_argument("--keep-session", action="store_true", help="Do not call colab stop on exit (use with caution).")
     parser.add_argument("--reuse-session", action="store_true", help="Reuse an already-provisioned Colab session instead of colab new.")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import subprocess
@@ -25,6 +26,57 @@ REFACTORBENCH_AXIS = "open_refactorbench"
 
 _CANITEDIT_CAPS: Mapping[str, int] = {"smoke": 4, "quick": 20, "full": 105}
 _REFACTORBENCH_CAPS: Mapping[str, int] = {"smoke": 3, "quick": 15, "full": 100}
+_CANITEDIT_LOCAL_MODULES: frozenset[str] = frozenset({"__future__", "solution"})
+
+
+def _extract_top_level_imports(source: str) -> set[str]:
+    """Extract non-relative top-level imported module names from a Python snippet."""
+    if not source.strip():
+        return set()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0].strip()
+                if top and top not in _CANITEDIT_LOCAL_MODULES:
+                    modules.add(top)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0].strip()
+                if top and top not in _CANITEDIT_LOCAL_MODULES:
+                    modules.add(top)
+    return modules
+
+
+def _is_module_installed(mod: str, cache: dict[str, bool]) -> bool:
+    cached = cache.get(mod)
+    if cached is not None:
+        return cached
+    if mod in sys.builtin_module_names:
+        cache[mod] = True
+        return True
+    try:
+        found = importlib.util.find_spec(mod) is not None
+    except (ModuleNotFoundError, ValueError):
+        found = False
+    cache[mod] = found
+    return found
+
+
+def _missing_canitedit_imports(
+    row: Mapping[str, object],
+    spec_cache: dict[str, bool],
+) -> list[str]:
+    imports: set[str] = set()
+    for field_name in ("before", "after", "tests"):
+        raw = row.get(field_name)
+        if isinstance(raw, str) and raw.strip():
+            imports.update(_extract_top_level_imports(raw))
+    return [mod for mod in sorted(imports) if not _is_module_installed(mod, spec_cache)]
 
 
 def _read_jsonl(path: Path) -> list[dict[str, object]]:
@@ -156,8 +208,46 @@ def load_canitedit_tasks(
             }
         ]
     rows = _read_jsonl(data_path)
-    tasks = [_make_canitedit_task(row, idx) for idx, row in enumerate(rows[:cap])]
-    return tasks, []
+    spec_cache: dict[str, bool] = {}
+    runnable_rows: list[tuple[int, dict[str, object]]] = []
+    skipped_tasks: list[dict[str, object]] = []
+    all_missing_modules: set[str] = set()
+
+    for idx, row in enumerate(rows):
+        missing_mods = _missing_canitedit_imports(row, spec_cache)
+        if missing_mods:
+            rid = str(row.get("id") or f"item_{idx:03d}")
+            skipped_tasks.append(
+                {
+                    "task_id": f"open_canitedit_{rid}",
+                    "missing_modules": missing_mods,
+                }
+            )
+            all_missing_modules.update(missing_mods)
+        else:
+            runnable_rows.append((idx, row))
+
+    tasks = [_make_canitedit_task(row, orig_idx) for orig_idx, row in runnable_rows[:cap]]
+    skipped: list[dict[str, object]] = []
+    if skipped_tasks:
+        sorted_mods = sorted(all_missing_modules)
+        skipped_ids = [str(item["task_id"]) for item in skipped_tasks]
+        skipped.append(
+            {
+                "dataset": "canitedit",
+                "axis": CANITEDIT_AXIS,
+                "reason": (
+                    f"skipped {len(skipped_tasks)} task(s) requiring uninstalled packages "
+                    f"({', '.join(sorted_mods)}): {', '.join(skipped_ids)}"
+                ),
+                "requested_count": cap,
+                "available_count": len(runnable_rows),
+                "skipped_count": len(skipped_tasks),
+                "missing_modules": sorted_mods,
+                "skipped_tasks": skipped_tasks,
+            }
+        )
+    return tasks, skipped
 
 
 def _extract_ast_symbols(py_path: Path) -> set[str]:

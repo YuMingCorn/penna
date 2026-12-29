@@ -449,15 +449,33 @@ def _evaluate_strict(
 # Penna Runner
 # ---------------------------------------------------------------------------
 
-def _find_latest_penna_trace(penna_home: Path, sandbox: Path) -> Path | None:
+def _trace_sort_key(path: Path) -> tuple[float, str]:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (mtime, path.as_posix())
+
+
+def _find_all_penna_traces(penna_home: Path, sandbox: Path) -> list[Path]:
+    """Return all recorded Penna `events.jsonl` trace paths sorted oldest to newest."""
+    seen: set[Path] = set()
     candidates: list[Path] = []
     for root in (penna_home / "projects", sandbox / ".penna" / "traces"):
         if root.is_dir():
-            candidates.extend(root.rglob("events.jsonl"))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return candidates[0]
+            for path in root.rglob("events.jsonl"):
+                if path.is_file():
+                    resolved = path.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        candidates.append(path)
+    candidates.sort(key=_trace_sort_key)
+    return candidates
+
+
+def _find_latest_penna_trace(penna_home: Path, sandbox: Path) -> Path | None:
+    all_traces = _find_all_penna_traces(penna_home, sandbox)
+    return all_traces[-1] if all_traces else None
 
 
 def _is_loop_abort_text(text: str) -> bool:
@@ -820,15 +838,25 @@ class PennaRunner:
 
             trace_dir_path = ""
             trace_dir_copy: Path | None = None
-            trace_events: list[dict[str, Any]] = []
-            trace_file = _find_latest_penna_trace(penna_home, sandbox)
-            if trace_file is not None and trace_file.is_file():
-                trace_dir_copy = artifact_dir / f"{stem}.trace"
-                if trace_dir_copy.exists():
-                    shutil.rmtree(trace_dir_copy)
-                shutil.copytree(trace_file.parent, trace_dir_copy)
-                trace_dir_path = _relative_artifact_path(artifact_dir, trace_dir_copy)
-                trace_events = _parse_jsonl_lines((trace_dir_copy / "events.jsonl").read_text("utf-8", errors="replace"))
+            trace_events: list[dict[str, object]] = []
+            all_traces = _find_all_penna_traces(penna_home, sandbox)
+            if all_traces:
+                for setup_idx, earlier_trace in enumerate(all_traces[:-1], 1):
+                    if earlier_trace.is_file():
+                        setup_trace_copy = artifact_dir / f"{stem}.setup_{setup_idx}.trace"
+                        if setup_trace_copy.exists():
+                            shutil.rmtree(setup_trace_copy)
+                        shutil.copytree(earlier_trace.parent, setup_trace_copy)
+                trace_file = all_traces[-1]
+                if trace_file.is_file():
+                    trace_dir_copy = artifact_dir / f"{stem}.trace"
+                    if trace_dir_copy.exists():
+                        shutil.rmtree(trace_dir_copy)
+                    shutil.copytree(trace_file.parent, trace_dir_copy)
+                    trace_dir_path = _relative_artifact_path(artifact_dir, trace_dir_copy)
+                    trace_events = _parse_jsonl_lines(
+                        (trace_dir_copy / "events.jsonl").read_text("utf-8", errors="replace")
+                    )
 
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_penna_telemetry(stdout_events, trace_events)
