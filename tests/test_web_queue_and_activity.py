@@ -14,10 +14,14 @@ import pytest
 from starlette.testclient import TestClient
 
 from penna.model.classifier import PermissionClassifier
+from penna.permission.engine import (
+    CLASSIFIER_DISABLED_JUDGES_REASON,
+    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+)
 from penna.utils import events as ev
 from penna.web.manager import SessionManager
 from penna.web.server import create_app
-from penna.web.turns import CLASSIFIER_DISABLED_JUDGES_REASON, CLASSIFIER_UNAVAILABLE_ROUTE_REASON, broadcast_runtime_event
+from penna.web.turns import broadcast_runtime_event
 
 
 class _GateModel:

@@ -7,6 +7,38 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-29
+
+### Changed
+
+- Architecture and modularization:
+  - Ordered `CODEMAP.md` layers topologically and classified `__main__.py` under `<root>` (`scripts/codemap.py`).
+  - Deduplicated classifier fallback constants (`CLASSIFIER_DISABLED_JUDGES_REASON`, `CLASSIFIER_UNAVAILABLE_ROUTE_REASON` in `penna.permission.engine`) and `ActivityRegistry` (`penna.utils.events`).
+  - Decomposed 8 oversized hotspots: `src/penna/utils/attachments/` (4-file package: `__init__.py`, `codecs.py`, `models.py`, `store.py`), `src/penna/context/memory/` (5-file core DAG: `store.py`, `index.py`, `manifest.py`, `recall.py`, `safety.py`), `src/penna/model/` (4-file star DAG: `pool.py`, `breaker.py`, `dispatch.py`, `node_config.py`), `src/penna/permission/` (4-file DAG: `engine.py`, `auto_tier.py`, `bash_views.py`, `rule_match.py`), `src/penna/cli/commands/` (`session_cmd.py`, `context_cmd.py`, `workspace_cmd.py`), `src/penna/cli/panels/` (`panel.py`, `settings_models.py`, `settings_views.py`) and `src/penna/cli/screen/` (`fullscreen.py`, `attachments.py`, plus extracted helpers in `bindings.py`, `controls.py`, and `overlays.py`), `web/src/styles/` (11 CSS partials imported by `app.css`), and `web/src/markdown/` (4-file split: `parser.ts`, `blocks.ts`, `inline.ts`, `types.ts`).
+  - Pruned 28 zero-importer re-exports across `cli/commands/`, `context/session.py`, `runtime/agent/agent.py`, and `web/manager.py`.
+  - Added English module docstrings to reach 0 `missing_module_docstrings` across all 252 Python modules in `src/penna/`.
+  - Lowered 14 numeric ceilings and removed 104 legacy entries (90 `missing_module_docstrings`, 8 `oversized_modules`, 2 `deferred_imports`, 1 `any_usage`, 1 `high_fanout_modules`, 1 `web_oversized_files`, and 1 `mypy_cli_errors`) in `scripts/arch_baseline.json`.
+- Performance and memory:
+  - Fused AST and tokenize passes in `scripts/guard.py` and released parsed trees after inspection: 5.03x faster (`7.34s` to `1.46s`) and 24.1x lower peak RAM (`227.6` to `9.4 MiB`).
+  - Optimized `src/penna/utils/attachments/`: `save_bytes_cold` -63.2% latency and -99.6% peak RAM; `ext+hyd_cold` -41.9% latency and -26.7% peak RAM.
+  - Added `RuleIndex` in `src/penna/permission/rule_match.py`: 1.54x faster single Bash evaluation and 86.35x faster 200-rule lookup.
+  - Optimized `FileMemoryStore`: 1.90x faster lint and 1.24x faster warm recall.
+  - Introduced single-pass `DispatchSnapshot` in `src/penna/model/dispatch.py`: -20.3% `for_subagent` latency and 55% to 60% fewer lock/config unwraps.
+- Verification and tooling:
+  - Added 14 Hypothesis property tests in `tests/test_props_forge_v9.py` and 3 `fast-check` property tests in `web/src/__tests__/props_v9.test.ts`.
+  - Completed TLA+/TLC verification (`12,032` states, `0` errors), strict `test-slop-audit` hardening, zero-mock dogfooding, and 32-screenshot visual verification.
+  - Replaced plain cache tuples with a `NamedTuple` entry in `src/penna/context/memory/store.py` and restored rationale comments in `src/penna/cli/screen/`.
+
+### Fixed
+
+- Fixed `PermissionEngine.remember()` unsuggestable Bash command escalation (`src/penna/permission/engine.py`).
+- Guarded `Endpoint.record_latency()` against ms-overflow to `inf`, invalid `alpha`, and IEEE-754 floor drift (`src/penna/model/endpoint.py`).
+- Preserved corrupt `.hashes.json` manifests with a `## Integrity notice` block and lock-guarded `delete_memory()` (`src/penna/context/memory/manifest.py`, `src/penna/context/memory/store.py`).
+- Added monotonic generation tokens to `CircuitBreaker` (`src/penna/model/breaker.py`) and atomic transactional `ModelPool.reload_from_settings()` (`src/penna/model/pool.py`).
+- Enforced `16,384` px / `64,000,000` px image limits (`src/penna/utils/attachments/codecs.py`) and closed the `stat`/read TOCTOU window using `os.fstat(f.fileno())` (`src/penna/utils/attachments/store.py`).
+- Surfaced canonical disabled-classifier notices in TUI `/mode auto` and `/permissions` (`src/penna/cli/commands/workspace_cmd.py`).
+- Sorted `/memory` topic and missing-entry display lists deterministically by `(scope, rel.lower(), rel)` on equal mtimes (`src/penna/cli/commands/memory_cmd.py`, `src/penna/cli/panels/memory.py`).
+
 ## [0.13.1] - 2026-12-29
 
 ### Added

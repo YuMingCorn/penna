@@ -20,6 +20,10 @@ from penna.context.session import session_turn_lock
 from penna.model.classifier import PermissionClassifier
 from penna.model.client import ModelClient, ModelHTTPError
 from penna.model.pool import NoModelConfiguredError
+from penna.permission.engine import (
+    CLASSIFIER_DISABLED_JUDGES_REASON,
+    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+)
 from penna.runtime.agent.defs import load_agent_defs
 from penna.runtime.agent.wiring import attach_subagents
 from penna.runtime.core.compaction import compact_now
@@ -72,8 +76,6 @@ if TYPE_CHECKING:
     from penna.web.projects import ProjectEntry, ProjectRegistry
 
 __all__ = [
-    "CLASSIFIER_DISABLED_JUDGES_REASON",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "ManagedSession",
     "QueuedTurn",
     "SessionTurnMixin",
@@ -81,9 +83,6 @@ __all__ = [
     "serialize_queued_turn",
     "sync_session_classifier",
 ]
-
-CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：LLM 判斷已停用（llm_judges_enabled=false），改回詢問"
-CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
 
 
 def _resolve_classifier_model_for_web(pool: ModelPool | None) -> ModelClient | None:

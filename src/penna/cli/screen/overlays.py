@@ -3,43 +3,68 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 
+from penna.cli.keymap import SCREEN_ACTION_SHORTCUTS
 from penna.cli.screen.controls import HINTS, composer_bg_ready_hints
 from penna.cli.screen.transcript import (
     Fragments,
+    Transcript,
     ansi_fragments,
     composer_prompt_prefix,
     cut_cells,
     fmt_elapsed,
 )
 from penna.cli.spinner import SpinnerSpec, frame_at, shimmer_fragments, thinking_verb_at
-from penna.cli.theme import current_theme
+from penna.cli.theme import current_theme, no_color_enabled
 from penna.cli.tui_state import Focus
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_present, env_raw, mask_command_secrets
 from penna.utils.humanize import fmt_bytes
 
 if TYPE_CHECKING:
-    from typing import Protocol
+    from typing import IO, Protocol
 
+    from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.completion import Completion
+    from prompt_toolkit.filters import Filter
+    from prompt_toolkit.output import Output
     from rich.console import Console
     from rich.text import Text
 
     from penna.cli.clipboard import ClipboardReadResult
+    from penna.cli.panels.btw import BtwOverlayState
     from penna.cli.screen.controls import Question
-    from penna.cli.tui_state import Activity
+    from penna.cli.tui_state import Activity, AppState
     from penna.utils.attachments import UserAttachment
 
     class _ClipboardApi(Protocol):
         def copy_text(self, text: str, *, stream: object = None) -> tuple[bool, str]: ...
         def read_clipboard_content(self, *, platform: str | None = None) -> ClipboardReadResult: ...
+
+
+SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("Enter", "送出（執行中：排入下個回合邊界）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
+    ("Esc", "關補全 · 中斷 · 清空輸入 · 空白連按兩下回溯"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
+    ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
+    ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
+    ("Ctrl+V / Alt+V", "貼上剪貼簿圖片或檔案（支援拖曳）"),
+    ("Alt+A", "處理待核准背景權限"),
+    ("/", "斜線指令"), ("@", "插入檔案路徑"),
+    ("!", "行首 ! 直接執行本機 Shell（輸出注入上下文）"),
+    ("PgUp / PgDn", "捲動對話"), ("Ctrl+Home / Ctrl+End", "回到頂部 / 回到底部"),
+    ("Ctrl+L", "重畫畫面"),
+    ("Ctrl+A / Ctrl+E", "行首 / 行尾（Home / End 亦同）"), ("Ctrl+Shift+A", "全選（支援的終端機；Shift+方向鍵選取）"),
+    ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
+    *SCREEN_ACTION_SHORTCUTS,
+)
 
 
 def rich_fragments(console: Console, text: Text) -> Fragments:
@@ -511,3 +536,257 @@ def is_truecolor_terminal(depth: ColorDepth) -> bool:
         and not env_present("PROMPT_TOOLKIT_COLOR_DEPTH")
         and env_raw("COLORTERM", "").strip().lower() in ("truecolor", "24bit")
     )
+
+
+def render_rich_lines(console: Console, lines: Sequence[Text], *, blank_fallback: bool = False) -> Fragments:
+    """Join Rich Text rows into newline-delimited prompt_toolkit fragments."""
+    frags: Fragments = []
+    for idx, line in enumerate(lines):
+        if idx:
+            frags.append(("", "\n"))
+        line_frags = rich_fragments(console, line)
+        frags.extend(line_frags if (line_frags or not blank_fallback) else [("", "")])
+    return frags
+
+
+def compute_task_bar(
+    *,
+    task_fn: Callable[[int], list[Text]] | None,
+    show_tasks: bool,
+    width: int,
+    epoch: int,
+    cache: tuple[int, int, Fragments] | None,
+    console: Console,
+) -> tuple[Fragments, tuple[int, int, Fragments] | None, bool]:
+    """Render or reuse the cached task-list bar; returns `(frags, cache, used_or_updated)`."""
+    if task_fn is None or not show_tasks:
+        return [], cache, False
+    w = max(1, width)
+    if cache is not None and cache[0] == w and cache[1] == epoch:
+        return cache[2], cache, True
+    try:
+        lines = task_fn(w)
+    except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+        return [], cache, False
+    if not lines:
+        return [], (w, epoch, []), True
+    frags = render_rich_lines(console, lines)
+    return frags, (w, epoch, frags), True
+
+
+def compute_footer_bar(
+    *,
+    footer_fn: Callable[[int, str | None, bool], list[Text]] | None,
+    width: int,
+    sel: str | None,
+    pause_fade: bool,
+    epoch: int,
+    cache: tuple[int, str | None, bool, int, Fragments] | None,
+    resolve_sel: Callable[[], str | None],
+    console: Console,
+) -> tuple[Fragments, int | None, tuple[int, str | None, bool, int, Fragments] | None, bool]:
+    """Render or reuse the cached Live Task Dock footer bar."""
+    if footer_fn is None:
+        return [], 0, cache, False
+    w = max(1, width)
+    if cache is not None and cache[0] == w and cache[1] == sel and cache[2] == pause_fade and cache[3] == epoch:
+        return cache[4], None, cache, True
+    resolved = resolve_sel()
+    if cache is not None and cache[0] == w and cache[1] == resolved and cache[2] == pause_fade and cache[3] == epoch:
+        return cache[4], None, cache, True
+    try:
+        lines = footer_fn(w, resolved, pause_fade)
+    except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+        return [], 0, cache, False
+    if not lines:
+        return [], 0, (w, resolved, pause_fade, epoch, []), True
+    frags = render_rich_lines(console, lines, blank_fallback=True)
+    return frags, len(lines), (w, resolved, pause_fade, epoch, frags), True
+
+
+def apply_prefill_text(
+    buf: Buffer,
+    text: str,
+    collapse_fn: Callable[[str], str],
+    set_swapping: Callable[[bool], None],
+    on_changed: Callable[[Buffer], None],
+) -> None:
+    """Prefill the composer buffer with collapsed paste markers without auto-submitting."""
+    if not text:
+        return
+    shown = collapse_fn(text)
+    set_swapping(True)
+    try:
+        buf.set_document(Document(shown, cursor_position=len(shown)), bypass_readonly=True)
+    finally:
+        set_swapping(False)
+    on_changed(buf)
+
+
+def apply_restore_draft(
+    buf: Buffer,
+    drained: list[str],
+    collapse_fn: Callable[[str], str],
+    set_swapping: Callable[[bool], None],
+    on_changed: Callable[[Buffer], None],
+) -> str | None:
+    """Refill an empty composer with the last drained prompt or return a non-destructive notice."""
+    if not drained:
+        return None
+    if not buf.text.strip():
+        apply_prefill_text(buf, drained[-1], collapse_fn, set_swapping, on_changed)
+        if len(drained) > 1:
+            return f"已退隊 {len(drained)} 筆待處理項目（最後一筆已回填）"
+        return None
+    return f"已退隊 {len(drained)} 筆待處理項目"
+
+
+def is_ephemeral_btw_command(clean_text: str, has_attachments: bool) -> bool:
+    """Return True when the submission is a non-empty `/btw <question>` side query."""
+    if has_attachments:
+        return False
+    parts = clean_text.strip().split(None, 1)
+    return bool(parts) and parts[0].lower() == "/btw" and len(parts) > 1 and bool(parts[1].strip())
+
+
+def replay_screen_output(
+    *,
+    output: Output,
+    transcript: Transcript,
+    color_depth: ColorDepth,
+    is_vt: bool,
+) -> None:
+    """Replay the transcript to the main terminal screen preserving color fidelity."""
+    if is_vt and is_truecolor_terminal(color_depth):
+        text = transcript.replay_text()
+        if text:
+            output.write_raw(text)
+            output.flush()
+        return
+    frags: Fragments = []
+    for line in transcript.logical_lines():
+        frags.extend(line)
+        frags.append(("", "\n"))
+    if frags:
+        from prompt_toolkit.shortcuts import print_formatted_text
+
+        print_formatted_text(FormattedText(frags), end="", output=output)
+
+
+def build_rich_console(file: IO[str], *, width: int, height: int | None = None) -> Console:
+    """Create a Rich Console configured for Penna's color mode and terminal dimensions."""
+    from rich.console import Console
+
+    no_color = no_color_enabled()
+    return Console(
+        file=file,
+        force_terminal=True,
+        color_system=None if no_color else "truecolor",
+        no_color=no_color,
+        legacy_windows=False,
+        highlight=False,
+        width=width,
+        height=height,
+    )
+
+
+def render_activity_bar(
+    *,
+    width: int,
+    state: AppState,
+    spin: int,
+    spec: SpinnerSpec,
+    encoding: str,
+    now: float,
+    interruptible: bool,
+    interrupt_hint: str,
+) -> Fragments:
+    """Render the live activity bar or an empty fragment list when idle."""
+    if state.activity is None:
+        return []
+    return activity_fragments(
+        max(1, width),
+        activity=state.activity,
+        tools=state.tools,
+        request_started=state.request_started,
+        spin=spin,
+        spec=spec,
+        encoding=encoding,
+        now=now,
+        interruptible=interruptible,
+        interrupt_hint=interrupt_hint,
+    )
+
+
+def compose_rule_fragments(
+    *,
+    transcript: Transcript,
+    state: AppState,
+    buf: Buffer,
+) -> Fragments:
+    """Assemble the composer divider line fragments from transcript and store state."""
+    at_bottom = transcript.at_bottom()
+    return rule_fragments(
+        width=transcript.width,
+        at_bottom=at_bottom,
+        position=(0, 0) if at_bottom else transcript.position(),
+        pending_approvals=state.pending_approvals,
+        unseen_output=state.unseen_output,
+        tally=history_tally(buf),
+    )
+
+
+def compose_hint_fragments(
+    *,
+    notice: str,
+    starting_up: bool,
+    has_status: bool,
+    in_footer: bool,
+    focus: Focus,
+    empty_input: bool,
+    footer_visible_rows: int,
+    footer_selectable_fn: object,
+    get_footer_selectable: Callable[[], Sequence[object]],
+    live_background_count: Callable[[], int] | None,
+) -> Fragments:
+    """Assemble the footer hint line fragments using active focus and dock state."""
+    active = focus == Focus.COMPOSER and not notice and not in_footer and not (starting_up and not has_status)
+    bg_count = max(0, int(live_background_count())) if active and live_background_count is not None else 0
+    selectable_count = len(get_footer_selectable()) if active and empty_input and footer_selectable_fn is not None else None
+    return hint_fragments(
+        notice=notice,
+        starting_up=starting_up,
+        has_status=has_status,
+        in_footer=in_footer,
+        focus=focus,
+        empty_input=empty_input,
+        footer_visible_rows=footer_visible_rows,
+        footer_selectable_rows=selectable_count,
+        background_active_count=bg_count,
+    )
+
+
+def apply_select_mode_toggle(app: Application[object], enabled: bool, mouse_filter: Filter) -> tuple[bool, str]:
+    """Toggle terminal mouse capture for F2 native selection mode and return `(new_enabled, notice)`."""
+    app.mouse_support = mouse_filter
+    app.renderer.mouse_support = mouse_filter
+    if enabled:
+        app.output.enable_mouse_support()
+        app.renderer._mouse_support_enabled = True
+        notice = "已恢復滑鼠捲動模式（按 F2 切換原生選取）"
+    else:
+        app.output.disable_mouse_support()
+        app.renderer._mouse_support_enabled = False
+        notice = "已切換為原生選取模式：可用滑鼠拖曳複製文字（再按 F2 恢復滾輪捲動）"
+    app.output.flush()
+    return enabled, notice
+
+
+def handle_btw_overlay_escape(overlay: BtwOverlayState | None) -> tuple[bool, str | None]:
+    """Cancel an active /btw overlay or dismiss a finished one; returns `(handled, notice)`."""
+    if overlay is None:
+        return False, None
+    if overlay.is_active:
+        overlay.cancel()
+        return True, "已取消側問（/btw）"
+    return True, None

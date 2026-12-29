@@ -55,7 +55,7 @@ benchmarks/bench.local.json
 benchmarks/results/
 
 # Internal ADRs, internal docs subdirectories, and agent-workflow meta kept local only
-CODEBASE_MAP.md
+CODEMAP.md
 docs/*/
 !docs/guides/
 docs/TUI_DESIGN_SYSTEM.md

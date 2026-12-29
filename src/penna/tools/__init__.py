@@ -1,3 +1,5 @@
+"""Tool package exports and default tool registry builder."""
+
 from __future__ import annotations
 
 from dataclasses import replace

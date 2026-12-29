@@ -1,3 +1,5 @@
+"""Web search providers, query validation, HTTP execution, and WebSearch tool."""
+
 from __future__ import annotations
 
 import asyncio

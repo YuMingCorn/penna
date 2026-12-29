@@ -1,0 +1,123 @@
+"""Circuit breaker state machine and failover error classification for model nodes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import httpx
+
+from penna.config.defaults import float_constant, int_constant
+from penna.model.client import ModelHTTPError
+
+
+class _UnsetToken:
+    """Sentinel distinguishing legacy zero-argument calls from explicit `token=None`."""
+
+
+_UNSET = _UnsetToken()
+
+
+def is_failover_error(exc: BaseException) -> bool:
+    """Return True when `exc` represents a transient endpoint error eligible for failover."""
+    status = getattr(exc, "status_code", None)
+    if status in (500, 502, 503, 504, 529):
+        return True
+    if isinstance(exc, ModelHTTPError) and status == 0:
+        return True
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+        return True
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("connect", "timeout", "unreachable")):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in ("connection error", "connection refused", "timed out", "service unavailable"))
+
+
+class CircuitBreaker:
+    """Per-node circuit breaker with generation-tokenized half-open trial probes."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self.failures = 0
+        self.opened_at: float | None = None
+        self.generation = 0
+        self._trial_token: int | None = None
+
+    @property
+    def trial_in_flight(self) -> bool:
+        """Whether a half-open trial probe currently holds the breaker's token."""
+        return self._trial_token is not None
+
+    def state(self) -> str:
+        """Return `'closed'`, `'open'`, or `'half-open'` according to `clock`."""
+        if self.opened_at is None:
+            return "closed"
+        return "open" if self.clock() - self.opened_at < float_constant("MODEL_BREAKER_COOLDOWN_S") else "half-open"
+
+    def retry_in(self) -> float:
+        """Seconds remaining until an open breaker transitions to half-open."""
+        if self.opened_at is None:
+            return 0.0
+        return max(0.0, float_constant("MODEL_BREAKER_COOLDOWN_S") - (self.clock() - self.opened_at))
+
+    def usable(self) -> bool:
+        """Return True when requests may be sent to this node without contending for an active trial."""
+        state = self.state()
+        return state == "closed" or (state == "half-open" and self._trial_token is None)
+
+    def begin(self) -> int | None:
+        """Claim the single half-open trial slot and return its generation token, or None."""
+        if self.state() == "half-open":
+            if self._trial_token is not None:
+                return None
+            self.generation += 1
+            self._trial_token = self.generation
+            return self._trial_token
+        return None
+
+    def _accepts_outcome(self, token: int | None | _UnsetToken) -> bool:
+        if isinstance(token, _UnsetToken):
+            return True
+        if isinstance(token, int):
+            return self._trial_token == token and token == self.generation
+        return self._trial_token is None
+
+    def release(self, token: int | None | _UnsetToken = _UNSET) -> None:
+        """Release the half-open trial slot without altering breaker failure state.
+
+        An explicit `token=None` or stale generation token is ignored so overlapping
+        callers cannot clear a newer half-open trial.
+        """
+        if isinstance(token, _UnsetToken):
+            self._trial_token = None
+            self.generation += 1
+        elif isinstance(token, int) and self._trial_token == token:
+            self._trial_token = None
+            self.generation += 1
+
+    def success(self, token: int | None | _UnsetToken = _UNSET) -> bool:
+        """Record a successful response; return True when recovering from open or half-open."""
+        if not self._accepts_outcome(token):
+            return False
+        recovered = self.opened_at is not None
+        self.failures = 0
+        self.opened_at = None
+        self._trial_token = None
+        self.generation += 1
+        return recovered
+
+    def failure(self, token: int | None | _UnsetToken = _UNSET) -> bool:
+        """Record a failover-eligible failure; return True when newly opening the breaker."""
+        if not self._accepts_outcome(token):
+            return False
+        was_open = self.opened_at is not None
+        self._trial_token = None
+        self.generation += 1
+        self.failures += 1
+        if was_open:
+            self.opened_at = self.clock()
+            return False
+        if self.failures >= int_constant("MODEL_BREAKER_FAILURES"):
+            self.opened_at = self.clock()
+            return True
+        return False

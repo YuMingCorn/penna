@@ -1,3 +1,5 @@
+"""Configuration application, settings panel integration, and config command handlers."""
+
 from __future__ import annotations
 
 import json

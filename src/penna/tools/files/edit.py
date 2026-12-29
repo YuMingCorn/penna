@@ -1,3 +1,5 @@
+"""File creation, editing, diff preview, and memory write helpers for local and remote workspaces."""
+
 from __future__ import annotations
 
 import ast

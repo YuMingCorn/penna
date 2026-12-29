@@ -1,3 +1,5 @@
+"""Cross-platform advisory exclusive file lock context manager with timeout."""
+
 from __future__ import annotations
 
 import errno

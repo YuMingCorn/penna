@@ -1,3 +1,5 @@
+"""Terminal synchronization, ANSI line replay, flag width, and Windows console helpers."""
+
 from __future__ import annotations
 
 import re

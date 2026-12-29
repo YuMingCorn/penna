@@ -1,3 +1,5 @@
+"""JSON Schema tool argument validation, lossless coercion, and example generation."""
+
 from __future__ import annotations
 
 import json

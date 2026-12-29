@@ -1,4 +1,6 @@
-__version__ = "0.13.1"
+"""Top-level Penna package exposing core agent entrypoints and lazy public exports."""
+
+__version__ = "0.13.2"
 
 __all__ = ["Agent", "Event", "OutputSchema", "PermissionResult", "__version__", "query"]
 

@@ -1,4 +1,4 @@
-"""Local Web UI surface for multi-project, multi-session Penna workflows (ADR 0013)."""
+"""Local Web UI surface for multi-project, multi-session Penna workflows (ADR 0012)."""
 
 from __future__ import annotations
 

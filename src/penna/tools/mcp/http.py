@@ -1,3 +1,5 @@
+"""MCP Streamable HTTP protocol negotiation, header validation, and SSE message parsing."""
+
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Collection, Mapping

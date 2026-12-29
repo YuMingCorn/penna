@@ -1,3 +1,5 @@
+"""Skill tool for finding, validating, and loading project skills on demand."""
+
 from __future__ import annotations
 
 from typing import Any

@@ -7,13 +7,10 @@ import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from penna.cli.commands.context_cmd import cmd_btw, cmd_context
     from penna.cli.commands.memory_cmd import cmd_memory
     from penna.cli.commands.model_cmd import cmd_model
-    from penna.cli.commands.model_ops import (
-        CLASSIFIER_DISABLED_JUDGES_REASON,
-        CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-        resolve_classifier_model,
-    )
+    from penna.cli.commands.model_ops import resolve_classifier_model
     from penna.cli.commands.plugins_cmd import cmd_plugins, run_plugin_subcommand
     from penna.cli.commands.registry import (
         ALIASES,
@@ -32,17 +29,10 @@ if TYPE_CHECKING:
     )
     from penna.cli.commands.rewind_cmd import cmd_rewind
     from penna.cli.commands.session_cmd import (
-        cmd_agents,
         cmd_attach,
-        cmd_btw,
         cmd_clear,
-        cmd_context,
         cmd_copy,
-        cmd_diff,
-        cmd_jobs,
-        cmd_mcp,
         cmd_takeover,
-        cmd_trust,
         last_assistant_text,
     )
     from penna.cli.commands.settings_cmd import (
@@ -55,14 +45,23 @@ if TYPE_CHECKING:
         open_settings,
         run_config_subcommand,
     )
+    from penna.cli.commands.workspace_cmd import (
+        cmd_agents,
+        cmd_diff,
+        cmd_jobs,
+        cmd_mcp,
+        cmd_trust,
+    )
 
 _COMMAND_MODULES = (
+    "context_cmd",
     "memory_cmd",
     "model_cmd",
     "plugins_cmd",
     "rewind_cmd",
     "session_cmd",
     "settings_cmd",
+    "workspace_cmd",
 )
 _REQUIRES_ALL_COMMANDS = frozenset({
     "ALIASES",
@@ -74,8 +73,6 @@ _REQUIRES_ALL_COMMANDS = frozenset({
 _EXPORT_MAP: dict[str, str] = {
     "cmd_memory": "memory_cmd",
     "cmd_model": "model_cmd",
-    "CLASSIFIER_DISABLED_JUDGES_REASON": "model_ops",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON": "model_ops",
     "resolve_classifier_model": "model_ops",
     "cmd_plugins": "plugins_cmd",
     "run_plugin_subcommand": "plugins_cmd",
@@ -93,17 +90,17 @@ _EXPORT_MAP: dict[str, str] = {
     "repetition_config": "registry",
     "skill_command_prompt": "registry",
     "cmd_rewind": "rewind_cmd",
-    "cmd_agents": "session_cmd",
+    "cmd_agents": "workspace_cmd",
     "cmd_attach": "session_cmd",
-    "cmd_btw": "session_cmd",
+    "cmd_btw": "context_cmd",
     "cmd_clear": "session_cmd",
-    "cmd_context": "session_cmd",
+    "cmd_context": "context_cmd",
     "cmd_copy": "session_cmd",
-    "cmd_diff": "session_cmd",
-    "cmd_jobs": "session_cmd",
-    "cmd_mcp": "session_cmd",
+    "cmd_diff": "workspace_cmd",
+    "cmd_jobs": "workspace_cmd",
+    "cmd_mcp": "workspace_cmd",
     "cmd_takeover": "session_cmd",
-    "cmd_trust": "session_cmd",
+    "cmd_trust": "workspace_cmd",
     "last_assistant_text": "session_cmd",
     "HIDDEN_CONFIG_UI_KEYS": "settings_cmd",
     "apply_config": "settings_cmd",
@@ -146,8 +143,6 @@ def __getattr__(name: str) -> object:
 
 __all__ = [
     "ALIASES",
-    "CLASSIFIER_DISABLED_JUDGES_REASON",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "COMMANDS",
     "HANDLERS",
     "HIDDEN_CONFIG_UI_KEYS",

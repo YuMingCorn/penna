@@ -102,21 +102,6 @@ class _TraceHolder(Protocol):
     def trace(self) -> Trace | None: ...
 
 
-class _ActivityRegistry(Protocol):
-    def register_activity(
-        self,
-        activity_id: str,
-        *,
-        kind: str,
-        model: str = "",
-        summary: str = "",
-        cancel_fn: Callable[[], None] | None = None,
-        long_lived: bool | None = None,
-    ) -> str: ...
-
-    def finish_activity(self, activity_id: str, *, status: str = ..., summary: str = "") -> None: ...
-
-
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
                     "before_compact", "after_compact"]
@@ -406,7 +391,7 @@ class HookDispatcher:
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
     sandbox_policy: SandboxPolicy | None = None
-    activity_registry: _ActivityRegistry | None = field(default=None, repr=False)
+    activity_registry: ev.ActivityRegistry | None = field(default=None, repr=False)
     prompt_model_name: Callable[[], str] | None = field(default=None, repr=False)
     _output_warned: bool = field(default=False, repr=False)
 

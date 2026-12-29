@@ -1,3 +1,5 @@
+"""Incremental splitter separating inline think tag blocks from response text."""
+
 from __future__ import annotations
 
 OPEN, CLOSE = "<think>", "</think>"

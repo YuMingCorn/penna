@@ -1,3 +1,5 @@
+"""Prompt-toolkit autocomplete for slash commands, file mentions, and attachments."""
+
 from __future__ import annotations
 
 import os

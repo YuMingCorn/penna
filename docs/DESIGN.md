@@ -68,7 +68,7 @@ tokens:
 # Penna Design System Specification (`DESIGN.md`)
 
 > **定位**：本規格為 Penna **TUI（`src/penna/cli/theme.py`）與 Local Web Surface（`web/`）共享的單一視覺與互動憲法**。  
-> **架構對齊**：對應 [ADR 0001](adr/0001-terminal-first-core-frozen-prefix-and-tool-surface.md)（Terminal-First Core）、[ADR 0007](adr/0007-inline-turn-flow-and-modal-tui-contract.md)（Inline Turn Flow）與 [ADR 0013](adr/0013-local-web-ui-surface-and-protocol-boundary.md)（Local Web UI Surface）。
+> **架構對齊**：對應 [ADR 0001](adr/0001-terminal-first-core-frozen-prefix-and-tool-surface.md)（Terminal-First Core）、[ADR 0007](adr/0007-inline-turn-flow-and-modal-tui-contract.md)（Inline Turn Flow）與 [ADR 0012](adr/0012-local-web-ui-surface-and-protocol-boundary.md)（Local Web UI Surface）。
 
 ---
 
@@ -152,7 +152,7 @@ tokens:
    - Assistant 回覆以 `✻ penna`（或模型節點名）標頭開始，段落行寬上限 `72ch` 至 `78ch`，程式碼與 Diff 區塊可擴展至全欄寬。
 2. **工具呼叫與虛擬化 Diff**
    - 預設以單行終端指令列收合顯示（例如 `▸ Edit  src/penna/web/server.py  +14 -3  [ok · 18ms]`），展開後直接顯示等寬行號欄與 `+`、`-` 色條，不額外套多層陰影卡片。
-3. **Approval Bar（統一審批列，對齊 ADR 0013 Invariant #2）**
+3. **Approval Bar（統一審批列，對齊 ADR 0012 Invariant #2）**
    - 緊貼 Composer 正上方錨定（不彈遮罩蓋住 Diff，讓使用者能對照改動內容再決定）。
    - 使用 `--penna-status-warn` `2px` 上邊框與高對比指令預覽框；若為破壞性 shell 指令（destructive command），隱藏「本次工作階段總是允許」按鈕並以明確等寬提示標記原因。
    - 所有審批按鈕附帶單鍵提示（`Y` 允許一次、`A` 本階段允許、`N` 拒絕），且 `:active` 必有觸覺按壓回饋。

@@ -1,4 +1,4 @@
-"""Behavioral tests for the AI-Native guardrails, CODEBASE_MAP generator, startup probe, and verify runner.
+"""Behavioral tests for the AI-Native guardrails, CODEMAP generator, startup probe, and verify runner.
 
 Tests construct real temporary repositories and run the real engines without mocking the code under test.
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -711,6 +712,9 @@ def test_warm_bytecode_compiles_external_probe_dependencies(tmp_path: Path) -> N
 
 def test_warm_bytecode_runs_default_probes_cleanly() -> None:
     startup_probe.warm_bytecode(REPO_ROOT, startup_probe.DEFAULT_PROBES)
+    for rel in ("src/penna/__init__.py", "src/penna/cli/__init__.py", "src/penna/cli/launch.py"):
+        pyc_path = Path(importlib.util.cache_from_source(str(REPO_ROOT / rel)))
+        assert pyc_path.is_file()
 
 
 def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> None:
@@ -907,7 +911,41 @@ def test_codemap_indexes_web_frontend_and_detects_staleness(tmp_path: Path) -> N
         "export const EXTRA = true;\n",
         encoding="utf-8",
     )
-    assert "STALE CODEBASE_MAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+    assert "STALE CODEMAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+
+
+def test_codemap_orders_layers_topologically_and_counts_root_main(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    main_text = result.files[codemap.MAP_REL]
+
+    header_match = re.search(r"\((\d+) Python files,", main_text)
+    assert header_match is not None
+    header_count = int(header_match.group(1))
+
+    sec1 = main_text.split("## 1. Architecture Layers", 1)[1].split("## 2.", 1)[0]
+    table_subpkgs = re.findall(r"^\| (?:\[`([^`/]+)/`\]\([^)]+\)|`([^`/]+)/`) \|", sec1, flags=re.MULTILINE)
+    ordered = [a or b for a, b in table_subpkgs]
+    assert set(ordered) == set(guard.SUBPACKAGE_ALLOWLIST)
+    seen: set[str] = set()
+    for sp in ordered:
+        missing_deps = guard.SUBPACKAGE_ALLOWLIST[sp] - seen
+        assert not missing_deps, f"{sp} rendered before allowed deps {sorted(missing_deps)}"
+        seen.add(sp)
+
+    sec4 = main_text.split("## 4. Module Index", 1)[1].split("## 5.", 1)[0]
+    sec4_subpkgs = re.findall(r"^### `([^`/]+)/`", sec4, flags=re.MULTILINE)
+    assert sec4_subpkgs == [sp for sp in ordered if sp in sec4_subpkgs]
+
+    bullets = [line for line in sec4.splitlines() if line.startswith("- `")]
+    assert len(bullets) == header_count
+
+    pkg_root_section = sec4.split("### Package Root", 1)[1].split("### ", 1)[0]
+    assert "- `__init__.py` (" in pkg_root_section
+    assert "- `__main__.py` (" in pkg_root_section
+    root_detail = result.files[codemap.DETAIL_DIR_REL / f"{codemap.ROOT_DETAIL_NAME}.md"]
+    assert "## `src/penna/__main__.py` (" in root_detail
 
 
 def test_verify_web_static_freshness_detects_missing_stale_and_crlf(tmp_path: Path) -> None:
@@ -978,3 +1016,125 @@ def test_verify_fast_step_runs_cleanly_on_repo() -> None:
     results = verify.run_tier(REPO_ROOT, "fast")
     failed = [r for r in results if not r.ok]
     assert not failed, [(r.name, r.detail) for r in failed]
+
+
+def test_guard_keep_trees_false_matches_true_and_releases_asts(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    pkg = repo / "src" / "penna"
+    (pkg / "model" / "real.py").write_text('"""Real model."""\nVALUE = 1\n', encoding="utf-8")
+    (pkg / "model" / "__init__.py").write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"VALUE": ("penna.model.real", "VALUE")}\n'
+        '__all__ = ["VALUE"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "shell.py").write_text(
+        '"""Shell helper allowing only os.environ.setdefault."""\n'
+        "import os\n"
+        "def init_env() -> None:\n"
+        '    os.environ.setdefault("PENNA_TEST", "1")\n'
+        '    _ = os.environ["PENNA_TEST"]\n',
+        encoding="utf-8",
+    )
+    wide_code = "__all__ = [" + ", ".join(f"'sym_{i:02d}'" for i in range(30)) + "]\n"
+    (pkg / "utils" / "complex_mod.py").write_text(
+        '"""Complex module covering fused AST and token checks."""\n'
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from penna.config import defaults as _tc_bad\n"
+        + wide_code
+        + "def compute(items: list[int]) -> int:  # noqa: C901\n"
+        "    def inner(x: int) -> int:\n"
+        "        return x if (x > 0 and x < 10) else 0\n"
+        "    total = sum(inner(v) for v in items if v != 0)\n"
+        "    match total:\n"
+        "        case 0:\n"
+        "            from penna.config import defaults\n"
+        "            return defaults.ok_fn(total)\n"
+        "        case _:\n"
+        "            try:\n"
+        "                return total\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    remote_dir = pkg / "tools" / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    (remote_dir / "worker_src.py").write_text(
+        '"""Embedded worker."""\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "import json\n"
+        "def run(x):\n"
+        "    return json.dumps({'x': x})\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_ok.py").write_text(
+        "def test_flag() -> None:\n"
+        "    flag = True\n"
+        "    assert flag is True\n",
+        encoding="utf-8",
+    )
+
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    mods_keep, metrics_keep = guard.scan_repo(repo, keep_trees=True)
+    mods_drop, metrics_drop = guard.scan_repo(repo, keep_trees=False)
+
+    assert len(mods_drop) == len(mods_keep)
+    assert any(m.tree.body for m in mods_keep)
+    assert all(not m.tree.body for m in mods_drop)
+    assert all(m.source == "" for m in mods_drop)
+
+    assert metrics_drop.subpkg_graph == metrics_keep.subpkg_graph
+    assert metrics_drop.subpkg_details == metrics_keep.subpkg_details
+    assert metrics_drop.mod_graph == metrics_keep.mod_graph
+    assert metrics_drop.complexity_cc == metrics_keep.complexity_cc
+    assert metrics_drop.buckets == metrics_keep.buckets
+    assert metrics_drop.bucket_locations == metrics_keep.bucket_locations
+    assert metrics_drop.hard_violations == metrics_keep.hard_violations
+
+    rep_keep = guard.evaluate_guard(repo, baseline, preparsed=(mods_keep, metrics_keep))
+    rep_drop = guard.evaluate_guard(repo, baseline, preparsed=(mods_drop, metrics_drop))
+    assert rep_drop == rep_keep
+
+    hard_rules = {v.rule_id for v in metrics_drop.hard_violations}
+    assert "quality.packed_lines" in hard_rules
+    assert "boundary.os_environ" in hard_rules
+    assert "boundary.private_import_alias" in hard_rules
+    assert metrics_drop.buckets["noqa_unjustified"]["utils/complex_mod.py"] == 1
+    assert metrics_drop.buckets["silent_except_pass"]["utils/complex_mod.py"] == 1
+    assert metrics_drop.buckets["deferred_imports"]["utils/complex_mod.py"] == 1
+    env_viols = [v for v in metrics_drop.hard_violations if v.rule_id == "boundary.os_environ"]
+    assert len(env_viols) == 1
+    assert env_viols[0].location == "src/penna/utils/shell.py:5"
+    assert metrics_drop.complexity_cc["utils/complex_mod.py::compute"] == 6
+    assert metrics_drop.complexity_cc["utils/complex_mod.py::compute.inner"] == 3
+
+
+def test_guard_tautological_assert_prefilter_handles_forms_and_ignores_flag(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    tests_dir = repo / "tests"
+    (tests_dir / "test_paren.py").write_text("def test_a() -> None:\n    assert (True)\n", encoding="utf-8")
+    (tests_dir / "test_comment.py").write_text(
+        "def test_b() -> None:\n    assert (\n        # keep comment\n        True\n    )\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_backslash.py").write_text(
+        "def test_c() -> None:\n    assert \\\n        True\n", encoding="utf-8"
+    )
+    (tests_dir / "test_ok.py").write_text(
+        "def test_d() -> None:\n    ok = True\n    assert ok is True\n", encoding="utf-8"
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    taut_locs = sorted(v.location for v in report.violations if v.rule_id == "tests.tautological_assert")
+    assert taut_locs == [
+        "tests/test_backslash.py:2",
+        "tests/test_comment.py:2",
+        "tests/test_paren.py:2",
+    ]

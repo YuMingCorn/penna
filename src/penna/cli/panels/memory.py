@@ -1,6 +1,6 @@
-"""Interactive memory inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0012).
+"""Interactive memory inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0007).
 
-互動式記憶檢視與管理面板（ADR 0012 純六鍵 D-pad Slot-Action List）。
+互動式記憶檢視與管理面板（ADR 0007 純六鍵 D-pad Slot-Action List）。
 
 透過回呼解耦記憶讀取、刪除、SHA-256 驗證、重建雜湊與專案記憶整併。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
@@ -151,13 +151,14 @@ class MemoryPanel:
         self.status = snap.status
         entries = list(snap.entries)
         present_keys = {_entry_key(e) for e in entries}
-        for scope, rel in snap.missing:
+        sorted_missing = tuple(sorted(snap.missing, key=lambda item: (item[0], item[1].lower(), item[1])))
+        for scope, rel in sorted_missing:
             key = (scope, rel.lower())
             if key not in present_keys:
                 entries.append(MemoryEntry(scope=scope, rel=rel, name=rel, integrity="missing"))
                 present_keys.add(key)
         self.entries = entries
-        self.missing = tuple(snap.missing)
+        self.missing = sorted_missing
         if not self.entries:
             self.cursor = 0
             self._selected_key = None

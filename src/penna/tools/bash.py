@@ -1,3 +1,5 @@
+"""Shell execution tools, background job manager, and stdout line monitor."""
+
 from __future__ import annotations
 
 import asyncio

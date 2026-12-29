@@ -1,3 +1,5 @@
+"""LLM-based permission classifier with single-stage and two-stage verdict parsing."""
+
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +11,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import int_constant
 from penna.model.client import ModelClient
@@ -18,6 +20,7 @@ from penna.model.pool import ModelPool
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.utils import events as ev
+from penna.utils.events import ActivityRegistry
 from penna.utils.stream_flags import traced_when_in_judge_scope
 
 logger = logging.getLogger(__name__)
@@ -147,26 +150,6 @@ def context_window(messages: list[_JsonDict]) -> list[_JsonDict]:
             break
     out.reverse()
     return out
-
-
-class ActivityRegistry(Protocol):
-    def register_activity(
-        self,
-        activity_id: str,
-        *,
-        kind: str,
-        model: str = ...,
-        summary: str = ...,
-        cancel_fn: Callable[[], None] | None = ...,
-    ) -> object: ...
-
-    def finish_activity(
-        self,
-        activity_id: str,
-        *,
-        status: str = ...,
-        summary: str = ...,
-    ) -> None: ...
 
 
 def _parse_json_verdict(text: str) -> tuple[str, str] | None:

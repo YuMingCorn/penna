@@ -1,3 +1,5 @@
+"""Subagent permission narrowing, spawn request parsing, and handoff report formatting."""
+
 from __future__ import annotations
 
 import json

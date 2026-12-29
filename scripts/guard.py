@@ -123,8 +123,15 @@ HARDCODED_SECRET_RE = re.compile(
     r"(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 SQL_VERB_RE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b", re.IGNORECASE)
+TAUTOLOGICAL_ASSERT_PREFILTER_RE = re.compile(
+    r"\bassert\b[\s\\(]*(?:#[^\n]*\n[\s\\(]*)*True\b"
+)
 MYPY_ERROR_RE = re.compile(r"^([^:]+):(\d+):\s+error:")
 REQUIRED_WAIVER_KEYS: frozenset[str] = frozenset({"rule", "target", "owner", "reason", "expires_at"})
+_EMPTY_AST_MODULE = ast.Module(body=[], type_ignores=[])
+_LAZY_MAP_SOURCE_MODS: frozenset[str] = frozenset(
+    {"penna", "penna.cli.app", "penna.cli.commands", "penna.cli.launch"}
+)
 
 OVERSIZED_MODULE_LINE_CAP: int = 1500
 HIGH_FANOUT_MODULE_CAP: int = 20
@@ -291,17 +298,22 @@ def save_baseline(path: Path, baseline: Baseline) -> None:
         fh.write(text)
 
 
+def _module_identity(py: Path, pkg_dir: Path) -> tuple[str, str, str, tuple[str, ...]]:
+    rel = py.relative_to(pkg_dir)
+    rel_posix = rel.as_posix()
+    parts = ["penna", *rel.with_suffix("").parts]
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    mod_name = ".".join(parts)
+    subpkg = "<root>" if len(rel.parts) == 1 else parts[1]
+    pkg_parts = tuple(parts if py.name == "__init__.py" else parts[:-1])
+    return rel_posix, mod_name, subpkg, pkg_parts
+
+
 def parse_penna_modules(pkg_dir: Path) -> list[ParsedModule]:
     modules: list[ParsedModule] = []
     for py in sorted(pkg_dir.rglob("*.py")):
-        rel = py.relative_to(pkg_dir)
-        rel_posix = rel.as_posix()
-        parts = ["penna", *rel.with_suffix("").parts]
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        mod_name = ".".join(parts)
-        subpkg = parts[1] if len(parts) >= 2 else "<root>"
-        pkg_parts = tuple(parts if py.name == "__init__.py" else parts[:-1])
+        rel_posix, mod_name, subpkg, pkg_parts = _module_identity(py, pkg_dir)
         source = py.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py))
         modules.append(
@@ -316,30 +328,6 @@ def parse_penna_modules(pkg_dir: Path) -> list[ParsedModule]:
             )
         )
     return modules
-
-
-def _exclusive_cc(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    cc = 1
-
-    def walk_body(nodes: list[ast.AST]) -> None:
-        nonlocal cc
-        for node in nodes:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            if isinstance(
-                node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)
-            ):
-                cc += 1
-            elif isinstance(node, ast.BoolOp):
-                cc += len(node.values) - 1
-            elif isinstance(node, ast.comprehension):
-                cc += 1 + len(node.ifs)
-            elif isinstance(node, ast.Match):
-                cc += len(node.cases)
-            walk_body(list(ast.iter_child_nodes(node)))
-
-    walk_body(list(func.body))
-    return cc
 
 
 def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
@@ -395,302 +383,126 @@ def _record_bucket(metrics: ScanMetrics, bucket: str, key: str, location: str) -
     metrics.bucket_locations[bucket][key].append(location)
 
 
-def _scan_comments_and_chars(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    for line_no, line in enumerate(mod.source.splitlines(), 1):
-        if CONTROL_CHAR_RE.search(line):
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="layout.control_chars",
-                    location=f"src/penna/{mod.rel_posix}:{line_no}",
-                    message="raw control character in Python source",
-                    hint="Escape control characters (e.g. \\x1b) instead of embedding raw bytes.",
-                )
-            )
-    low_src = mod.source.lower()
-    if "noqa" not in low_src and "type: ignore" not in low_src:
+def _scan_lines_and_tokens(
+    rel_posix: str,
+    source: str,
+    lines: list[str],
+    metrics: ScanMetrics,
+    *,
+    check_comments: bool,
+    check_packed: bool,
+) -> None:
+    need_comment_tokens = False
+    if check_comments:
+        if CONTROL_CHAR_RE.search(source):
+            for line_no, line in enumerate(lines, 1):
+                if CONTROL_CHAR_RE.search(line):
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="layout.control_chars",
+                            location=f"src/penna/{rel_posix}:{line_no}",
+                            message="raw control character in Python source",
+                            hint="Escape control characters (e.g. \\x1b) instead of embedding raw bytes.",
+                        )
+                    )
+        low_src = source.lower()
+        need_comment_tokens = "noqa" in low_src or "type: ignore" in low_src
+
+    need_packed_tokens = check_packed and any(len(line) > MAX_CODE_LINE_LEN for line in lines)
+    if not need_comment_tokens and not need_packed_tokens:
         return
-    for tok in tokenize.generate_tokens(io.StringIO(mod.source).readline):
-        if tok.type != tokenize.COMMENT:
-            continue
-        comment = tok.string.strip()
-        low = comment.lower()
-        loc = f"src/penna/{mod.rel_posix}:{tok.start[0]}"
-        if "type: ignore" in low:
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="quality.forbidden_suppressions",
-                    location=loc,
-                    message=f"disallowed suppression {comment!r}",
-                    hint="Fix the underlying type annotation instead of suppressing with type: ignore.",
-                )
-            )
-        if "noqa: e731" in low or "noqa: f401" in low:
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="quality.forbidden_suppressions",
-                    location=loc,
-                    message=f"disallowed suppression {comment!r}",
-                    hint="Replace lambda assignment or unused import instead of suppressing.",
-                )
-            )
-        m = NOQA_CODE_RE.search(comment)
-        if m:
-            codes = (m.group(1) or "").strip()
-            trailing = (m.group(2) or "").strip()
-            if not codes:
+
+    max_token_span: dict[int, int] = {}
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        tok_type = tok.type
+        if need_comment_tokens and tok_type == tokenize.COMMENT:
+            comment = tok.string.strip()
+            low = comment.lower()
+            loc = f"src/penna/{rel_posix}:{tok.start[0]}"
+            if "type: ignore" in low:
                 metrics.hard_violations.append(
                     Violation(
-                        rule_id="quality.bare_noqa",
+                        rule_id="quality.forbidden_suppressions",
                         location=loc,
-                        message=f"bare '# noqa' without error code: {comment!r}",
-                        hint="Specify an explicit error code and a reason note, or fix the warning.",
+                        message=f"disallowed suppression {comment!r}",
+                        hint="Fix the underlying type annotation instead of suppressing with type: ignore.",
                     )
                 )
-            elif not NOQA_REASON_RE.search(trailing):
-                _record_bucket(metrics, "noqa_unjustified", mod.rel_posix, f"{loc} {comment}")
+            if "noqa: e731" in low or "noqa: f401" in low:
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="quality.forbidden_suppressions",
+                        location=loc,
+                        message=f"disallowed suppression {comment!r}",
+                        hint="Replace lambda assignment or unused import instead of suppressing.",
+                    )
+                )
+            m = NOQA_CODE_RE.search(comment)
+            if m:
+                codes = (m.group(1) or "").strip()
+                trailing = (m.group(2) or "").strip()
+                if not codes:
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="quality.bare_noqa",
+                            location=loc,
+                            message=f"bare '# noqa' without error code: {comment!r}",
+                            hint="Specify an explicit error code and a reason note, or fix the warning.",
+                        )
+                    )
+                elif not NOQA_REASON_RE.search(trailing):
+                    _record_bucket(metrics, "noqa_unjustified", rel_posix, f"{loc} {comment}")
+        if need_packed_tokens and tok_type in (tokenize.STRING, tokenize.COMMENT):
+            start_line, start_col = tok.start
+            end_line, end_col = tok.end
+            if start_line == end_line:
+                span = end_col - start_col
+                if span > max_token_span.get(start_line, 0):
+                    max_token_span[start_line] = span
+            else:
+                for ln in range(start_line, end_line + 1):
+                    if ln == start_line:
+                        span = len(lines[ln - 1]) - start_col
+                    elif ln == end_line:
+                        span = end_col
+                    else:
+                        span = len(lines[ln - 1])
+                    if span > max_token_span.get(ln, 0):
+                        max_token_span[ln] = span
+
+    if need_packed_tokens:
+        for line_no, line in enumerate(lines, 1):
+            if len(line) > MAX_CODE_LINE_LEN and len(line) - max_token_span.get(line_no, 0) > MAX_CODE_LINE_LEN:
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="quality.packed_lines",
+                        location=f"src/penna/{rel_posix}:{line_no}",
+                        message=f"code line length {len(line)} exceeds {MAX_CODE_LINE_LEN} chars (excluding string/comment lines)",
+                        hint="Wrap the expression across multiple lines instead of packing code onto one line.",
+                    )
+                )
+
+
+def _scan_comments_and_chars(mod: ParsedModule, metrics: ScanMetrics) -> None:
+    _scan_lines_and_tokens(
+        mod.rel_posix,
+        mod.source,
+        mod.source.splitlines(),
+        metrics,
+        check_comments=True,
+        check_packed=False,
+    )
 
 
 def _scan_packed_lines(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    lines = mod.source.splitlines()
-    max_token_span: dict[int, int] = {}
-    for tok in tokenize.generate_tokens(io.StringIO(mod.source).readline):
-        if tok.type not in (tokenize.STRING, tokenize.COMMENT):
-            continue
-        start_line, start_col = tok.start
-        end_line, end_col = tok.end
-        if start_line == end_line:
-            span = end_col - start_col
-            if span > max_token_span.get(start_line, 0):
-                max_token_span[start_line] = span
-        else:
-            for ln in range(start_line, end_line + 1):
-                if ln == start_line:
-                    span = len(lines[ln - 1]) - start_col
-                elif ln == end_line:
-                    span = end_col
-                else:
-                    span = len(lines[ln - 1])
-                if span > max_token_span.get(ln, 0):
-                    max_token_span[ln] = span
-    for line_no, line in enumerate(lines, 1):
-        effective_len = len(line) - max_token_span.get(line_no, 0)
-        if effective_len > MAX_CODE_LINE_LEN:
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="quality.packed_lines",
-                    location=f"src/penna/{mod.rel_posix}:{line_no}",
-                    message=f"code line length {len(line)} exceeds {MAX_CODE_LINE_LEN} chars (excluding string/comment lines)",
-                    hint="Wrap the expression across multiple lines instead of packing code onto one line.",
-                )
-            )
-
-
-def _scan_module_docstring(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    if not mod.source.strip() or ast.get_docstring(mod.tree):
-        return
-    _record_bucket(metrics, "missing_module_docstrings", mod.rel_posix, f"src/penna/{mod.rel_posix}:1")
-
-
-def _scan_os_environ(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    if mod.rel_posix in OS_ENVIRON_ALLOWED_FULL:
-        return
-    allowed_env_nodes: set[int] = set()
-    if mod.rel_posix in OS_ENVIRON_SETDEFAULT_ONLY:
-        for node in ast.walk(mod.tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "setdefault"
-                and isinstance(node.func.value, ast.Attribute)
-                and isinstance(node.func.value.value, ast.Name)
-                and node.func.value.value.id == "os"
-                and node.func.value.attr == "environ"
-            ):
-                allowed_env_nodes.add(id(node.func.value))
-
-    for node in ast.walk(mod.tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "os":
-            for alias in node.names:
-                if alias.name in ("environ", "getenv"):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="boundary.os_environ",
-                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                            message=f"imports os.{alias.name} outside config boundary",
-                            hint="Read environment values through penna.config.primitives helpers.",
-                        )
-                    )
-        elif (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "os"
-            and node.attr in ("environ", "getenv")
-            and id(node) not in allowed_env_nodes
-        ):
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="boundary.os_environ",
-                    location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                    message=f"accesses os.{node.attr} outside config boundary",
-                    hint="Read environment values through penna.config.primitives helpers.",
-                )
-            )
-
-
-def _scan_cli_render_boundary(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    if not mod.rel_posix.startswith("cli/render/"):
-        return
-
-    def is_forbidden(target: str) -> bool:
-        return any(target == item or target.startswith(item + ".") for item in RENDER_FORBIDDEN_IMPORTS)
-
-    for node in ast.walk(mod.tree):
-        if not isinstance(node, (ast.ImportFrom, ast.Import)):
-            continue
-        targets: list[str] = []
-        if isinstance(node, ast.ImportFrom):
-            if node.level > 0:
-                base = list(mod.pkg_parts[: len(mod.pkg_parts) - (node.level - 1)])
-                mod_target = ".".join(base + (node.module.split(".") if node.module else []))
-            else:
-                mod_target = node.module or ""
-            if mod_target:
-                targets.append(mod_target)
-                for alias in node.names:
-                    if alias.name != "*":
-                        targets.append(f"{mod_target}.{alias.name}")
-        else:
-            targets.extend(alias.name for alias in node.names)
-        for tgt in targets:
-            if is_forbidden(tgt):
-                metrics.hard_violations.append(
-                    Violation(
-                        rule_id="boundary.cli_render",
-                        location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                        message=f"cli/render imports forbidden high-level module {tgt}",
-                        hint="Pass structured view data or callbacks into cli/render instead of importing panels/app.",
-                    )
-                )
-                break
-
-
-def _scan_imports_and_deferred(
-    mod: ParsedModule, all_mods: set[str], non_empty_mods: set[str], metrics: ScanMetrics
-) -> None:
-    if mod.subpkg != "<root>":
-        metrics.subpkg_graph.setdefault(mod.subpkg, set())
-    metrics.mod_graph.setdefault(mod.mod_name, set())
-
-    def walk_runtime(stmts: list[ast.stmt], in_scope: bool) -> None:
-        for node in stmts:
-            if (
-                isinstance(node, ast.If)
-                and isinstance(node.test, ast.Name)
-                and node.test.id == "TYPE_CHECKING"
-            ):
-                continue
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                walk_runtime(node.body, True)
-                continue
-            if isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    base = list(mod.pkg_parts[: len(mod.pkg_parts) - (node.level - 1)])
-                    target_parts = base + (node.module.split(".") if node.module else [])
-                elif node.module and (node.module == "penna" or node.module.startswith("penna.")):
-                    target_parts = node.module.split(".")
-                else:
-                    target_parts = []
-                if target_parts and target_parts[0] == "penna":
-                    loc = f"src/penna/{mod.rel_posix}:{node.lineno}"
-                    if in_scope:
-                        _record_bucket(metrics, "deferred_imports", mod.rel_posix, loc)
-                    if len(target_parts) >= 2 and mod.subpkg != "<root>":
-                        dst_sp = target_parts[1]
-                        if dst_sp != mod.subpkg and dst_sp not in ("__init__", "__main__"):
-                            metrics.subpkg_graph[mod.subpkg].add(dst_sp)
-                            metrics.subpkg_details[(mod.subpkg, dst_sp)].append(loc)
-                    tgt = ".".join(target_parts)
-                    names = [a.name for a in node.names if a.name != "*"]
-                    for dst_mod in _resolve_mod_targets(tgt, names, all_mods):
-                        if dst_mod != mod.mod_name:
-                            metrics.mod_graph[mod.mod_name].add(dst_mod)
-                    if tgt in non_empty_mods and tgt != mod.mod_name:
-                        metrics.mod_graph[mod.mod_name].add(tgt)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "penna" or alias.name.startswith("penna."):
-                        loc = f"src/penna/{mod.rel_posix}:{node.lineno}"
-                        if in_scope:
-                            _record_bucket(metrics, "deferred_imports", mod.rel_posix, loc)
-                        parts = alias.name.split(".")
-                        if len(parts) >= 2 and mod.subpkg != "<root>":
-                            dst_sp = parts[1]
-                            if dst_sp != mod.subpkg and dst_sp not in ("__init__", "__main__"):
-                                metrics.subpkg_graph[mod.subpkg].add(dst_sp)
-                                metrics.subpkg_details[(mod.subpkg, dst_sp)].append(loc)
-                        for dst_mod in _resolve_mod_targets(alias.name, [], all_mods):
-                            if dst_mod != mod.mod_name:
-                                metrics.mod_graph[mod.mod_name].add(dst_mod)
-            for field_name in ("body", "orelse", "finalbody"):
-                children = getattr(node, field_name, None)
-                if isinstance(children, list):
-                    walk_runtime(children, in_scope)
-            if isinstance(node, (ast.Try, ast.TryStar)):
-                for handler in node.handlers:
-                    walk_runtime(handler.body, in_scope)
-            if isinstance(node, ast.Match):
-                for case in node.cases:
-                    walk_runtime(case.body, in_scope)
-
-    walk_runtime(mod.tree.body, False)
-
-    for node in ast.walk(mod.tree):
-        if isinstance(node, ast.ImportFrom) and (
-            node.level > 0
-            or (node.module is not None and (node.module == "penna" or node.module.startswith("penna.")))
-        ):
-            for alias in node.names:
-                if alias.name.startswith("_") and not alias.name.startswith("__"):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="boundary.private_imports",
-                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                            message=f"imports private symbol {alias.name!r} from {node.module or '.'}",
-                            hint="Promote the symbol to a public contract or move shared logic to a lower module.",
-                        )
-                    )
-                elif (
-                    alias.asname is not None
-                    and alias.asname.startswith("_")
-                    and not alias.asname.startswith("__")
-                ):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="boundary.private_import_alias",
-                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                            message=(
-                                f"aliases internal export {alias.name!r} to private name {alias.asname!r} "
-                                f"from {node.module or '.'}"
-                            ),
-                            hint="Import the symbol under its canonical public name (or a non-private module alias on collision).",
-                        )
-                    )
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if (
-                    (alias.name == "penna" or alias.name.startswith("penna."))
-                    and alias.asname is not None
-                    and alias.asname.startswith("_")
-                    and not alias.asname.startswith("__")
-                ):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="boundary.private_import_alias",
-                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
-                            message=f"aliases internal module {alias.name!r} to private name {alias.asname!r}",
-                            hint="Import the module under a canonical public alias without a leading underscore.",
-                        )
-                    )
+    _scan_lines_and_tokens(
+        mod.rel_posix,
+        mod.source,
+        mod.source.splitlines(),
+        metrics,
+        check_comments=False,
+        check_packed=True,
+    )
 
 
 def _call_name(call: ast.Call) -> str:
@@ -754,125 +566,262 @@ def _is_bare_any_annotation(expr: ast.expr | None) -> bool:
     return False
 
 
-def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None:
-    is_lazy_barrel = mod.rel_posix in LAZY_BARREL_MODULES
+def _scan_module_ast(
+    rel_posix: str,
+    mod_name: str,
+    subpkg: str,
+    pkg_parts: tuple[str, ...],
+    source_non_empty: bool,
+    tree: ast.Module,
+    all_mods: set[str],
+    raw_tgt_edges: dict[str, set[str]],
+    metrics: ScanMetrics,
+) -> None:
+    if source_non_empty and not ast.get_docstring(tree):
+        _record_bucket(metrics, "missing_module_docstrings", rel_posix, f"src/penna/{rel_posix}:1")
 
-    def visit_complexity(node: ast.AST, prefix: str) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                visit_complexity(child, f"{prefix}{child.name}.")
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qname = f"{prefix}{child.name}"
-                metrics.complexity_cc[f"{mod.rel_posix}::{qname}"] = _exclusive_cc(child)
-                visit_complexity(child, f"{qname}.")
+    if subpkg != "<root>":
+        metrics.subpkg_graph.setdefault(subpkg, set())
+    mod_edges = metrics.mod_graph.setdefault(mod_name, set())
+
+    loc_prefix = f"src/penna/{rel_posix}:"
+    is_lazy_barrel = rel_posix in LAZY_BARREL_MODULES
+    check_os_env = rel_posix not in OS_ENVIRON_ALLOWED_FULL
+    allow_os_setdefault = rel_posix in OS_ENVIRON_SETDEFAULT_ONLY
+    check_cli_render = rel_posix.startswith("cli/render/")
+    src_is_subpkg = subpkg != "<root>"
+    allowed_env_nodes: set[int] = set()
+    hard_violations = metrics.hard_violations
+    subpkg_graph = metrics.subpkg_graph
+    subpkg_details = metrics.subpkg_details
+    complexity_cc = metrics.complexity_cc
+    secret_search = HARDCODED_SECRET_RE.search
+    pending_tgts: set[str] | None = None
+
+    def is_render_forbidden(target: str) -> bool:
+        return any(target == item or target.startswith(item + ".") for item in RENDER_FORBIDDEN_IMPORTS)
+
+    def handle_import_from(node: ast.ImportFrom, in_runtime: bool, in_scope: bool) -> None:
+        nonlocal pending_tgts
+        loc = f"{loc_prefix}{node.lineno}"
+        node_module = node.module
+        node_level = node.level
+        mod_split: list[str] | None = None
+        rel_target_parts: list[str] | None = None
+
+        if check_os_env and node_module == "os":
+            for alias in node.names:
+                if alias.name in ("environ", "getenv"):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="boundary.os_environ",
+                            location=loc,
+                            message=f"imports os.{alias.name} outside config boundary",
+                            hint="Read environment values through penna.config.primitives helpers.",
+                        )
+                    )
+
+        if check_cli_render:
+            if node_level > 0:
+                base = list(pkg_parts[: len(pkg_parts) - (node_level - 1)])
+                mod_split = node_module.split(".") if node_module else []
+                rel_target_parts = base + mod_split
+                mod_target = ".".join(rel_target_parts)
             else:
-                visit_complexity(child, prefix)
+                mod_target = node_module or ""
+            if mod_target:
+                candidates = [mod_target]
+                for alias in node.names:
+                    if alias.name != "*":
+                        candidates.append(f"{mod_target}.{alias.name}")
+                for tgt in candidates:
+                    if is_render_forbidden(tgt):
+                        hard_violations.append(
+                            Violation(
+                                rule_id="boundary.cli_render",
+                                location=loc,
+                                message=f"cli/render imports forbidden high-level module {tgt}",
+                                hint="Pass structured view data or callbacks into cli/render instead of importing panels/app.",
+                            )
+                        )
+                        break
 
-    visit_complexity(mod.tree, "")
+        if in_runtime:
+            if node_level > 0:
+                if rel_target_parts is None:
+                    base = list(pkg_parts[: len(pkg_parts) - (node_level - 1)])
+                    mod_split = node_module.split(".") if node_module else []
+                    rel_target_parts = base + mod_split
+                target_parts = rel_target_parts
+            elif node_module and (node_module == "penna" or node_module.startswith("penna.")):
+                target_parts = node_module.split(".")
+            else:
+                target_parts = []
+            if target_parts and target_parts[0] == "penna":
+                if in_scope:
+                    _record_bucket(metrics, "deferred_imports", rel_posix, loc)
+                if len(target_parts) >= 2 and src_is_subpkg:
+                    dst_sp = target_parts[1]
+                    if dst_sp != subpkg and dst_sp not in ("__init__", "__main__"):
+                        subpkg_graph[subpkg].add(dst_sp)
+                        subpkg_details[(subpkg, dst_sp)].append(loc)
+                tgt = ".".join(target_parts)
+                names = [a.name for a in node.names if a.name != "*"]
+                for dst_mod in _resolve_mod_targets(tgt, names, all_mods):
+                    if dst_mod != mod_name:
+                        mod_edges.add(dst_mod)
+                if tgt in all_mods and tgt != mod_name:
+                    if pending_tgts is None:
+                        pending_tgts = set()
+                    pending_tgts.add(tgt)
 
-    for node in ast.walk(mod.tree):
-        lineno = node.lineno if isinstance(node, (ast.stmt, ast.expr, ast.excepthandler)) else 1
-        loc = f"src/penna/{mod.rel_posix}:{lineno}"
+        if node_level > 0 or (
+            node_module is not None and (node_module == "penna" or node_module.startswith("penna."))
+        ):
+            for alias in node.names:
+                aname = alias.name
+                if aname.startswith("_") and not aname.startswith("__"):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="boundary.private_imports",
+                            location=loc,
+                            message=f"imports private symbol {aname!r} from {node_module or '.'}",
+                            hint="Promote the symbol to a public contract or move shared logic to a lower module.",
+                        )
+                    )
+                elif (
+                    alias.asname is not None
+                    and alias.asname.startswith("_")
+                    and not alias.asname.startswith("__")
+                ):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="boundary.private_import_alias",
+                            location=loc,
+                            message=(
+                                f"aliases internal export {aname!r} to private name {alias.asname!r} "
+                                f"from {node_module or '.'}"
+                            ),
+                            hint="Import the symbol under its canonical public name (or a non-private module alias on collision).",
+                        )
+                    )
 
-        if isinstance(node, ast.Name) and node.id == "Any":
-            _record_bucket(metrics, "any_usage", mod.rel_posix, loc)
-        elif isinstance(node, ast.Attribute) and node.attr == "Any":
-            _record_bucket(metrics, "any_usage", mod.rel_posix, loc)
+    def handle_import(node: ast.Import, in_runtime: bool, in_scope: bool) -> None:
+        loc = f"{loc_prefix}{node.lineno}"
+        if check_cli_render:
+            for alias in node.names:
+                if is_render_forbidden(alias.name):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="boundary.cli_render",
+                            location=loc,
+                            message=f"cli/render imports forbidden high-level module {alias.name}",
+                            hint="Pass structured view data or callbacks into cli/render instead of importing panels/app.",
+                        )
+                    )
+                    break
 
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if HARDCODED_SECRET_RE.search(node.value):
-                metrics.hard_violations.append(
+        for alias in node.names:
+            aname = alias.name
+            is_penna = aname == "penna" or aname.startswith("penna.")
+            if not is_penna:
+                continue
+            if in_runtime:
+                if in_scope:
+                    _record_bucket(metrics, "deferred_imports", rel_posix, loc)
+                parts = aname.split(".")
+                if len(parts) >= 2 and src_is_subpkg:
+                    dst_sp = parts[1]
+                    if dst_sp != subpkg and dst_sp not in ("__init__", "__main__"):
+                        subpkg_graph[subpkg].add(dst_sp)
+                        subpkg_details[(subpkg, dst_sp)].append(loc)
+                for dst_mod in _resolve_mod_targets(aname, [], all_mods):
+                    if dst_mod != mod_name:
+                        mod_edges.add(dst_mod)
+            if (
+                alias.asname is not None
+                and alias.asname.startswith("_")
+                and not alias.asname.startswith("__")
+            ):
+                hard_violations.append(
+                    Violation(
+                        rule_id="boundary.private_import_alias",
+                        location=loc,
+                        message=f"aliases internal module {aname!r} to private name {alias.asname!r}",
+                        hint="Import the module under a canonical public alias without a leading underscore.",
+                    )
+                )
+
+    def visit(
+        node: ast.AST,
+        cc_box: list[int] | None,
+        prefix: str,
+        in_runtime: bool,
+        in_scope: bool,
+    ) -> None:
+        if isinstance(node, ast.Name):
+            if node.id == "Any":
+                _record_bucket(metrics, "any_usage", rel_posix, f"{loc_prefix}{node.lineno}")
+            return
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, str) and secret_search(val):
+                hard_violations.append(
                     Violation(
                         rule_id="security.hardcoded_secret",
-                        location=loc,
+                        location=f"{loc_prefix}{node.lineno}",
                         message="string literal matches high-confidence secret pattern",
                         hint="Load secrets from environment variables via penna.config.primitives.",
                     )
                 )
-
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                if _is_bare_any_annotation(arg.annotation):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="quality.bare_any",
-                            location=f"src/penna/{mod.rel_posix}:{arg.lineno}",
-                            message=f"parameter {arg.arg!r} of {node.name!r} uses explicit bare Any",
-                            hint="Use a concrete type, Protocol, TypeVar, or object + isinstance narrowing.",
-                        )
-                    )
-            if _is_bare_any_annotation(node.returns):
-                metrics.hard_violations.append(
+            return
+        if isinstance(node, (ast.Load, ast.Store, ast.Del)):
+            return
+        if isinstance(node, ast.Attribute):
+            attr = node.attr
+            if attr == "Any":
+                _record_bucket(metrics, "any_usage", rel_posix, f"{loc_prefix}{node.lineno}")
+            if (
+                check_os_env
+                and attr in ("environ", "getenv")
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and (not allow_os_setdefault or id(node) not in allowed_env_nodes)
+            ):
+                hard_violations.append(
                     Violation(
-                        rule_id="quality.bare_any",
-                        location=loc,
-                        message=f"return type of {node.name!r} uses explicit bare Any",
-                        hint="Use a concrete type, Protocol, TypeVar, or object instead of bare Any.",
+                        rule_id="boundary.os_environ",
+                        location=f"{loc_prefix}{node.lineno}",
+                        message=f"accesses os.{attr} outside config boundary",
+                        hint="Read environment values through penna.config.primitives helpers.",
                     )
                 )
-            if node.name == "__getattribute__" or (node.name == "__getattr__" and not is_lazy_barrel):
-                _record_bucket(metrics, "dunder_getattr", mod.rel_posix, f"{loc} {node.name}")
-            for default in list(node.args.defaults) + [
-                d for d in node.args.kw_defaults if d is not None
-            ]:
-                if isinstance(default, (ast.List, ast.Dict, ast.Set)):
-                    metrics.hard_violations.append(
-                        Violation(
-                            rule_id="quality.mutable_default",
-                            location=loc,
-                            message=f"function {node.name!r} uses mutable default argument",
-                            hint="Default to None and allocate inside the function body.",
-                        )
-                    )
-
-        if isinstance(node, ast.AnnAssign) and _is_bare_any_annotation(node.annotation):
-            target_label = ast.unparse(node.target)
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="quality.bare_any",
-                    location=loc,
-                    message=f"annotated assignment {target_label!r} uses explicit bare Any",
-                    hint="Use a concrete type, Protocol, or object instead of bare Any.",
-                )
-            )
-
-        if isinstance(node, ast.Assert):
-            _record_bucket(metrics, "assert_in_src", mod.rel_posix, loc)
-
-        if isinstance(node, ast.ExceptHandler):
-            if node.type is None:
-                metrics.hard_violations.append(
-                    Violation(
-                        rule_id="quality.bare_except",
-                        location=loc,
-                        message="bare 'except:' swallows SystemExit and KeyboardInterrupt",
-                        hint="Catch specific exception types that you explicitly handle.",
-                    )
-                )
-            elif isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"):
-                _record_bucket(
-                    metrics, "broad_except", mod.rel_posix, f"{loc} except {node.type.id}"
-                )
-                if len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue)):
-                    _record_bucket(
-                        metrics,
-                        "silent_except_pass",
-                        mod.rel_posix,
-                        f"{loc} except {node.type.id}: {type(node.body[0]).__name__.lower()}",
-                    )
-
+            visit(node.value, cc_box, prefix, False, in_scope)
+            return
         if isinstance(node, ast.Call):
+            loc = f"{loc_prefix}{node.lineno}"
+            func = node.func
+            if allow_os_setdefault and isinstance(func, ast.Attribute) and func.attr == "setdefault":
+                fval = func.value
+                if (
+                    isinstance(fval, ast.Attribute)
+                    and fval.attr == "environ"
+                    and isinstance(fval.value, ast.Name)
+                    and fval.value.id == "os"
+                ):
+                    allowed_env_nodes.add(id(fval))
+
             fn = _call_name(node)
             if fn in ("cast", "typing.cast"):
-                _record_bucket(metrics, "cast_usage", mod.rel_posix, loc)
+                _record_bucket(metrics, "cast_usage", rel_posix, loc)
             if fn == "__import__" or (
                 fn in ("import_module", "importlib.import_module") and not is_lazy_barrel
             ):
-                _record_bucket(metrics, "dynamic_imports", mod.rel_posix, f"{loc} {fn}")
+                _record_bucket(metrics, "dynamic_imports", rel_posix, f"{loc} {fn}")
             if fn in ("globals", "locals"):
-                _record_bucket(metrics, "globals_locals", mod.rel_posix, f"{loc} {fn}")
+                _record_bucket(metrics, "globals_locals", rel_posix, f"{loc} {fn}")
             if fn in ("eval", "exec", "pickle.loads", "pickle.load"):
-                metrics.hard_violations.append(
+                hard_violations.append(
                     Violation(
                         rule_id="security.dangerous_calls",
                         location=loc,
@@ -881,12 +830,12 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                     )
                 )
             if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "execute"
+                isinstance(func, ast.Attribute)
+                and func.attr == "execute"
                 and node.args
                 and _is_sql_dynamic_expr(node.args[0])
             ):
-                metrics.hard_violations.append(
+                hard_violations.append(
                     Violation(
                         rule_id="security.sql_injection",
                         location=loc,
@@ -895,8 +844,9 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                     )
                 )
             for kw in node.keywords:
-                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    metrics.hard_violations.append(
+                kw_arg = kw.arg
+                if kw_arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    hard_violations.append(
                         Violation(
                             rule_id="security.shell_true",
                             location=loc,
@@ -904,8 +854,8 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                             hint="Pass an explicit argv sequence without shell=True.",
                         )
                     )
-                if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                    metrics.hard_violations.append(
+                elif kw_arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    hard_violations.append(
                         Violation(
                             rule_id="security.ssl_verify_false",
                             location=loc,
@@ -914,29 +864,235 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                         )
                     )
             if fn in ("getattr", "setattr", "hasattr", "delattr"):
-                is_const = (
+                if (
                     len(node.args) >= 2
                     and isinstance(node.args[1], ast.Constant)
                     and isinstance(node.args[1].value, str)
+                ):
+                    attr_val = node.args[1].value
+                    if attr_val.startswith("_") and not attr_val.startswith("__"):
+                        key = f"{rel_posix}::{attr_val}"
+                        _record_bucket(
+                            metrics, "private_dyn_attr", key, f"{loc} {fn}(..., {attr_val!r})"
+                        )
+                elif not (fn == "getattr" and is_lazy_barrel):
+                    _record_bucket(metrics, "dynamic_attr_key", rel_posix, f"{loc} {fn}")
+
+            visit(func, cc_box, prefix, False, in_scope)
+            for arg_expr in node.args:
+                visit(arg_expr, cc_box, prefix, False, in_scope)
+            for kw in node.keywords:
+                visit(kw.value, cc_box, prefix, False, in_scope)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            loc = f"{loc_prefix}{node.lineno}"
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                if _is_bare_any_annotation(arg.annotation):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="quality.bare_any",
+                            location=f"{loc_prefix}{arg.lineno}",
+                            message=f"parameter {arg.arg!r} of {node.name!r} uses explicit bare Any",
+                            hint="Use a concrete type, Protocol, TypeVar, or object + isinstance narrowing.",
+                        )
+                    )
+            if _is_bare_any_annotation(node.returns):
+                hard_violations.append(
+                    Violation(
+                        rule_id="quality.bare_any",
+                        location=loc,
+                        message=f"return type of {node.name!r} uses explicit bare Any",
+                        hint="Use a concrete type, Protocol, TypeVar, or object instead of bare Any.",
+                    )
                 )
-                if is_const:
-                    attr_node = node.args[1]
-                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                        attr = attr_node.value
-                        if attr.startswith("_") and not attr.startswith("__"):
-                            key = f"{mod.rel_posix}::{attr}"
-                            _record_bucket(
-                                metrics, "private_dyn_attr", key, f"{loc} {fn}(..., {attr!r})"
-                            )
-                else:
-                    if not (fn == "getattr" and is_lazy_barrel):
-                        _record_bucket(metrics, "dynamic_attr_key", mod.rel_posix, f"{loc} {fn}")
+            if node.name == "__getattribute__" or (node.name == "__getattr__" and not is_lazy_barrel):
+                _record_bucket(metrics, "dunder_getattr", rel_posix, f"{loc} {node.name}")
+            for default in (*args.defaults, *args.kw_defaults):
+                if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+                    hard_violations.append(
+                        Violation(
+                            rule_id="quality.mutable_default",
+                            location=loc,
+                            message=f"function {node.name!r} uses mutable default argument",
+                            hint="Default to None and allocate inside the function body.",
+                        )
+                    )
+            for dec in node.decorator_list:
+                visit(dec, None, prefix, False, in_scope)
+            visit(args, None, prefix, False, in_scope)
+            if node.returns is not None:
+                visit(node.returns, None, prefix, False, in_scope)
+            qname = f"{prefix}{node.name}"
+            inner_prefix = f"{qname}."
+            inner_cc = [1]
+            for stmt in node.body:
+                visit(stmt, inner_cc, inner_prefix, in_runtime, True)
+            complexity_cc[f"{rel_posix}::{qname}"] = inner_cc[0]
+            return
+        if isinstance(node, ast.ClassDef):
+            class_prefix = f"{prefix}{node.name}."
+            for dec in node.decorator_list:
+                visit(dec, None, prefix, False, in_scope)
+            for base_expr in node.bases:
+                visit(base_expr, None, prefix, False, in_scope)
+            for kw in node.keywords:
+                visit(kw.value, None, prefix, False, in_scope)
+            for stmt in node.body:
+                visit(stmt, None, class_prefix, in_runtime, True)
+            return
+        if isinstance(node, ast.If):
+            if cc_box is not None:
+                cc_box[0] += 1
+            is_tc = isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+            visit(node.test, cc_box, prefix, False, in_scope)
+            child_rt = False if is_tc else in_runtime
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, child_rt, in_scope)
+            for stmt in node.orelse:
+                visit(stmt, cc_box, prefix, child_rt, in_scope)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            if cc_box is not None:
+                cc_box[0] += 1
+            visit(node.target, cc_box, prefix, False, in_scope)
+            visit(node.iter, cc_box, prefix, False, in_scope)
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            for stmt in node.orelse:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.While):
+            if cc_box is not None:
+                cc_box[0] += 1
+            visit(node.test, cc_box, prefix, False, in_scope)
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            for stmt in node.orelse:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                visit(item, cc_box, prefix, False, in_scope)
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            for handler in node.handlers:
+                visit(handler, cc_box, prefix, in_runtime, in_scope)
+            for stmt in node.orelse:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            for stmt in node.finalbody:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if cc_box is not None:
+                cc_box[0] += 1
+            loc = f"{loc_prefix}{node.lineno}"
+            if node.type is None:
+                hard_violations.append(
+                    Violation(
+                        rule_id="quality.bare_except",
+                        location=loc,
+                        message="bare 'except:' swallows SystemExit and KeyboardInterrupt",
+                        hint="Catch specific exception types that you explicitly handle.",
+                    )
+                )
+            elif isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"):
+                _record_bucket(metrics, "broad_except", rel_posix, f"{loc} except {node.type.id}")
+                if len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue)):
+                    _record_bucket(
+                        metrics,
+                        "silent_except_pass",
+                        rel_posix,
+                        f"{loc} except {node.type.id}: {type(node.body[0]).__name__.lower()}",
+                    )
+            if node.type is not None:
+                visit(node.type, cc_box, prefix, False, in_scope)
+            for stmt in node.body:
+                visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.Match):
+            if cc_box is not None:
+                cc_box[0] += len(node.cases)
+            visit(node.subject, cc_box, prefix, False, in_scope)
+            for case in node.cases:
+                visit(case.pattern, cc_box, prefix, False, in_scope)
+                if case.guard is not None:
+                    visit(case.guard, cc_box, prefix, False, in_scope)
+                for stmt in case.body:
+                    visit(stmt, cc_box, prefix, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.ImportFrom):
+            handle_import_from(node, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.Import):
+            handle_import(node, in_runtime, in_scope)
+            return
+        if isinstance(node, ast.AnnAssign):
+            if _is_bare_any_annotation(node.annotation):
+                target_label = ast.unparse(node.target)
+                hard_violations.append(
+                    Violation(
+                        rule_id="quality.bare_any",
+                        location=f"{loc_prefix}{node.lineno}",
+                        message=f"annotated assignment {target_label!r} uses explicit bare Any",
+                        hint="Use a concrete type, Protocol, or object instead of bare Any.",
+                    )
+                )
+            visit(node.target, cc_box, prefix, False, in_scope)
+            visit(node.annotation, cc_box, prefix, False, in_scope)
+            if node.value is not None:
+                visit(node.value, cc_box, prefix, False, in_scope)
+            return
+        if isinstance(node, ast.Assert):
+            _record_bucket(metrics, "assert_in_src", rel_posix, f"{loc_prefix}{node.lineno}")
+            visit(node.test, cc_box, prefix, False, in_scope)
+            if node.msg is not None:
+                visit(node.msg, cc_box, prefix, False, in_scope)
+            return
+        if isinstance(node, ast.BoolOp):
+            if cc_box is not None:
+                cc_box[0] += len(node.values) - 1
+            for val_expr in node.values:
+                visit(val_expr, cc_box, prefix, False, in_scope)
+            return
+        if isinstance(node, ast.IfExp):
+            if cc_box is not None:
+                cc_box[0] += 1
+            visit(node.test, cc_box, prefix, False, in_scope)
+            visit(node.body, cc_box, prefix, False, in_scope)
+            visit(node.orelse, cc_box, prefix, False, in_scope)
+            return
+        if isinstance(node, ast.comprehension):
+            if cc_box is not None:
+                cc_box[0] += 1 + len(node.ifs)
+            visit(node.target, cc_box, prefix, False, in_scope)
+            visit(node.iter, cc_box, prefix, False, in_scope)
+            for if_clause in node.ifs:
+                visit(if_clause, cc_box, prefix, False, in_scope)
+            return
+        for field_val in node.__dict__.values():
+            if isinstance(field_val, ast.AST):
+                visit(field_val, cc_box, prefix, False, in_scope)
+            elif isinstance(field_val, list):
+                for item in field_val:
+                    if isinstance(item, ast.AST):
+                        visit(item, cc_box, prefix, False, in_scope)
+
+    for stmt in tree.body:
+        visit(stmt, None, "", True, False)
+
+    if pending_tgts is not None:
+        raw_tgt_edges[mod_name] = pending_tgts
 
 
-def _extract_exported_symbols(mod: ParsedModule) -> set[str]:
+def _extract_exported_symbols_from_tree(tree: ast.Module) -> set[str]:
     """Collect symbols statically defined, imported, or declared in __all__/_EXPORT_MAP/_LAZY_IMPORTS."""
     symbols: set[str] = set()
-    for node in mod.tree.body:
+    for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             symbols.add(node.name)
         elif isinstance(node, ast.Assign):
@@ -977,6 +1133,10 @@ def _extract_exported_symbols(mod: ParsedModule) -> set[str]:
     return symbols
 
 
+def _extract_exported_symbols(mod: ParsedModule) -> set[str]:
+    return _extract_exported_symbols_from_tree(mod.tree)
+
+
 def _find_top_assignment(tree: ast.Module, name: str) -> tuple[int, ast.expr] | None:
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -989,97 +1149,76 @@ def _find_top_assignment(tree: ast.Module, name: str) -> tuple[int, ast.expr] | 
     return None
 
 
-def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: ScanMetrics) -> None:
-    """Verify declared string-based lazy import maps resolve to real modules and symbols."""
-    exported_cache: dict[str, set[str]] = {}
+def _collect_lazy_map_data(
+    rel_posix: str,
+    mod_name: str,
+    source_non_empty: bool,
+    tree: ast.Module,
+) -> tuple[list[tuple[str, str, str | None]], list[Violation]]:
+    """Extract lazy-import target references and structural errors from a single module AST."""
+    targets: list[tuple[str, str, str | None]] = []
+    errors: list[Violation] = []
 
-    def verify_target(src_loc: str, mod_name: str, sym_name: str | None) -> None:
-        if not mod_name.startswith("penna"):
-            return
-        target_mod = modules_by_name.get(mod_name)
-        if target_mod is None:
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="magic.lazy_target_broken",
-                    location=src_loc,
-                    message=f"lazy import target module {mod_name!r} does not exist",
-                    hint="Update the lazy map to point at the current module path.",
-                )
-            )
-            return
-        if sym_name is None:
-            return
-        if mod_name not in exported_cache:
-            exported_cache[mod_name] = _extract_exported_symbols(target_mod)
-        sub_mod_name = f"{mod_name}.{sym_name}"
-        if sym_name not in exported_cache[mod_name] and sub_mod_name not in modules_by_name:
-            metrics.hard_violations.append(
-                Violation(
-                    rule_id="magic.lazy_target_broken",
-                    location=src_loc,
-                    message=f"lazy import symbol {mod_name}.{sym_name} not found in target AST",
-                    hint="Ensure the symbol exists in the target module or update the lazy table.",
-                )
-            )
-
-    root_mod = modules_by_name.get("penna")
-    if root_mod is not None:
-        found = _find_top_assignment(root_mod.tree, "_LAZY")
+    if mod_name == "penna":
+        found = _find_top_assignment(tree, "_LAZY")
         if found and isinstance(found[1], ast.Dict):
             for k, v in zip(found[1].keys, found[1].values, strict=True):
-                if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, ast.Constant) and isinstance(v.value, str):
-                    verify_target(f"src/penna/__init__.py:{v.lineno}", f"penna.{v.value}", k.value)
-
-    app_mod = modules_by_name.get("penna.cli.app")
-    if app_mod is not None:
-        found = _find_top_assignment(app_mod.tree, "_LAZY_IMPORTS")
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and isinstance(v, ast.Constant)
+                    and isinstance(v.value, str)
+                ):
+                    targets.append((f"src/penna/__init__.py:{v.lineno}", f"penna.{v.value}", k.value))
+    elif mod_name == "penna.cli.app":
+        found = _find_top_assignment(tree, "_LAZY_IMPORTS")
         if found and isinstance(found[1], ast.Dict):
             for v in found[1].values:
                 if isinstance(v, ast.Tuple) and len(v.elts) == 2:
                     m_elt, a_elt = v.elts
                     if isinstance(m_elt, ast.Constant) and isinstance(m_elt.value, str):
-                        attr = a_elt.value if isinstance(a_elt, ast.Constant) and isinstance(a_elt.value, str) else None
-                        verify_target(f"src/penna/cli/app.py:{v.lineno}", m_elt.value, attr)
-
-    cmd_mod = modules_by_name.get("penna.cli.commands")
-    if cmd_mod is not None:
-        found = _find_top_assignment(cmd_mod.tree, "_EXPORT_MAP")
+                        attr = (
+                            a_elt.value
+                            if isinstance(a_elt, ast.Constant) and isinstance(a_elt.value, str)
+                            else None
+                        )
+                        targets.append((f"src/penna/cli/app.py:{v.lineno}", m_elt.value, attr))
+    elif mod_name == "penna.cli.commands":
+        found = _find_top_assignment(tree, "_EXPORT_MAP")
         if found and isinstance(found[1], ast.Dict):
             for k, v in zip(found[1].keys, found[1].values, strict=True):
-                if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, ast.Constant) and isinstance(v.value, str):
-                    verify_target(
-                        f"src/penna/cli/commands/__init__.py:{v.lineno}",
-                        f"penna.cli.commands.{v.value}",
-                        k.value,
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and isinstance(v, ast.Constant)
+                    and isinstance(v.value, str)
+                ):
+                    targets.append(
+                        (
+                            f"src/penna/cli/commands/__init__.py:{v.lineno}",
+                            f"penna.cli.commands.{v.value}",
+                            k.value,
+                        )
                     )
-
-    launch_mod = modules_by_name.get("penna.cli.launch")
-    if launch_mod is not None:
-        found = _find_top_assignment(launch_mod.tree, "_BACKGROUND_PRELOAD_MODULES")
+    elif mod_name == "penna.cli.launch":
+        found = _find_top_assignment(tree, "_BACKGROUND_PRELOAD_MODULES")
         if found and isinstance(found[1], (ast.Tuple, ast.List)):
             for elt in found[1].elts:
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                    verify_target(f"src/penna/cli/launch.py:{elt.lineno}", elt.value, None)
+                    targets.append((f"src/penna/cli/launch.py:{elt.lineno}", elt.value, None))
 
-    for rel_posix in sorted(LAZY_BARREL_MODULES):
-        parts = ["penna", *Path(rel_posix).with_suffix("").parts]
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        barrel_name = ".".join(parts)
-        barrel_mod = modules_by_name.get(barrel_name)
-        if barrel_mod is None or not barrel_mod.source.strip():
-            continue
-        found = _find_top_assignment(barrel_mod.tree, "_LAZY_IMPORTS")
+    if rel_posix in LAZY_BARREL_MODULES and source_non_empty:
+        found = _find_top_assignment(tree, "_LAZY_IMPORTS")
         if found is None or not isinstance(found[1], ast.Dict):
-            metrics.hard_violations.append(
+            errors.append(
                 Violation(
                     rule_id="magic.lazy_target_broken",
                     location=f"src/penna/{rel_posix}:1",
-                    message=f"lazy barrel {barrel_name} must define a static dict literal _LAZY_IMPORTS",
+                    message=f"lazy barrel {mod_name} must define a static dict literal _LAZY_IMPORTS",
                     hint="Declare _LAZY_IMPORTS as a dict mapping export names to (module, attr) tuples.",
                 )
             )
-            continue
+            return targets, errors
         lazy_keys: set[str] = set()
         for k, v in zip(found[1].keys, found[1].values, strict=True):
             if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
@@ -1093,9 +1232,9 @@ def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: S
                     and isinstance(a_elt, ast.Constant)
                     and isinstance(a_elt.value, str)
                 ):
-                    verify_target(f"src/penna/{rel_posix}:{v.lineno}", m_elt.value, a_elt.value)
+                    targets.append((f"src/penna/{rel_posix}:{v.lineno}", m_elt.value, a_elt.value))
                     continue
-            metrics.hard_violations.append(
+            errors.append(
                 Violation(
                     rule_id="magic.lazy_target_broken",
                     location=f"src/penna/{rel_posix}:{k.lineno}",
@@ -1103,17 +1242,17 @@ def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: S
                     hint="Use a static ('penna.subpkg.mod', 'symbol') tuple.",
                 )
             )
-        all_found = _find_top_assignment(barrel_mod.tree, "__all__")
+        all_found = _find_top_assignment(tree, "__all__")
         if all_found is not None and isinstance(all_found[1], (ast.List, ast.Tuple)):
             local_defs = {
                 node.name
-                for node in barrel_mod.tree.body
+                for node in tree.body
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             }
             for elt in all_found[1].elts:
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     if elt.value not in lazy_keys and elt.value not in local_defs:
-                        metrics.hard_violations.append(
+                        errors.append(
                             Violation(
                                 rule_id="magic.lazy_target_broken",
                                 location=f"src/penna/{rel_posix}:{elt.lineno}",
@@ -1121,6 +1260,55 @@ def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: S
                                 hint="Add the export to _LAZY_IMPORTS or remove it from __all__.",
                             )
                         )
+    return targets, errors
+
+
+def _verify_collected_lazy_maps(
+    lazy_data_by_mod: dict[str, tuple[list[tuple[str, str, str | None]], list[Violation]]],
+    all_mods: set[str],
+    exported_by_mod: dict[str, set[str]],
+    metrics: ScanMetrics,
+) -> None:
+    """Verify collected lazy import entries against discovered modules and exported symbol tables."""
+    ordered_mods: list[str] = ["penna", "penna.cli.app", "penna.cli.commands", "penna.cli.launch"]
+    for rel_posix in sorted(LAZY_BARREL_MODULES):
+        parts = ["penna", *Path(rel_posix).with_suffix("").parts]
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        ordered_mods.append(".".join(parts))
+
+    for mod_key in ordered_mods:
+        entry = lazy_data_by_mod.get(mod_key)
+        if entry is None:
+            continue
+        targets, errors = entry
+        metrics.hard_violations.extend(errors)
+        for src_loc, target_mod_name, sym_name in targets:
+            if not target_mod_name.startswith("penna"):
+                continue
+            if target_mod_name not in all_mods:
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="magic.lazy_target_broken",
+                        location=src_loc,
+                        message=f"lazy import target module {target_mod_name!r} does not exist",
+                        hint="Update the lazy map to point at the current module path.",
+                    )
+                )
+                continue
+            if sym_name is None:
+                continue
+            exported = exported_by_mod.get(target_mod_name, set())
+            sub_mod_name = f"{target_mod_name}.{sym_name}"
+            if sym_name not in exported and sub_mod_name not in all_mods:
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="magic.lazy_target_broken",
+                        location=src_loc,
+                        message=f"lazy import symbol {target_mod_name}.{sym_name} not found in target AST",
+                        hint="Ensure the symbol exists in the target module or update the lazy table.",
+                    )
+                )
 
 
 def _find_undefined_names(source: str, filename: str) -> list[tuple[int, str, str]]:
@@ -1141,8 +1329,6 @@ def _find_undefined_names(source: str, filename: str) -> list[tuple[int, str, st
             collect_mod_defs(child, False)
 
     collect_mod_defs(table, True)
-    # Also respect any `import *` fallback at module scope? Wait: worker_src is pure stdlib,
-    # flag unresolved references strictly so undefined names cannot hide behind wildcards.
     undefined: list[tuple[int, str, str]] = []
 
     def check_scope(tbl: symtable.SymbolTable, is_root: bool) -> None:
@@ -1159,37 +1345,48 @@ def _find_undefined_names(source: str, filename: str) -> list[tuple[int, str, st
     return undefined
 
 
-def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanMetrics) -> None:
-    """Statically parse and security-check embedded WORKER_SOURCE in tools/remote/worker_src.py."""
-    worker_mod = modules_by_name.get("penna.tools.remote.worker_src")
-    if worker_mod is None:
-        return
-    found = _find_top_assignment(worker_mod.tree, "WORKER_SOURCE")
+def _extract_worker_source_entry(
+    rel_posix: str, tree: ast.Module
+) -> tuple[str, int | None, str | None]:
+    found = _find_top_assignment(tree, "WORKER_SOURCE")
     if found is None:
+        return (rel_posix, None, None)
+    lineno, expr = found
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return (rel_posix, lineno, expr.value)
+    return (rel_posix, lineno, None)
+
+
+def _scan_worker_source_entry(
+    entry: tuple[str, int | None, str | None] | None, metrics: ScanMetrics
+) -> None:
+    """Statically parse and security-check embedded WORKER_SOURCE in tools/remote/worker_src.py."""
+    if entry is None:
+        return
+    rel_posix, lineno, worker_src = entry
+    if lineno is None:
         metrics.hard_violations.append(
             Violation(
                 rule_id="security.worker_source_syntax",
-                location=f"src/penna/{worker_mod.rel_posix}:1",
+                location=f"src/penna/{rel_posix}:1",
                 message="missing top-level WORKER_SOURCE assignment",
                 hint="Assign WORKER_SOURCE to a static string literal containing the remote worker script.",
             )
         )
         return
-    lineno, expr = found
-    if not (isinstance(expr, ast.Constant) and isinstance(expr.value, str)):
+    if worker_src is None:
         metrics.hard_violations.append(
             Violation(
                 rule_id="security.worker_source_syntax",
-                location=f"src/penna/{worker_mod.rel_posix}:{lineno}",
+                location=f"src/penna/{rel_posix}:{lineno}",
                 message="WORKER_SOURCE must be a static string literal",
                 hint="Use a plain triple-quoted string literal so guard.py can verify its AST.",
             )
         )
         return
 
-    worker_src = expr.value
     line_offset = lineno - 1
-    virtual_name = f"src/penna/{worker_mod.rel_posix}::WORKER_SOURCE"
+    virtual_name = f"src/penna/{rel_posix}::WORKER_SOURCE"
     try:
         tree = ast.parse(worker_src, filename=virtual_name)
         compile(tree, virtual_name, "exec")
@@ -1198,7 +1395,7 @@ def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanM
         metrics.hard_violations.append(
             Violation(
                 rule_id="security.worker_source_syntax",
-                location=f"src/penna/{worker_mod.rel_posix}:{err_line}",
+                location=f"src/penna/{rel_posix}:{err_line}",
                 message=f"invalid Python syntax in WORKER_SOURCE: {exc.msg}",
                 hint="Fix the syntax error inside WORKER_SOURCE.",
             )
@@ -1209,7 +1406,7 @@ def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanM
         node_line = line_offset + (
             node.lineno if isinstance(node, (ast.stmt, ast.expr, ast.excepthandler)) else 1
         )
-        loc = f"src/penna/{worker_mod.rel_posix}:{node_line}"
+        loc = f"src/penna/{rel_posix}:{node_line}"
         if isinstance(node, ast.ExceptHandler) and node.type is None:
             metrics.hard_violations.append(
                 Violation(
@@ -1245,11 +1442,18 @@ def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanM
         metrics.hard_violations.append(
             Violation(
                 rule_id="security.worker_source_undefined_name",
-                location=f"src/penna/{worker_mod.rel_posix}:{line_offset + scope_line}",
+                location=f"src/penna/{rel_posix}:{line_offset + scope_line}",
                 message=f"undefined name {var_name!r} referenced in WORKER_SOURCE scope {scope_name!r}",
                 hint="Import or define the symbol inside WORKER_SOURCE (it runs standalone without penna).",
             )
         )
+
+
+def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanMetrics) -> None:
+    worker_mod = modules_by_name.get("penna.tools.remote.worker_src")
+    if worker_mod is None:
+        return
+    _scan_worker_source_entry(_extract_worker_source_entry(worker_mod.rel_posix, worker_mod.tree), metrics)
 
 
 def _scan_web_oversized_files(root: Path, metrics: ScanMetrics) -> None:
@@ -1293,7 +1497,7 @@ def _scan_tests_integrity(tests_dir: Path, metrics: ScanMetrics) -> None:
 
     for py in sorted(tests_dir.rglob("test_*.py")):
         src = py.read_text(encoding="utf-8")
-        if "assert" not in src or "True" not in src:
+        if not TAUTOLOGICAL_ASSERT_PREFILTER_RE.search(src):
             continue
         rel = py.relative_to(tests_dir.parent).as_posix()
         tree = ast.parse(src, filename=str(py))
@@ -1310,7 +1514,13 @@ def _scan_tests_integrity(tests_dir: Path, metrics: ScanMetrics) -> None:
                     )
 
 
-def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
+def scan_repo(root: Path, *, keep_trees: bool = True) -> tuple[list[ParsedModule], ScanMetrics]:
+    """Scan src/penna/, web/src/, and tests/ in a single AST and token pass per module.
+
+    When keep_trees is False, each module's source and AST are released immediately after
+    scanning (ParsedModule.source is '' and ParsedModule.tree is a shared empty Module)
+    so callers that only consume ScanMetrics and file counts avoid retaining all ASTs.
+    """
     pkg_dir = root / "src" / "penna"
     metrics = ScanMetrics()
 
@@ -1335,32 +1545,94 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
             )
         )
 
-    modules = parse_penna_modules(pkg_dir)
-    modules_by_name = {m.mod_name: m for m in modules}
-    all_mods = set(modules_by_name)
-    non_empty_mods = {m.mod_name for m in modules if m.source.strip()}
+    entries: list[tuple[Path, str, str, str, tuple[str, ...]]] = []
+    for py in sorted(pkg_dir.rglob("*.py")):
+        rel_posix, mod_name, subpkg, pkg_parts = _module_identity(py, pkg_dir)
+        entries.append((py, rel_posix, mod_name, subpkg, pkg_parts))
 
-    for mod in modules:
-        _scan_comments_and_chars(mod, metrics)
-        _scan_packed_lines(mod, metrics)
-        _scan_module_docstring(mod, metrics)
-        _scan_os_environ(mod, metrics)
-        _scan_cli_render_boundary(mod, metrics)
-        _scan_imports_and_deferred(mod, all_mods, non_empty_mods, metrics)
-        _scan_ast_quality_and_magic(mod, metrics)
-        line_count = len(mod.source.splitlines())
+    all_mods = {mod_name for _, _, mod_name, _, _ in entries}
+    non_empty_mods: set[str] = set()
+    raw_tgt_edges: dict[str, set[str]] = {}
+    exported_by_mod: dict[str, set[str]] = {}
+    lazy_data_by_mod: dict[str, tuple[list[tuple[str, str, str | None]], list[Violation]]] = {}
+    worker_source_entry: tuple[str, int | None, str | None] | None = None
+    modules: list[ParsedModule] = []
+
+    for py, rel_posix, mod_name, subpkg, pkg_parts in entries:
+        source = py.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        source_non_empty = bool(source.strip())
+        if source_non_empty:
+            non_empty_mods.add(mod_name)
+
+        _scan_lines_and_tokens(
+            rel_posix, source, lines, metrics, check_comments=True, check_packed=True
+        )
+        tree = ast.parse(source, filename=str(py))
+        _scan_module_ast(
+            rel_posix,
+            mod_name,
+            subpkg,
+            pkg_parts,
+            source_non_empty,
+            tree,
+            all_mods,
+            raw_tgt_edges,
+            metrics,
+        )
+        exported_by_mod[mod_name] = _extract_exported_symbols_from_tree(tree)
+        if mod_name in _LAZY_MAP_SOURCE_MODS or rel_posix in LAZY_BARREL_MODULES:
+            lazy_data_by_mod[mod_name] = _collect_lazy_map_data(
+                rel_posix, mod_name, source_non_empty, tree
+            )
+        if mod_name == "penna.tools.remote.worker_src":
+            worker_source_entry = _extract_worker_source_entry(rel_posix, tree)
+
+        line_count = len(lines)
         if line_count > OVERSIZED_MODULE_LINE_CAP:
-            metrics.buckets["oversized_modules"][mod.rel_posix] = line_count
-            metrics.bucket_locations["oversized_modules"][mod.rel_posix].append(
-                f"src/penna/{mod.rel_posix}:1 ({line_count}L > {OVERSIZED_MODULE_LINE_CAP}L)"
+            metrics.buckets["oversized_modules"][rel_posix] = line_count
+            metrics.bucket_locations["oversized_modules"][rel_posix].append(
+                f"src/penna/{rel_posix}:1 ({line_count}L > {OVERSIZED_MODULE_LINE_CAP}L)"
             )
 
-    for mod in modules:
-        fanout = len(metrics.mod_graph.get(mod.mod_name, set()))
+        if keep_trees:
+            modules.append(
+                ParsedModule(
+                    path=py,
+                    rel_posix=rel_posix,
+                    mod_name=mod_name,
+                    subpkg=subpkg,
+                    pkg_parts=pkg_parts,
+                    source=source,
+                    tree=tree,
+                )
+            )
+        else:
+            modules.append(
+                ParsedModule(
+                    path=py,
+                    rel_posix=rel_posix,
+                    mod_name=mod_name,
+                    subpkg=subpkg,
+                    pkg_parts=pkg_parts,
+                    source="",
+                    tree=_EMPTY_AST_MODULE,
+                )
+            )
+        del tree, source, lines
+
+    for src_mod, tgts in raw_tgt_edges.items():
+        dst_edges = metrics.mod_graph[src_mod]
+        for tgt in tgts:
+            if tgt in non_empty_mods:
+                dst_edges.add(tgt)
+
+    for _, rel_posix, mod_name, _, _ in entries:
+        fanout = len(metrics.mod_graph.get(mod_name, set()))
         if fanout > HIGH_FANOUT_MODULE_CAP:
-            metrics.buckets["high_fanout_modules"][mod.rel_posix] = fanout
-            metrics.bucket_locations["high_fanout_modules"][mod.rel_posix].append(
-                f"src/penna/{mod.rel_posix}:1 ({fanout} internal modules > {HIGH_FANOUT_MODULE_CAP})"
+            metrics.buckets["high_fanout_modules"][rel_posix] = fanout
+            metrics.bucket_locations["high_fanout_modules"][rel_posix].append(
+                f"src/penna/{rel_posix}:1 ({fanout} internal modules > {HIGH_FANOUT_MODULE_CAP})"
             )
 
     # Subpackage allowlist & cycle checks
@@ -1399,8 +1671,8 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
             )
         )
 
-    _check_static_lazy_maps(modules_by_name, metrics)
-    _scan_worker_source(modules_by_name, metrics)
+    _verify_collected_lazy_maps(lazy_data_by_mod, all_mods, exported_by_mod, metrics)
+    _scan_worker_source_entry(worker_source_entry, metrics)
     _scan_web_oversized_files(root, metrics)
     _scan_tests_integrity(root / "tests", metrics)
     return modules, metrics
@@ -1465,7 +1737,7 @@ def evaluate_guard(
     strict_stale: bool = False,
     preparsed: tuple[list[ParsedModule], ScanMetrics] | None = None,
 ) -> GuardReport:
-    modules, metrics = preparsed if preparsed is not None else scan_repo(root)
+    modules, metrics = preparsed if preparsed is not None else scan_repo(root, keep_trees=False)
     report = GuardReport(files_scanned=len(modules))
     report.violations.extend(metrics.hard_violations)
     _check_waivers(baseline.waivers, report)
@@ -1574,7 +1846,7 @@ def build_baseline_from_repo(
     existing: Baseline | None = None,
     with_mypy_cli: bool = True,
 ) -> Baseline:
-    _, metrics = scan_repo(root)
+    _, metrics = scan_repo(root, keep_trees=False)
     cap = existing.complexity_cap if existing is not None else 40
     cc_over = {k: v for k, v in sorted(metrics.complexity_cc.items()) if v > cap}
     buckets: dict[str, dict[str, int]] = {}
@@ -1603,7 +1875,7 @@ def tighten_baseline(
     with_mypy_cli: bool = False,
 ) -> list[str]:
     existing = load_baseline(baseline_path)
-    _, metrics = scan_repo(root)
+    _, metrics = scan_repo(root, keep_trees=False)
     changes: list[str] = []
 
     new_cc: dict[str, int] = {}

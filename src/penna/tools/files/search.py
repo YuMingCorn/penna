@@ -1,3 +1,5 @@
+"""Local and remote Glob and Grep file search tools with ignore and secret filtering."""
+
 from __future__ import annotations
 
 import fnmatch

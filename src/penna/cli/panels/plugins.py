@@ -1,6 +1,6 @@
-"""Declarative Plugin Packs inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0012).
+"""Declarative Plugin Packs inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0007).
 
-全域宣告式 Plugin Packs 檢視與管理面板（ADR 0012 純六鍵 D-pad Slot-Action List）。
+全域宣告式 Plugin Packs 檢視與管理面板（ADR 0007 純六鍵 D-pad Slot-Action List）。
 
 透過 `fetch_discovery`、`on_toggle`、`on_remove`、`on_trust` 與 `on_install` 回呼解耦，不直接耦合命令派發或設定寫入。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""

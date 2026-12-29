@@ -1,3 +1,5 @@
+"""Git repository root resolution and project trust boundary discovery helpers."""
+
 from __future__ import annotations
 
 import os

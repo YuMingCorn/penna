@@ -1,3 +1,5 @@
+"""WebFetch tool for fetching HTTP URLs and converting HTML responses to plain text."""
+
 from __future__ import annotations
 
 import asyncio

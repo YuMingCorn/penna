@@ -1,3 +1,5 @@
+"""Core tool definitions, execution context, output truncation, and deferred tool registry."""
+
 from __future__ import annotations
 
 import re

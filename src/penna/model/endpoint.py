@@ -1,3 +1,5 @@
+"""Shared model endpoint concurrency pools, slot reservations, and latency tracking."""
+
 from __future__ import annotations
 
 import asyncio
@@ -237,11 +239,18 @@ class Endpoint:
         """Update EWMA observed request latency (in ms) from a completed request duration in seconds."""
         if not math.isfinite(duration_s) or duration_s < 0.0:
             return
+        if not math.isfinite(alpha) or not (0.0 < alpha <= 1.0):
+            return
         sample_ms = max(0.1, duration_s * 1000.0)
-        if self._ewma_latency_ms is None:
+        if not math.isfinite(sample_ms):
+            return
+        prev = self._ewma_latency_ms
+        if prev is None or not math.isfinite(prev) or prev <= 0.0:
             self._ewma_latency_ms = sample_ms
         else:
-            self._ewma_latency_ms = alpha * sample_ms + (1.0 - alpha) * self._ewma_latency_ms
+            new_ewma = sample_ms if alpha == 1.0 else max(0.1, alpha * sample_ms + (1.0 - alpha) * prev)
+            if math.isfinite(new_ewma):
+                self._ewma_latency_ms = new_ewma
 
     def estimated_latency_ms(self, probe_latency_ms: float | None = None) -> float | None:
         """Return observed EWMA latency in ms, falling back to positive finite probe latency."""

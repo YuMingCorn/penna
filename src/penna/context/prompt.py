@@ -1,3 +1,5 @@
+"""System prompt templates, shell guidance, and frozen prefix block builders."""
+
 from __future__ import annotations
 
 import platform

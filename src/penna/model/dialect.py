@@ -1,3 +1,5 @@
+"""Local inference engine dialect detection, context window resolution, and slot parsing."""
+
 from __future__ import annotations
 
 import math

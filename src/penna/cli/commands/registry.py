@@ -1,3 +1,5 @@
+"""Slash command registry, App context container, and command dispatch helpers."""
+
 from __future__ import annotations
 
 import asyncio

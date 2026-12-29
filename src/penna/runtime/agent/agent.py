@@ -1,3 +1,5 @@
+"""Shared runtime services container and Agent lifecycle coordinator."""
+
 from __future__ import annotations
 
 import asyncio
@@ -32,30 +34,22 @@ from penna.model.pricing import estimate_cost_usd
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.agent.config import (
     CONFIG_DERIVATIONS,
-    POLICY_KEY,
-    POSITIVE_LIMITS,
     PROMPT_CONFIG_FIELDS,
     SCOPE_DERIVATIONS,
-    SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE,
-    SUBAGENT_FALLBACK_TOKEN_BUDGET,
     AgentScope,
     AskUserFn,
     BackgroundPermissionDecision,
     BackgroundPermissionQueue,
     BackgroundPermissionRequest,
     ChildSpec,
-    Derivation,
     Inherit,
     RunConfig,
     SteerFn,
     child_session,
     derive,
     new_run_limits,
-    new_subagent_run_limits,
     policy,
-    policy_of,
     resolve_subagent_token_budget,
-    resolve_token_budget,
     run_all_closers,
 )
 from penna.runtime.agent.wiring import (
@@ -919,32 +913,13 @@ class Agent:
 
 
 __all__ = [
-    "CONFIG_DERIVATIONS",
-    "POLICY_KEY",
-    "POSITIVE_LIMITS",
-    "PROMPT_CONFIG_FIELDS",
-    "SCOPE_DERIVATIONS",
-    "SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE",
-    "SUBAGENT_FALLBACK_TOKEN_BUDGET",
     "Agent",
-    "AgentScope",
     "AskUserFn",
     "BackgroundPermissionDecision",
-    "BackgroundPermissionQueue",
     "BackgroundPermissionRequest",
-    "ChildSpec",
-    "Derivation",
-    "Inherit",
     "RunConfig",
     "RuntimeServices",
     "SteerFn",
     "child_session",
-    "derive",
-    "new_run_limits",
-    "new_subagent_run_limits",
-    "policy",
-    "policy_of",
     "resolve_subagent_token_budget",
-    "resolve_token_budget",
-    "run_all_closers",
 ]

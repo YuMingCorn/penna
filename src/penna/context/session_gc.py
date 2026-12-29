@@ -1,6 +1,6 @@
 """Stale temporary artifact sweeping and explicit, lock-aware session garbage collection.
 
-Provides two separate hygiene operations aligned with ADR 0014:
+Provides two separate hygiene operations aligned with ADR 0010:
 
 1. ``sweep_stale_temp_artifacts`` removes only abandoned legacy ``%TEMP%/penna-artifacts/*``,
    ``%TEMP%/penna-out-*``, and ``.deleting-*`` tombstone directories older than ``max_age_days``

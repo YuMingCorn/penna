@@ -35,7 +35,6 @@ from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     INDEX_NAME,
     RESERVED_MEMORY_FILES,
-    ActivityRegistry,
     ConsolidationState,
     FileMemoryStore,
     MemoryConflictError,
@@ -58,6 +57,7 @@ from penna.context.memory.store import (
 )
 from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.utils import events as ev
+from penna.utils.events import ActivityRegistry
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import loads_untrusted
 from penna.utils.temp_files import write_atomic

@@ -1,3 +1,5 @@
+"""Local and remote file reading, pagination, image loading, and stale-read tracking."""
+
 from __future__ import annotations
 
 import base64

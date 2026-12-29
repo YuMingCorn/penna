@@ -80,9 +80,7 @@ if TYPE_CHECKING:
 from penna.web.approvals import ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.projection import (
-    MAX_LIVE_PAYLOAD_CHARS,
     RASTER_IMAGE_MEDIA_TYPES,
-    attachment_url,
     cap_payload_text,
     first_user_preview,
     is_display_subagent_row,
@@ -112,11 +110,9 @@ from penna.web.turns import (
 )
 
 __all__ = [
-    "MAX_LIVE_PAYLOAD_CHARS",
     "RASTER_IMAGE_MEDIA_TYPES",
     "ManagedSession",
     "SessionManager",
-    "attachment_url",
     "cap_payload_text",
     "project_messages_for_web",
 ]

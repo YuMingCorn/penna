@@ -1,3 +1,5 @@
+"""Interactive and non-interactive workspace trust checks for local and SSH targets."""
+
 from __future__ import annotations
 
 import sys

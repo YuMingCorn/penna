@@ -1,3 +1,5 @@
+"""Lightweight symbol outline and repository map extraction tools."""
+
 from __future__ import annotations
 
 import ast

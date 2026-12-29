@@ -1,3 +1,5 @@
+"""Immutable TUI state models, focus ordering, card reducers, and state store."""
+
 from __future__ import annotations
 
 import threading

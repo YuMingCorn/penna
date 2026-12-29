@@ -1,3 +1,5 @@
+"""Command-line argument parsing, validation, and subcommand help formatting."""
+
 from __future__ import annotations
 
 import sys

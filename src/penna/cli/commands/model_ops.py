@@ -1,3 +1,5 @@
+"""Model node registration, probing, role routing, and panel callback helpers."""
+
 from __future__ import annotations
 
 import asyncio
@@ -78,6 +80,10 @@ from penna.model.pool import (
     resolve_api_key,
 )
 from penna.model.providers import make_model
+from penna.permission.engine import (
+    CLASSIFIER_DISABLED_JUDGES_REASON,
+    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+)
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -182,9 +188,6 @@ def _key_label(ncfg: ModelNodeConfig) -> str:
         return f"env:{ncfg.api_key_env}"
     return mask_api_key(ncfg.api_key) or "—"
 
-CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：llm_judges_enabled 未啟用（請至使用者設定開啟），改回詢問"
-
-CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
 
 def _classifier_timeout(app: App) -> float:
     val = getattr(app.cfg, "classifier_timeout", None)

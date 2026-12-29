@@ -1,3 +1,5 @@
+"""Git worktree manager for isolated task branches, dirty status checks, merging, and cleanup."""
+
 from __future__ import annotations
 
 import ctypes

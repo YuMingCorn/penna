@@ -1,3 +1,5 @@
+"""Core agent turn state machine and async query event loop."""
+
 from __future__ import annotations
 
 import asyncio

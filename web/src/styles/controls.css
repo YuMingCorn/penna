@@ -1,0 +1,213 @@
+/* ==================== Unified Tags, Badges, Buttons & Form Controls ==================== */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tag-warn {
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.tag-danger {
+  border-color: rgba(248, 113, 113, 0.4);
+  color: var(--rose);
+  background: var(--rose-soft);
+}
+
+.tag-accent {
+  border-color: rgba(251, 146, 60, 0.4);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.btn-term,
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out), transform var(--dur-press) var(--ease-out);
+}
+
+.btn-term:hover:not(:disabled),
+.btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.btn-term:disabled,
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.btn-term.primary,
+.btn-primary {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: #090808;
+  font-weight: 600;
+}
+
+.btn-term.primary:hover:not(:disabled),
+.btn-primary:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: #ffffff;
+}
+
+.btn-term.primary .kbd,
+.btn-primary .kbd {
+  background: rgba(9, 8, 8, 0.12);
+  border-color: rgba(9, 8, 8, 0.24);
+  color: #090808;
+}
+
+.btn-warn {
+  background: var(--amber-soft);
+  border-color: rgba(251, 191, 36, 0.38);
+  color: var(--amber);
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: rgba(251, 191, 36, 0.2);
+}
+
+.btn-term.danger,
+.btn-danger {
+  background: var(--rose-soft);
+  border-color: rgba(248, 113, 113, 0.38);
+  color: var(--rose);
+}
+
+.btn-term.danger:hover:not(:disabled),
+.btn-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.btn-ok {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.38);
+  color: var(--emerald);
+}
+
+.btn-ok:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.22);
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.btn-icon:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.select,
+.input {
+  height: 32px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  outline: none;
+  transition: border-color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+
+.select:focus,
+.input:focus {
+  border-color: var(--border-focus);
+  background: var(--bg-panel);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.badge-info {
+  background: var(--accent-soft);
+  border-color: rgba(251, 146, 60, 0.35);
+  color: var(--accent-text);
+}
+
+.badge-ok {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.35);
+  color: var(--emerald);
+}
+
+.badge-warn {
+  background: var(--amber-soft);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--amber);
+}
+
+.badge-danger {
+  background: var(--rose-soft);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: var(--rose);
+}
+
+.badge-muted {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+}
+
+/* Optical icon alignment inside interactive controls & badges */
+.btn svg,
+.btn-term svg,
+.header-pill-btn svg,
+.starter-chip svg,
+.tag svg,
+.badge svg,
+.surface-icon svg,
+.composer-project-btn svg {
+  flex-shrink: 0;
+}
+

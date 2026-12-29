@@ -1,3 +1,5 @@
+"""Interactive input router, queued line buffer, and prompt choice helpers."""
+
 from __future__ import annotations
 
 import asyncio

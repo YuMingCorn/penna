@@ -1,3 +1,5 @@
+"""MCP package exports for stdio and HTTP clients, server management, and resource tools."""
+
 from __future__ import annotations
 
 from penna.tools.mcp.client import (
