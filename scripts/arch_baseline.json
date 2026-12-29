@@ -147,7 +147,7 @@
     "runtime/core/loop.py": 22,
     "runtime/core/loop_guard.py": 15,
     "runtime/core/replay.py": 26,
-    "runtime/subagent/policy.py": 17,
+    "runtime/subagent/policy.py": 16,
     "runtime/subagent/registry.py": 1,
     "runtime/subagent/runner.py": 12,
     "runtime/subagent/slots.py": 3,
@@ -268,7 +268,7 @@
   "missing_module_docstrings": {},
   "oversized_modules": {
     "cli/panels/model.py": 1519,
-    "context/compact.py": 1641,
+    "context/compact.py": 1635,
     "context/session.py": 1554
   },
   "high_fanout_modules": {
@@ -548,10 +548,10 @@
         "pypdf",
         "playwright"
       ],
-      "max_total_modules": 88,
+      "max_total_modules": 87,
       "max_penna_modules": 2,
       "max_tracemalloc_kib": 286.7,
-      "max_median_ms": 118.5,
+      "max_median_ms": 118.0,
       "known_penna_modules": [
         "penna",
         "penna.cli"

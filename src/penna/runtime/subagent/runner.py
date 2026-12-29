@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
+from weakref import WeakKeyDictionary
 
 from penna.config.defaults import float_constant
 from penna.config.modes import MODES, never_asks
@@ -43,7 +44,7 @@ from penna.runtime.subagent.policy import (
     escape_subagent_control_tags,
     format_assigned_task,
     format_report_header,
-    format_subagent_report,
+    format_subagent_report_with_spill,
     next_subagent_id,
     parse_spawn_request,
     release_subagent_id,
@@ -272,8 +273,27 @@ def _make_bg_can_use_tool(parent: Agent, agent_name: str) -> CanUseTool:
     return bg_can_use_tool
 
 
+_PENDING_BG_SPAWNS: WeakKeyDictionary[BackgroundTaskRunner, int] = WeakKeyDictionary()
+
+
+def _try_reserve_bg_spawn(runner: BackgroundTaskRunner, limit: int) -> int | None:
+    live = runner.live_count() + _PENDING_BG_SPAWNS.get(runner, 0)
+    if live >= limit:
+        return live
+    _PENDING_BG_SPAWNS[runner] = _PENDING_BG_SPAWNS.get(runner, 0) + 1
+    return None
+
+
+def _release_bg_spawn(runner: BackgroundTaskRunner) -> None:
+    cur = _PENDING_BG_SPAWNS.get(runner, 0)
+    if cur <= 1:
+        _PENDING_BG_SPAWNS.pop(runner, None)
+    else:
+        _PENDING_BG_SPAWNS[runner] = cur - 1
+
+
 async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None, wt_id: str,
-                             emitter: ToolContext) -> str:
+                             emitter: ToolContext, *, delete_empty_branch: bool = False) -> str:
     """Clean up an isolated subagent worktree when unchanged, or keep and report its path/branch for review."""
     if wt_mgr is None or wt is None:
         return ""
@@ -281,7 +301,13 @@ async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None
         dirty = await asyncio.to_thread(wt_mgr.dirty, wt_id)
         ahead = await asyncio.to_thread(wt_mgr.commits_ahead, wt_id)
         if not dirty and ahead == 0:
-            if await asyncio.to_thread(wt_mgr.remove, wt_id):
+            force_rm = bool(delete_empty_branch and wt.created)
+            removed = (
+                await asyncio.to_thread(wt_mgr.remove, wt_id, force=True)
+                if force_rm
+                else await asyncio.to_thread(wt_mgr.remove, wt_id)
+            )
+            if removed:
                 emitter.send(ev.WorktreeRemoved(task_id=wt_id, path=str(wt.path), branch=wt.branch, merged=False))
             return f"worktree {wt.path} (branch {wt.branch}) had no changes and was removed"
         return (f"worktree kept for review/merge: path={wt.workdir}, branch={wt.branch} "
@@ -515,8 +541,9 @@ async def _finish_bg_job_report(
     final_note = with_stopped_jobs(with_handover(ctx.note, handed), stopped)
     if wt_note:
         final_note = append_note(final_note, wt_note)
-    text, stop, turns, final = format_subagent_report(
-        ctx.name, done, final_note, metrics=metrics, child_session=ctx.child.scope.session
+    text, stop, turns, final, saved_path = format_subagent_report_with_spill(
+        ctx.name, done, final_note, metrics=metrics,
+        child_session=ctx.child.scope.session, spill_session=ctx.parent.scope.session,
     )
     ctx.registry.record_result(ctx.name, stop, final)
     ctx.registry.note(ctx.name, f"■ 結束（{stop}）：{final[:300]}")
@@ -530,7 +557,7 @@ async def _finish_bg_job_report(
         metrics=metrics,
     )
     await announce_stop(ctx.parent, ctx.bg_tctx, ctx.agent_type, ctx.desc, stop, final)
-    return SubagentReport(text, stop_reason=stop, failed=(stop != "end_turn"))
+    return SubagentReport(text, stop_reason=stop, failed=(stop != "end_turn"), full_output_path=saved_path)
 
 
 async def _execute_bg_job(
@@ -644,7 +671,11 @@ def _build_bg_launch_output(
     return ToolOutput("\n".join(lines))
 
 
-async def _launch_background_subagent(ctx: _SubagentRun) -> ToolOutput:
+async def _launch_background_subagent(
+    ctx: _SubagentRun,
+    *,
+    release_bg_slot: Callable[[], None] = lambda: None,
+) -> ToolOutput:
     write_lock = ctx.parent.services.shared_workspace_lock(ctx.child.scope.workdir) if ctx.needs_shared_write_lock else None
     bg_slots = ctx.parent.services.bg_subagent_slots(ctx.bg_concurrency)
 
@@ -662,13 +693,17 @@ async def _launch_background_subagent(ctx: _SubagentRun) -> ToolOutput:
             agent_name=ctx.name, worktree_id=ctx.wt_id if ctx.wt is not None else "",
             worktree_branch=ctx.wt.branch if ctx.wt is not None else "")
     except TaskLimitError:
+        live = ctx.runner.live_count()
+        release_bg_slot()
         ctx.release_reservation()
         ctx.scope.run.release_subagent()
         ctx.release_task_on_exit()
         ctx.registry.finish(ctx.name, FAILED)
         ctx.registry.clear(ctx.name)
-        await _finalize_worktree(ctx.wt_mgr, ctx.wt, ctx.wt_id, ctx.tctx)
-        return bg_limit_error(ctx.runner.live_count(), ctx.bg_limit)
+        await _finalize_worktree(ctx.wt_mgr, ctx.wt, ctx.wt_id, ctx.tctx, delete_empty_branch=True)
+        return bg_limit_error(live, ctx.bg_limit)
+    finally:
+        release_bg_slot()
 
     def _stop_bg() -> bool:
         ctx.release_reservation()
@@ -858,8 +893,9 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
             header += f"\n[note: {final_note}]"
         text, stop, turns, final = f"{header}\n(stopped by user)", "stopped", ctx.turns_seen, ""
     else:
-        text, stop, turns, final = format_subagent_report(
-            name, done, final_note, metrics=m, child_session=child.scope.session
+        text, stop, turns, final, _ = format_subagent_report_with_spill(
+            name, done, final_note, metrics=m,
+            child_session=child.scope.session, spill_session=parent.scope.session,
         )
     registry.record_result(name, stop, final)
     registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
@@ -1074,7 +1110,7 @@ async def _abort_spawn(
     if name:
         release_subagent_id(parent, name)
     if wt_mgr is not None and wt is not None:
-        await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+        await _finalize_worktree(wt_mgr, wt, wt_id, tctx, delete_empty_branch=True)
 
 
 def _build_subagent_run(
@@ -1192,11 +1228,18 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
     reservation: SlotReservation | None = None
     name = ""
     handed_off = False
+    bg_reserved = False
     release_task_on_exit: Callable[[], None] | None = None
 
     def release_reservation() -> None:
         if reservation is not None:
             reservation.release()
+
+    def release_bg_slot() -> None:
+        nonlocal bg_reserved
+        if bg_reserved:
+            bg_reserved = False
+            _release_bg_spawn(runner)
 
     try:
         adef, mode, background, bg_limit = plan.adef, plan.mode, plan.background, plan.bg_limit
@@ -1212,10 +1255,13 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
             return acquired
         child_model, reservation, note = acquired
 
-        if background and not runner.has_room(bg_limit):
-            handed_off = True
-            await _abort_spawn(parent, tctx, release_reservation=release_reservation)
-            return bg_limit_error(runner.live_count(), bg_limit)
+        if background:
+            full_live = _try_reserve_bg_spawn(runner, bg_limit)
+            if full_live is not None:
+                handed_off = True
+                await _abort_spawn(parent, tctx, release_reservation=release_reservation)
+                return bg_limit_error(full_live, bg_limit)
+            bg_reserved = True
 
         name = next_subagent_id(parent)
         wt_prepared = await _prepare_subagent_worktree(
@@ -1224,18 +1270,22 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
         )
         if isinstance(wt_prepared, ToolOutput):
             handed_off = True
+            release_bg_slot()
             await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name)
             return wt_prepared
         wt_mgr, wt, wt_id, note = wt_prepared
 
         if background and not runner.has_room(bg_limit):
+            live = runner.live_count()
             handed_off = True
+            release_bg_slot()
             await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
-            return bg_limit_error(runner.live_count(), bg_limit)
+            return bg_limit_error(live, bg_limit)
 
         bound = _bind_subagent_task(parent, plan.bound_task, name=name, mode=mode, prompt=plan.prompt, note=note)
         if isinstance(bound, ToolOutput):
             handed_off = True
+            release_bg_slot()
             await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
             return bound
         effective_prompt, note, release_task_on_exit = bound
@@ -1250,6 +1300,7 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
         handed_off = True
     except BaseException:
         if not handed_off:
+            release_bg_slot()
             release_reservation()
             scope.run.release_subagent()
             if name:
@@ -1258,7 +1309,7 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
                 release_task_on_exit()
         raise
     if background:
-        return await _launch_background_subagent(run_ctx)
+        return await _launch_background_subagent(run_ctx, release_bg_slot=release_bg_slot)
     return await _run_foreground_subagent(run_ctx)
 
 

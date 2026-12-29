@@ -108,6 +108,14 @@ WEB_SLASH_COMMANDS: tuple[WebSlashCommand, ...] = (
         execution="client",
     ),
     WebSlashCommand(
+        name="/artifact",
+        args="",
+        description="開啟或切換工作階段產出物抽屜",
+        group="導覽",
+        aliases=("/artifacts",),
+        execution="client",
+    ),
+    WebSlashCommand(
         name="/files",
         args="",
         description="切換至工作區檔案瀏覽分頁",

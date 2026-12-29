@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,11 +30,87 @@ if TYPE_CHECKING:
     from penna.tools.remote.backend import RemoteWorkspace
 
 __all__ = [
+    "IDLE_WAKE_DEBOUNCE_S",
+    "MAX_AUTO_WAKES",
+    "WebIdleWake",
     "build_session_hooks_and_mcp",
     "build_trust_downgrade_payload",
     "replay_session_permission_mode",
     "wire_session_hooks_and_mcp",
 ]
+
+MAX_AUTO_WAKES = 5
+IDLE_WAKE_DEBOUNCE_S = 0.15
+IDLE_WAKE_SETTLE_POLL_S = 0.03
+IDLE_WAKE_SETTLE_WAIT_S = 1.0
+
+
+@dataclass(slots=True)
+class WebIdleWake:
+    """Debounced idle wakeup coordinator for Web Studio background subagent/job notices."""
+
+    has_notices: Callable[[], bool]
+    can_wake: Callable[[], bool]
+    on_wake: Callable[[], None]
+    on_cap_reached: Callable[[str], None]
+    limit: int = MAX_AUTO_WAKES
+    debounce_s: float = IDLE_WAKE_DEBOUNCE_S
+    settle_wait_s: float = IDLE_WAKE_SETTLE_WAIT_S
+    settle_poll_s: float = IDLE_WAKE_SETTLE_POLL_S
+    streak: int = 0
+    capped: bool = False
+    _task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+
+    def reset(self) -> None:
+        """Reset auto-wake streak when a real user turn is submitted."""
+        self.streak = 0
+        self.capped = False
+
+    def cancel(self) -> None:
+        """Cancel any pending debounced wakeup timer."""
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule(self, *, wait_for_settle: bool = False) -> None:
+        """Schedule a single debounced wakeup check on the active event loop."""
+        if self._task is not None and not self._task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._task = loop.create_task(self._run_check(wait_for_settle=wait_for_settle))
+
+    async def _run_check(self, *, wait_for_settle: bool) -> None:
+        current = asyncio.current_task()
+        try:
+            await asyncio.sleep(self.debounce_s)
+            if wait_for_settle and not self.has_notices() and self.settle_wait_s > 0:
+                waited = 0.0
+                while waited < self.settle_wait_s and not self.has_notices():
+                    if not self.can_wake():
+                        return
+                    step = min(self.settle_poll_s, self.settle_wait_s - waited)
+                    await asyncio.sleep(step)
+                    waited += step
+            if not self.has_notices() or not self.can_wake():
+                return
+            if self.streak >= self.limit:
+                if not self.capped:
+                    self.capped = True
+                    self.on_cap_reached(
+                        f"已連續自動處理 {self.limit} 次背景通知，暫停自動喚醒；輸入任何訊息即可一併送給模型。"
+                    )
+                return
+            self.streak += 1
+            self.on_wake()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._task is current:
+                self._task = None
 
 
 def replay_session_permission_mode(

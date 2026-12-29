@@ -1,6 +1,7 @@
 /** Single Reconciliation Ledger for multi-session messages, streaming deltas, tombstones, and drafts. */
 
 import type {
+  ArtifactSummary,
   CompactionEventData,
   MemoryActivityItem,
   MemoryLifecycleEvent,
@@ -63,6 +64,7 @@ export interface SessionLedgerEntry {
   memoryActivities: MemoryActivityItem[];
   queuedTurns: QueuedTurn[];
   tasks: SessionTaskInfo[];
+  artifacts: ArtifactSummary[];
   /** Live streaming assistant text/thinking buffer before turn completes. */
   streamText: string;
   streamThinking: string;
@@ -107,6 +109,7 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     memoryActivities: [],
     queuedTurns: [],
     tasks: [],
+    artifacts: [],
     streamText: "",
     streamThinking: "",
     streamToolCalls: [],
@@ -243,6 +246,8 @@ export function reconcileSessionSnapshot(
     subagents: SubagentRow[];
     memoryActivities?: MemoryActivityItem[];
     queuedTurns?: QueuedTurn[];
+    artifacts?: ArtifactSummary[];
+    pendingArtifactReviews?: number;
   },
   fetchRequestedAt: number,
   tombstones: Set<string>
@@ -291,6 +296,7 @@ export function reconcileSessionSnapshot(
     subagents: incoming.subagents,
     memoryActivities: incoming.memoryActivities ?? base.memoryActivities,
     queuedTurns: incoming.queuedTurns ?? base.queuedTurns,
+    artifacts: incoming.artifacts ?? base.artifacts,
     streamText: incoming.running ? base.streamText : "",
     streamThinking: incoming.running ? base.streamThinking : "",
     streamToolCalls: incoming.running ? base.streamToolCalls : [],
@@ -396,6 +402,50 @@ export function giveBackAttachments(
 export interface ApprovalState {
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+}
+
+export function upsertLedgerArtifact(
+  entry: SessionLedgerEntry,
+  artifact: ArtifactSummary
+): SessionLedgerEntry {
+  const idx = entry.artifacts.findIndex((item) => item.id === artifact.id);
+  const nextArtifacts =
+    idx >= 0
+      ? entry.artifacts.map((item, i) => (i === idx ? artifact : item))
+      : [...entry.artifacts, artifact];
+  const nextEphemeral = entry.ephemeralEvents.map((m) =>
+    m.artifactEvent && m.artifactEvent.artifact.id === artifact.id
+      ? {
+          ...m,
+          artifactEvent: {
+            ...m.artifactEvent,
+            artifact: {
+              ...m.artifactEvent.artifact,
+              reviewState: artifact.reviewState,
+              reviewNote: artifact.reviewNote,
+            },
+          },
+        }
+      : m
+  );
+  return { ...entry, artifacts: nextArtifacts, ephemeralEvents: nextEphemeral };
+}
+
+export function removeLedgerArtifact(
+  entry: SessionLedgerEntry,
+  artifactId: string
+): SessionLedgerEntry {
+  const nextArtifacts = entry.artifacts.filter((item) => item.id !== artifactId);
+  const nextEphemeral = entry.ephemeralEvents.filter(
+    (m) => m.artifactEvent?.artifact.id !== artifactId
+  );
+  if (
+    nextArtifacts.length === entry.artifacts.length &&
+    nextEphemeral.length === entry.ephemeralEvents.length
+  ) {
+    return entry;
+  }
+  return { ...entry, artifacts: nextArtifacts, ephemeralEvents: nextEphemeral };
 }
 
 export function pendingCountForSession(state: ApprovalState, sessionId: string): number {

@@ -143,12 +143,17 @@ def _subcommand_help_text(name: str) -> str:
             "用法：penna gc [--dry-run] [--older-than <days>] [--traces] [--all-projects] [--yes] [--workdir <path>]\n\n"
             "說明：清理未使用的對話存檔（略過作用中 controller lock 對話，預設保留 traces）。\n"
         )
+    if name == "update":
+        return (
+            "usage: penna update [-h] [--check] [--version TAG] [--force] [--skip-checksum] [--repo OWNER/REPO] [--json]\n\n"
+            "Check for or install a newer version of Penna from GitHub Releases.\n"
+        )
     return ""
 
 
 def _maybe_exit_subcommand_help(raw: list[str]) -> None:
     head_tokens = _before_double_dash(raw)
-    if head_tokens and head_tokens[0].lower() in ("setup", "trace", "gc"):
+    if head_tokens and head_tokens[0].lower() in ("setup", "trace", "gc", "update"):
         if "-h" in head_tokens[1:] or "--help" in head_tokens[1:]:
             print(_subcommand_help_text(head_tokens[0].lower()), end="", flush=True)
             raise SystemExit(0)
@@ -303,6 +308,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                "penna plugin|plugins [list|add|install <來源>|remove <前綴>]　"
                "penna trace inspect|cache|diff|replay|export …（離線診斷、快取歸因、重播與轉訓練資料）　"
                "penna gc [--dry-run] [--older-than <days>] [--traces] [--all-projects] [--yes]（清理舊對話存檔）　"
+               "penna update [--check] [--version TAG] [--force] [--json]（更新 Penna）　"
                "penna acp（ACP JSON-RPC 2.0 stdio 編輯器協定配接器）")
     p.set_defaults(subcommand="", _tui_conflict=False)
     p.add_argument("--version", action="version", version=f"penna {__version__}")

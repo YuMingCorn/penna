@@ -760,12 +760,10 @@ async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutpu
 
 
 _MONITOR_DESCRIPTION = (
-    "Watch a Background Shell Job stdout stream: pass either 'command' (starts a new job) or 'job_id' "
-    "(bg_N, attaches to a running job), never both. Never pass a subagent task_id (use Agent action='status'/'stop'). "
-    "Each stdout line arrives as a <monitor-event> notice (batched within 200ms); stderr goes to BashOutput. "
-    f"Stops on exit, timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max {MONITOR_MAX_TIMEOUT_MS}), "
-    f">{MONITOR_RATE_LIMIT} lines/min, or KillShell. "
-    "Use line-buffered filters matching failures too (e.g. `tail -f app.log | grep --line-buffered -E 'ERROR|FAILED'`)."
+    "Stream stdout lines from a Background Shell Job as <monitor-event> notices (never pass a subagent task_id). "
+    "Pass either command or job_id (bg_N), never both; stderr goes to BashOutput. "
+    f"Stops on exit, timeout_ms ({MONITOR_DEFAULT_TIMEOUT_MS} default, {MONITOR_MAX_TIMEOUT_MS} max), "
+    f">{MONITOR_RATE_LIMIT} lines/min, or KillShell. Use line-buffered filters matching failures."
 )
 
 
@@ -803,11 +801,10 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
-             obj({"command": {"type": "string", "description": "Shell command to run as a monitored job (omit with job_id)."},
-                  "job_id": {"type": "string", "description": "Running shell job id (bg_N) to attach to (omit with command)."},
-                  "description": {"type": "string", "description": "Label shown with each event."},
-                  "timeout_ms": {"type": "integer", "description":
-                                 f"Stop after ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max {MONITOR_MAX_TIMEOUT_MS})."}}, ["description"]),
+             obj({"command": {"type": "string", "description": "Command to start (omit with job_id)."},
+                  "job_id": {"type": "string", "description": "Running bg_N job (omit with command)."},
+                  "description": {"type": "string"},
+                  "timeout_ms": {"type": "integer"}}, ["description"]),
              _monitor, kind="bash", needs="Bash",
              changes_files_fn=lambda args, mode: not (bool(str(args.get("job_id") or "").strip())
                                                       and not str(args.get("command") or "").strip())),

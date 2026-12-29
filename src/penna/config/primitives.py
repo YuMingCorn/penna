@@ -29,8 +29,12 @@ EFFORT_VALUES: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "x
 USER_CONFIG_DIR_NAME = ".penna"
 USER_CONFIG_DIR_ENV = "PENNA_HOME"
 PROJECT_DIR_NAME = ".penna"
+DEFAULT_UPDATE_REPO = "YuMingCorn/penna"
+UPDATE_REPO_ENV = "PENNA_REPO"
+UPDATE_SKIP_CHECKSUM_ENV = "PENNA_SKIP_CHECKSUM"
 
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")
+_UPDATE_REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _QUERY_SECRET = re.compile(r"([?&](?:api[_-]?key|key|token|access_token|password)=)[^&#\s]+", re.IGNORECASE)
 _MIN_TAILED_KEY_CHARS = 12
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -310,3 +314,19 @@ def env_names() -> set[str]:
 
 def env_items() -> list[tuple[str, str]]:
     return list(os.environ.items())
+
+
+def update_repo_from_env() -> str:
+    """Return the validated GitHub ``owner/repo`` configured by ``PENNA_REPO``."""
+    repo = env_str(UPDATE_REPO_ENV, DEFAULT_UPDATE_REPO)
+    if not _UPDATE_REPO_RE.fullmatch(repo):
+        raise ValueError(f"Invalid {UPDATE_REPO_ENV} value {repo!r}: expected 'owner/repo'.")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"Invalid {UPDATE_REPO_ENV} value {repo!r}: path segments '.' and '..' are not allowed.")
+    return repo
+
+
+def update_skip_checksum_from_env() -> bool:
+    """Return True when ``PENNA_SKIP_CHECKSUM`` is explicitly set to ``\"1\"``."""
+    return env_raw(UPDATE_SKIP_CHECKSUM_ENV).strip() == "1"

@@ -7,6 +7,7 @@ import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from penna.cli.commands.artifact_cmd import cmd_artifact
     from penna.cli.commands.context_cmd import cmd_btw, cmd_context
     from penna.cli.commands.memory_cmd import cmd_memory
     from penna.cli.commands.model_cmd import cmd_model
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     )
 
 _COMMAND_MODULES = (
+    "artifact_cmd",
     "context_cmd",
     "memory_cmd",
     "model_cmd",
@@ -72,6 +74,7 @@ _REQUIRES_ALL_COMMANDS = frozenset({
     "dispatch",
 })
 _EXPORT_MAP: dict[str, str] = {
+    "cmd_artifact": "artifact_cmd",
     "cmd_memory": "memory_cmd",
     "cmd_model": "model_cmd",
     "resolve_classifier_model": "model_ops",
@@ -153,6 +156,7 @@ __all__ = [
     "all_slash_commands",
     "apply_config",
     "cmd_agents",
+    "cmd_artifact",
     "cmd_attach",
     "cmd_btw",
     "cmd_clear",

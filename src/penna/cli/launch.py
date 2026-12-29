@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from penna.cli.term import flush_stdio, restore_windows_console, setup_windows_console
@@ -63,6 +64,10 @@ def _load_bootstrap() -> tuple[type[BootstrapState], type[EarlyFrameHandoff]]:
 
 def run_with_bootstrap(argv: list[str], *, imported_at: float) -> None:
     """Start bootstrap timing, invoke CLI launch, and optionally report startup profile on exit."""
+    if argv[:1] == ["update"]:
+        from penna.cli.update_cli import run_update_cli
+
+        raise SystemExit(run_update_cli(argv[1:]))
     bootstrap_cls, _ = _load_bootstrap()
     boot = bootstrap_cls.start(imported_at)
     try:
@@ -228,6 +233,20 @@ def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_re
     Console(highlight=False, stderr=True).print(Text(message, style="red"), soft_wrap=True)
 
 
+def _lifecycle_ops() -> tuple[
+    Callable[[asyncio.AbstractEventLoop, float], Awaitable[None]],
+    Callable[[int], None],
+    Callable[[], bool],
+]:
+    from penna.cli.lifecycle import (
+        drain_default_executor,
+        hard_exit,
+        has_blocking_non_daemon_threads,
+    )
+
+    return drain_default_executor, hard_exit, has_blocking_non_daemon_threads
+
+
 def _exit_interrupted(*, force: bool = False) -> None:
     import signal
 
@@ -235,9 +254,9 @@ def _exit_interrupted(*, force: bool = False) -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (ValueError, OSError):
         pass
-    from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
+    _, hard_exit, has_blocking = _lifecycle_ops()
 
-    if force or has_blocking_non_daemon_threads():
+    if force or has_blocking():
         hard_exit(130)
     sys.exit(130)
 
@@ -644,14 +663,10 @@ async def run_fullscreen(
                     screen_task.cancel()
                 restore_windows_console()
                 flush_stdio()
-                from penna.cli.lifecycle import (
-                    drain_default_executor,
-                    hard_exit,
-                    has_blocking_non_daemon_threads,
-                )
+                drain_default_executor, hard_exit, has_blocking = _lifecycle_ops()
 
-                await drain_default_executor(loop, timeout_s=0.1)
-                if has_blocking_non_daemon_threads():
+                await drain_default_executor(loop, 0.1)
+                if has_blocking():
                     hard_exit(130)
             else:
                 screen.close()

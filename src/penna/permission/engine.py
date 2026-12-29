@@ -247,6 +247,8 @@ class PermissionEngine:
     @staticmethod
     def hidden_in_plan(tool: Tool) -> bool:
         """Mask strictly mutating tools from the model schema in plan mode (ADR 0002)."""
+        if tool.name == "WriteArtifact":
+            return False
         return not tool.read_only and tool.read_only_fn is None and tool.kind != "bash" and not tool.needs_user
 
     def _is_read_only_call(self, tool: Tool, args: Mapping[str, object], *, is_remote: bool = False) -> bool:
@@ -392,6 +394,14 @@ class PermissionEngine:
             return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
         return None
 
+    @staticmethod
+    def _artifact_write_decision(at: CheckScope, tool: Tool) -> Decision | None:
+        if tool.name != "WriteArtifact":
+            return None
+        if not at.is_lead:
+            return Decision("deny", "Only the lead agent may write session artifacts", "tool")
+        return Decision("allow", "lead session artifact write", "tool")
+
     def _rule_check(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> Decision | None:
         deny_index = self._deny_cache.get(self.deny)
         if r := find_matching_rule(at, deny_index, tool, args):
@@ -401,6 +411,8 @@ class PermissionEngine:
             return Decision("deny", f"來源檔命中 deny 規則 {r.with_source_label()}", "rule")
         if (hit := self._bash_hard_deny(at, tool, args, deny_index)) is not None:
             return hit
+        if (artifact := self._artifact_write_decision(at, tool)) is not None:
+            return artifact
         if tool.needs_user and at.never_asks:
             return Decision(
                 "deny",

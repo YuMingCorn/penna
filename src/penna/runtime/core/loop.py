@@ -9,6 +9,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -65,6 +66,7 @@ from penna.runtime.core.loop_guard import (
     LoopJudgeVerdict,
     parse_llm_judge_verdict,
 )
+from penna.runtime.subagent.policy import spill_subagent_output
 from penna.trace.recorder import (
     engine_label,
     model_label,
@@ -143,13 +145,41 @@ def _notice_text(notices: list[JobNotice]) -> str:
     return "\n".join(parts)
 
 
-def _background_task_text(records: list[TaskRecord]) -> str:
-    parts = []
+MAX_BG_NOTICE_BATCH_CHARS = 24_000
+MIN_BG_NOTICE_TASK_CHARS = 1_500
+MAX_BG_NOTICE_TASK_CHARS = 12_000
+
+
+def _background_task_text(records: list[TaskRecord], *, session: Session | None = None) -> str:
+    if not records:
+        return ""
+    per_task_share = max(MIN_BG_NOTICE_TASK_CHARS, min(MAX_BG_NOTICE_TASK_CHARS, MAX_BG_NOTICE_BATCH_CHARS // len(records)))
+    parts: list[str] = []
     for r in records:
         state = "failed" if getattr(r.result, "failed", False) else r.state
-        body = str(r.result) if r.state == "completed" and r.result is not None else r.error
-        parts.append(f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n'
-                     f"{(body or '').strip() or '(no output)'}\n</background-task-done>")
+        raw_body = str(r.result) if r.state == "completed" and r.result is not None else r.error
+        full_body = (raw_body or "").strip() or "(no output)"
+        wrapper = f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n\n</background-task-done>'
+        body_budget = max(200, per_task_share - len(wrapper) - 1)
+        if len(full_body) > body_budget:
+            existing = getattr(r.result, "full_output_path", None)
+            if isinstance(existing, Path) and existing.is_file():
+                saved_path: Path | None = existing
+                try:
+                    total_chars = len(existing.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    total_chars = len(full_body)
+            else:
+                saved_path = spill_subagent_output(session, r.id, full_body)
+                total_chars = len(full_body)
+            if saved_path is not None:
+                pointer_note = f"\n…(Full report saved to: {saved_path} ({total_chars} chars; use Read with offset/limit to inspect))"
+                body = full_body[:max(200, body_budget - len(pointer_note))].rstrip() + pointer_note
+            else:
+                body = full_body[:max(200, body_budget - 20)].rstrip() + "\n…(truncated)"
+        else:
+            body = full_body
+        parts.append(f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n{body}\n</background-task-done>')
     return "\n".join(parts)
 
 
@@ -369,7 +399,7 @@ def inject_turn_inputs(
     mem_notice_block = ("\n".join(f"<memory-extracted>{n}</memory-extracted>" for n in mem_notices)
                         if mem_notices else "")
     sys_reminder = agent.take_system_reminder()
-    content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
+    content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished, session=scope.session),
                                       mem_notice_block, user_shell_ctx,
                                       _steer_text(steers), _hook_block("session-start-hook", session_context),
                                       sys_reminder, prompt,

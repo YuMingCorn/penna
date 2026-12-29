@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from penna.config.defaults import int_constant
 from penna.config.modes import normalize_mode
@@ -20,11 +22,21 @@ from penna.runtime.subagent.slots import (
 )
 from penna.task.store import TERMINAL_STATUSES, Task, TaskError
 from penna.tools.base import ToolOutput
+from penna.trace.recorder import spill_ephemeral_output
 from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
     from penna.runtime.agent.config import AgentScope
+
+
+@runtime_checkable
+class _SpillableSession(Protocol):
+    id: str
+    ephemeral_bytes: int
+    ephemeral_root: Path | None
+    ephemeral_seq: int
+    ephemeral_outputs: dict[tuple[str, str], list[str]]
 
 
 class _ChildSessionLike(Protocol):
@@ -41,6 +53,7 @@ EXCLUDED_TOOLS: frozenset[str] = frozenset({
     "ExitPlanMode",
     "EnterWorktree",
     "ExitWorktree",
+    "WriteArtifact",
 })
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
@@ -306,32 +319,66 @@ class SubagentReport(str):
 
     stop_reason: str
     failed: bool
+    full_output_path: Path | None
 
-    def __new__(cls, text: str, *, stop_reason: str = "end_turn", failed: bool = False) -> SubagentReport:
+    def __new__(
+        cls,
+        text: str,
+        *,
+        stop_reason: str = "end_turn",
+        failed: bool = False,
+        full_output_path: Path | None = None,
+    ) -> SubagentReport:
         instance = super().__new__(cls, text)
         instance.stop_reason = stop_reason
         instance.failed = failed
+        instance.full_output_path = full_output_path
         return instance
 
 
-def format_report_header(name: str, stop: str, turns: int, m: Mapping[str, Any] | None = None) -> str:
+def _write_temp_spill(name: str, text: str) -> Path | None:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:40] or "subagent"
+    root = Path(tempfile.gettempdir()) / "penna-artifacts" / "subagent-spills"
+    path = root / f"{safe}-{uuid.uuid4().hex[:12]}.txt"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", errors="surrogatepass")
+    except OSError:
+        return None
+    return path
+
+
+def spill_subagent_output(session: _SpillableSession | None, name: str, text: str) -> Path | None:
+    """Persist oversized subagent output to session spills (or temp fallback) for Context Pointer access."""
+    if session is not None:
+        spilled = spill_ephemeral_output(session, "", f"subagent-{name}", text, record_lookup=False)
+        if spilled is not None:
+            return spilled
+    return _write_temp_spill(name, text)
+
+
+def format_report_header(name: str, stop: str, turns: int, m: Mapping[str, object] | None = None) -> str:
     if m is None:
         return f"[subagent {name} finished: {stop}, {turns} turns]"
+    cost = float(m["cost_usd"]) if isinstance(m["cost_usd"], (int, float)) else 0.0
+    dur = float(m["duration_s"]) if isinstance(m["duration_s"], (int, float)) else 0.0
     return (
         f"[subagent {name} finished: {stop}, {turns} turns, {m['tool_calls']} tools, "
-        f"{m['prompt_tokens']} in / {m['completion_tokens']} out tokens, {format_cost_usd(m['cost_usd'])}, "
-        f"{m['duration_s']:.1f}s]"
+        f"{m['prompt_tokens']} in / {m['completion_tokens']} out tokens, {format_cost_usd(cost)}, "
+        f"{dur:.1f}s]"
     )
 
 
-def format_subagent_report(
+def format_subagent_report_with_spill(
     name: str,
     done: ev.Done | None,
     note: str,
     *,
-    metrics: Mapping[str, Any] | None = None,
+    metrics: Mapping[str, object] | None = None,
     child_session: _ChildSessionLike | None = None,
-) -> tuple[str, str, int, str]:
+    full_output_path: Path | None = None,
+    spill_session: _SpillableSession | None = None,
+) -> tuple[str, str, int, str, Path | None]:
     final = (done.final_text if done else "").strip()
     stop = done.stop_reason if done else "error"
     turns = done.turns if done else 0
@@ -360,13 +407,41 @@ def format_subagent_report(
         body = final or (f"Error: {term_msg}" if term_msg else "(no final report)")
     body = escape_subagent_control_tags(body)
     result_limit = int_constant("SUBAGENT_RESULT_LIMIT")
+    saved_path: Path | None = None
     if len(body) > result_limit:
-        body = body[:result_limit] + "\n…(truncated)"
+        saved_path = full_output_path
+        if saved_path is None:
+            target_sess = spill_session if spill_session is not None else (
+                child_session if isinstance(child_session, _SpillableSession) else None
+            )
+            saved_path = spill_subagent_output(target_sess, name, body)
+        if saved_path is not None:
+            body = (
+                f"{body[:result_limit]}"
+                f"\n…(truncated; full output saved to: {saved_path} — use Read with offset/limit to inspect)"
+            )
+        else:
+            body = body[:result_limit] + "\n…(truncated)"
     header = format_report_header(name, stop, turns, metrics)
     if note:
         header += f"\n[note: {note}]"
     preview_text = escape_subagent_control_tags(final) if (stop in ("end_turn", "max_turns") and final) else body
-    return f"{header}\n{body}", stop, turns, preview_text
+    return f"{header}\n{body}", stop, turns, preview_text, saved_path
+
+
+def format_subagent_report(
+    name: str,
+    done: ev.Done | None,
+    note: str,
+    *,
+    metrics: Mapping[str, Any] | None = None,
+    child_session: _ChildSessionLike | None = None,
+    full_output_path: Path | None = None,
+) -> tuple[str, str, int, str]:
+    text, stop, turns, preview_text, _ = format_subagent_report_with_spill(
+        name, done, note, metrics=metrics, child_session=child_session, full_output_path=full_output_path
+    )
+    return text, stop, turns, preview_text
 
 
 def next_subagent_id(parent: Agent) -> str:

@@ -112,21 +112,24 @@ async def test_sse_chunks_enforces_idle_timeout_and_ignores_comment_keepalives()
         ):
             pass
 
-    # Short timeout still stays alive when real data frames arrive faster than idle_timeout_s.
+    # Short timeout still stays alive when real data frames arrive faster than idle_timeout_s,
+    # even when total stream duration (6 * 0.09s = 0.54s) exceeds idle_timeout_s (0.35s).
     got = [
         chunk
         async for chunk in client_mod._sse_chunks(
             _FakeSSEResponse([
-                (0.03, 'data: {"i":0}\n\n'),
-                (0.03, 'data: {"i":1}\n\n'),
-                (0.03, 'data: {"i":2}\n\n'),
-                (0.03, 'data: {"i":3}\n\n'),
+                (0.09, 'data: {"i":0}\n\n'),
+                (0.09, 'data: {"i":1}\n\n'),
+                (0.09, 'data: {"i":2}\n\n'),
+                (0.09, 'data: {"i":3}\n\n'),
+                (0.09, 'data: {"i":4}\n\n'),
+                (0.09, 'data: {"i":5}\n\n'),
                 (0.01, "data: [DONE]\n\n"),
             ]),  # type: ignore[arg-type]
-            idle_timeout_s=0.08,
+            idle_timeout_s=0.35,
         )
     ]
-    assert [c["i"] for c in got] == [0, 1, 2, 3]
+    assert [c["i"] for c in got] == [0, 1, 2, 3, 4, 5]
 
     # Non-positive idle_timeout_s disables idle enforcement.
     done_flag = [False]

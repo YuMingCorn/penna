@@ -17,12 +17,15 @@ import {
   nextFenceTimestamp,
   reconcileSessionSnapshot,
   recordSessionFence,
+  removeLedgerArtifact,
   toOptimisticWebAttachment,
+  upsertLedgerArtifact,
   type PendingAttachment,
   type SessionLedgerEntry,
 } from "../state/ledger";
 import { useSessionAttachments } from "./useSessionAttachments";
 import type {
+  ArtifactSummary,
   PendingApproval,
   PendingQuestion,
   PermissionMode,
@@ -651,6 +654,29 @@ export function useSessionState({
     [notify]
   );
 
+  const patchActiveEntry = useCallback(
+    (fn: (cur: SessionLedgerEntry) => SessionLedgerEntry) => {
+      const sid = activeSessionRef.current;
+      if (!sid) return;
+      setLedger((prev) => (prev[sid] ? { ...prev, [sid]: fn(prev[sid]) } : prev));
+    },
+    []
+  );
+  const handleArtifactChanged = useCallback(
+    (a: ArtifactSummary) =>
+      patchActiveEntry((c) => ({ ...upsertLedgerArtifact(c, a), entryFence: Math.max(c.entryFence, nextFenceTimestamp()) })),
+    [patchActiveEntry]
+  );
+  const handleArtifactDeleted = useCallback(
+    (id: string) =>
+      patchActiveEntry((c) => ({ ...removeLedgerArtifact(c, id), entryFence: Math.max(c.entryFence, nextFenceTimestamp()) })),
+    [patchActiveEntry]
+  );
+  const handleArtifactsSynced = useCallback(
+    (artifacts: ArtifactSummary[]) => patchActiveEntry((c) => ({ ...c, artifacts })),
+    [patchActiveEntry]
+  );
+
   const restoreRewoundDraft = useCallback((sessionId: string, restoredPrompt: string) => {
     draftStore.set(sessionId, restoredPrompt);
     draftRevRef.current += 1;
@@ -765,6 +791,9 @@ export function useSessionState({
     handleStop,
     handleDecideApproval,
     handleAnswerQuestion,
+    handleArtifactChanged,
+    handleArtifactDeleted,
+    handleArtifactsSynced,
     restoreRewoundDraft,
   };
 }

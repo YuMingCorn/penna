@@ -19,7 +19,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,10 +44,12 @@ from .harness import (
 )
 
 
-def _closed_local_port() -> int:
+@contextmanager
+def _closed_local_port() -> Iterator[int]:
+    """Reserve a loopback port without calling listen() so connects fail with ECONNREFUSED and no xdist worker can reuse it."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+        yield int(s.getsockname()[1])
 
 
 def _user_settings(home: Path, data: dict[str, Any]) -> Path:
@@ -365,8 +368,10 @@ def test_e2e_multinode_failover_primary_5xx_switches_to_secondary(tmp_path: Path
 def test_e2e_multinode_failover_primary_connection_refused_switches_to_secondary(tmp_path: Path) -> None:
     work = tmp_path / "work"
     home = tmp_path / "home"
-    dead_port = _closed_local_port()
-    with CustomLoopbackServer(model="backup-m", script=[say("BACKUP_AFTER_DEAD_PRIMARY")]) as secondary:
+    with (
+        _closed_local_port() as dead_port,
+        CustomLoopbackServer(model="backup-m", script=[say("BACKUP_AFTER_DEAD_PRIMARY")]) as secondary,
+    ):
         _user_settings(
             home,
             {
@@ -435,8 +440,8 @@ def test_e2e_three_node_failover_chain_reaches_tertiary(
 ) -> None:
     work = tmp_path / "work"
     home = tmp_path / "home"
-    dead_port = _closed_local_port()
     with (
+        _closed_local_port() as dead_port,
         CustomLoopbackServer(model="n1", script=[Turn(text="bad gw", status=502) for _ in range(3)]) as n1,
         CustomLoopbackServer(model="n2", script=[Turn(text="unavail", status=503) for _ in range(3)]) as n2,
         CustomLoopbackServer(model="n3", script=[say(f"TERTIARY_OK_{case_id}")]) as n3,
@@ -546,15 +551,17 @@ def test_e2e_circuit_breaker_opens_on_primary_and_routes_directly_to_backup(tmp_
 def test_e2e_failover_tool_turn_executes_and_persists_with_continue(tmp_path: Path) -> None:
     work = tmp_path / "work"
     home = tmp_path / "home"
-    dead_port = _closed_local_port()
-    with CustomLoopbackServer(
-        model="backup-m",
-        script=[
-            use("Write", {"file_path": "saved.txt", "content": "from_backup\n"}),
-            say("WRITTEN_BY_BACKUP"),
-            say("CONTINUED_ON_BACKUP"),
-        ],
-    ) as secondary:
+    with (
+        _closed_local_port() as dead_port,
+        CustomLoopbackServer(
+            model="backup-m",
+            script=[
+                use("Write", {"file_path": "saved.txt", "content": "from_backup\n"}),
+                say("WRITTEN_BY_BACKUP"),
+                say("CONTINUED_ON_BACKUP"),
+            ],
+        ) as secondary,
+    ):
         _user_settings(
             home,
             {
@@ -835,8 +842,10 @@ def test_e2e_cli_base_url_flag_overrides_settings_default_node(tmp_path: Path) -
 def test_e2e_fallback_order_skips_unknown_nodes_and_uses_valid_backup(tmp_path: Path) -> None:
     work = tmp_path / "work"
     home = tmp_path / "home"
-    dead_port = _closed_local_port()
-    with CustomLoopbackServer(model="good-m", script=[say("SKIPPED_GHOST_NODE_OK")]) as good_srv:
+    with (
+        _closed_local_port() as dead_port,
+        CustomLoopbackServer(model="good-m", script=[say("SKIPPED_GHOST_NODE_OK")]) as good_srv,
+    ):
         _user_settings(
             home,
             {
@@ -909,38 +918,38 @@ def test_e2e_dead_localhost_port_fails_fast_under_10s(
     work = tmp_path / "work"
     home = tmp_path / "home"
     work.mkdir()
-    dead_port = _closed_local_port()
-    t0 = time.perf_counter()
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "penna",
-            "-p",
-            "hi",
-            "--output-format",
-            fmt,
-            "--base-url",
-            f"http://{host}:{dead_port}/v1",
-            "--model",
-            "dead-model",
-            "--api-key",
-            API_KEY,
-            "--workdir",
-            str(work),
-            "--trust",
-            *extra_flags,
-        ],
-        cwd=work,
-        env=_clean_env(home),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-    )
-    elapsed = time.perf_counter() - t0
+    with _closed_local_port() as dead_port:
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "penna",
+                "-p",
+                "hi",
+                "--output-format",
+                fmt,
+                "--base-url",
+                f"http://{host}:{dead_port}/v1",
+                "--model",
+                "dead-model",
+                "--api-key",
+                API_KEY,
+                "--workdir",
+                str(work),
+                "--trust",
+                *extra_flags,
+            ],
+            cwd=work,
+            env=_clean_env(home),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        elapsed = time.perf_counter() - t0
     assert proc.returncode != 0
     combined = proc.stdout + "\n" + proc.stderr
     assert "連不到" in combined or "connect" in combined.lower(), f"Expected connect error, got: {combined[:500]}"

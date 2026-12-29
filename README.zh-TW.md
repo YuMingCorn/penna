@@ -55,7 +55,7 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 首次啟動時模型池為空。進入互動終端後輸入 `/model` 儲存端點，或先執行 `penna setup`。
 
-常用斜線指令包含 `/model`、`/settings`、`/mode`、`/attach`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。TUI 與 Web UI 共用 Sunset 暗色主題，皆支援拖曳檔案、剪貼簿貼圖與多模態附件。TUI 透過以換行閘控的串流 Markdown 緩衝區渲染語法上色輸出，並在 `-p` 與非 TTY 管線下輸出原始文字。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
+常用斜線指令包含 `/model`、`/settings`、`/mode`、`/attach`、`/artifact`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。TUI 與 Web UI 共用 Sunset 暗色主題，皆支援拖曳檔案、剪貼簿貼圖與多模態附件。TUI 透過以換行閘控的串流 Markdown 緩衝區渲染語法上色輸出，並在 `-p` 與非 TTY 管線下輸出原始文字。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
 
 ### 本機 Web Studio（`penna web`）
 
@@ -99,7 +99,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | 領域 | 摘要 | 指南 |
 |---|---|---|
-| 斜線指令與工具 | 45 個斜線指令、TUI 串流 Markdown、快捷鍵、`!cmd` 跳脫、`/attach`、延遲 `LspQuery` 與編輯後診斷、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
+| 斜線指令與工具 | 46 個斜線指令、TUI 串流 Markdown、快捷鍵、`!cmd` 跳脫、`/attach`、`/artifact`、延遲 `LspQuery` 與編輯後診斷、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
 | Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、`bwrap` `AF_UNIX` 代理橋接、Windows `mxc` 後端與網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
 | Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) |
 | 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) |
@@ -137,6 +137,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名 `plugins`；`update` 別名 `upgrade`）。 |
 | `penna skills [name\|add\|remove]` | 列出、檢視、安裝或移除 Skills。 |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、分析快取失效、比較、重播與匯出執行軌跡。 |
+| `penna update [--check] [--version <tag>] [--force] [--yes]` | 從 GitHub Releases 驗證 SHA-256 並自動更新獨立執行檔或原始碼安裝（別名 `upgrade`）。 |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | 啟動本機迴路 Web Studio 介面（預設監聽 `127.0.0.1:8765`）。 |
 | `penna acp` | 啟動 Agent Client Protocol `stdio` 伺服器。 |
 

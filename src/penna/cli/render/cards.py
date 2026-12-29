@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
@@ -33,7 +34,7 @@ from penna.cli.render.tools import (
     tool_style,
 )
 from penna.cli.theme import current_theme
-from penna.cli.tui_state import AgentCard, Card, ThinkingCard, ToolCard
+from penna.cli.tui_state import AgentCard, ArtifactCard, Card, ThinkingCard, ToolCard
 from penna.config.defaults import int_constant
 from penna.runtime.subagent.transcript import TimelineSnapshot, ToolItem
 from penna.utils import events as ev
@@ -493,11 +494,176 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
     return t
 
 
+_ARTIFACT_REVIEW_PILLS: dict[str, tuple[str, str]] = {
+    "pending_review": ("待審閱", "yellow"),
+    "approved": ("已核准", "green"),
+    "changes_requested": ("需修改", "red"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskVisual:
+    icon: str
+    style: str
+
+
+_DEFAULT_TASK_VISUAL = _TaskVisual("?", "#94a3b8")
+_TASK_VISUALS: dict[str, _TaskVisual] = {
+    "pending": _TaskVisual("☐", "#94a3b8"),
+    "in_progress": _TaskVisual("◼", "#c084fc"),
+    "completed": _TaskVisual("✓", "#34d399"),
+    "blocked": _TaskVisual("⊘", "#fbbf24"),
+    "cancelled": _TaskVisual("×", "#64748b"),
+    "needs_attention": _TaskVisual("!", "#fbbf24"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskEntry:
+    task_id: str
+    subject: str
+    status: str
+    owner: str
+    created: bool
+
+
+@dataclass(slots=True)
+class TaskBatch:
+    """Coalesced batch of consecutive TaskChanged events for one agent."""
+
+    card_id: str | None
+    agent: str
+    entries: dict[str, _TaskEntry] = field(default_factory=dict)
+
+    def add(self, e: ev.TaskChanged) -> None:
+        prev = self.entries.get(e.task_id)
+        if prev is None:
+            self.entries[e.task_id] = _TaskEntry(
+                task_id=e.task_id,
+                subject=e.subject,
+                status=e.status,
+                owner=e.owner,
+                created=(e.action == "created"),
+            )
+            return
+        self.entries[e.task_id] = _TaskEntry(
+            task_id=e.task_id,
+            subject=e.subject or prev.subject,
+            status=e.status,
+            owner=e.owner,
+            created=prev.created or (e.action == "created"),
+        )
+
+
+def _short_task_subject(subject: str, limit: int = 24) -> str:
+    clean = " ".join(subject.split())
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+def _format_id_range(entries: list[_TaskEntry], dash: str) -> str:
+    if entries and all(item.task_id.isdigit() for item in entries):
+        nums = sorted(int(item.task_id) for item in entries)
+        if nums == list(range(nums[0], nums[0] + len(nums))):
+            return f"（#{nums[0]}{dash}#{nums[-1]}）"
+        shown = ", ".join(f"#{n}" for n in nums[:3])
+        return f"（{shown}{'…' if len(nums) > 3 else ''}）"
+    shown = ", ".join(f"#{item.task_id}" for item in entries[:3])
+    return f"（{shown}{'…' if len(entries) > 3 else ''}）"
+
+
+def render_task_batch(con: Console, batch: TaskBatch) -> Text:
+    """Render a compact single-line summary for a batch of TaskChanged events."""
+    entries = list(batch.entries.values())
+    prefix = "" if batch.agent == "lead" else f"[{batch.agent}] "
+    line = Text()
+    line.append(safe(con, f"{glyph(con, '·')} {prefix}Tasks · "), style="dim")
+    if len(entries) == 1:
+        item = entries[0]
+        owner = f"（{item.owner}）" if item.owner and item.status == "in_progress" else ""
+        if item.created and item.status == "pending":
+            line.append(safe(con, f"新增任務 + #{item.task_id} {item.subject}"), style="#94a3b8")
+        else:
+            vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
+            line.append(safe(con, f"{glyph(con, vis.icon)} #{item.task_id} {item.subject}{owner}"), style=vis.style)
+        return line
+
+    if all(item.created and item.status == "pending" for item in entries):
+        line.append(safe(con, f"新增 {len(entries)} 項{_format_id_range(entries, glyph(con, '–'))}"), style="#94a3b8")
+        return line
+
+    if len(entries) == 2 and {entries[0].status, entries[1].status} == {"completed", "in_progress"}:
+        done_item, active_item = (
+            (entries[0], entries[1]) if entries[0].status == "completed" else (entries[1], entries[0])
+        )
+        done_vis = _TASK_VISUALS["completed"]
+        active_vis = _TASK_VISUALS["in_progress"]
+        owner = f"（{active_item.owner}）" if active_item.owner else ""
+        line.append(
+            safe(con, f"{glyph(con, done_vis.icon)} #{done_item.task_id} {_short_task_subject(done_item.subject)}"),
+            style=done_vis.style,
+        )
+        line.append(safe(con, f" {glyph(con, '→')} "), style="dim")
+        line.append(
+            safe(con, f"{glyph(con, active_vis.icon)} #{active_item.task_id} {_short_task_subject(active_item.subject)}{owner}"),
+            style=active_vis.style,
+        )
+        return line
+
+    for idx, item in enumerate(entries[:3]):
+        if idx:
+            line.append(safe(con, " · "), style="dim")
+        if item.created and item.status == "pending":
+            line.append(safe(con, f"+ #{item.task_id} {_short_task_subject(item.subject, 18)}"), style="#94a3b8")
+        else:
+            vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
+            line.append(
+                safe(con, f"{glyph(con, vis.icon)} #{item.task_id} {_short_task_subject(item.subject, 18)}"),
+                style=vis.style,
+            )
+    if len(entries) > 3:
+        line.append(safe(con, f" +{len(entries) - 3}"), style="dim")
+    return line
+
+
+def _fmt_artifact_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{max(0, size_bytes)} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def artifact_card_text(card: ArtifactCard, *, width: int | None = None) -> Text:
+    """Render a compact inline Transcript Card for a created or updated session Artifact."""
+    theme = current_theme()
+    t = Text()
+    t.append("◆ ", style=f"bold {theme.accent}")
+    t.append(f"Artifact {card.artifact_id} v{card.version}", style=f"bold {theme.accent}")
+    t.append(" · ", style="dim")
+    t.append(card.title, style="bold")
+    t.append(f" · {card.kind}/{card.format} · {_fmt_artifact_size(card.size_bytes)}", style="dim")
+    pill = _ARTIFACT_REVIEW_PILLS.get(card.review_state)
+    if pill is not None:
+        label, style = pill
+        t.append(" · ", style="dim")
+        t.append(f"[{label}]", style=f"bold {style}")
+    summary = " ".join(card.summary.split())
+    if summary:
+        max_sum = max(20, width - 6) if (width is not None and width > 10) else 120
+        if len(summary) > max_sum:
+            summary = summary[: max_sum - 1] + "…"
+        t.append(f"\n  ⎿ {summary}", style="dim")
+    t.append(f"\n  /artifact {card.artifact_id}", style="dim")
+    return t
+
+
 def is_collapsible(card: Card, preview_lines: int | None = None, diff_lines: int | None = None) -> bool:
     if isinstance(card, AgentCard):
         return True
     if isinstance(card, ThinkingCard):
         return card.done and bool(card.text.strip()) and not card.omitted
+    if isinstance(card, ArtifactCard):
+        return False
     if len(card.coalesced) >= 2:
         return True
     return is_cut(card, preview_lines, diff_lines)

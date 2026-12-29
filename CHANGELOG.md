@@ -7,6 +7,37 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+### Added
+
+- Versioned Session Artifacts across core storage, tools, Plan Mode, compaction, TUI, and Web Studio (ADR 0013):
+  - Added `ArtifactStore` (`src/penna/context/artifacts.py`) inside each Session Bundle (`bundle/artifacts/`) with validated identifiers, locked atomic `manifest.json` (`0600`/`0700` permissions), linear `.history/<id>/v<N>.<ext>` revision snapshots, strict bounds (2 MB per artifact, 100 artifacts per session, 20 revisions per artifact), static format allowlist (`markdown`, `html`, `svg`, `text`, `code`, `json`, `png`, `webp`, `jpg`), raster magic and dimension inspection via `inspect_image_bytes`, Windows reserved device-name rejection, and atomic cleanup via `delete_session_data()`.
+  - Added always-on `WriteArtifact` (lead-only, auto-allowed in Plan Mode and untrusted workspaces without touching `<workdir>`) and read-only `ReadArtifact` (list, paginated text read, raster image attachment, and read-only legacy `plans/<session>.md` fallback) in `src/penna/tools/artifacts.py`, plus `ArtifactWritten` and `ArtifactUpdated` events (`src/penna/utils/events.py`).
+  - Transitioned `ExitPlanMode` (`src/penna/tools/plan_mode.py`) to write approved plans as `kind="plan"` Session Artifacts while preserving legacy plan read compatibility, and appended a bounded one-line-per-artifact catalog to post-compaction recovery headers without mutating the Frozen System Prefix (`src/penna/context/compact.py`, `src/penna/runtime/core/compaction.py`).
+  - Added TUI `/artifact` (alias `/artifacts`, plus `/artifact <id>`) fullscreen 6-key D-pad **Slot-Action List** modal and CJK-wrapped versioned reader (`src/penna/cli/panels/artifact.py`, `src/penna/cli/commands/artifact_cmd.py`) with browser preview, approve, feedback injection into Turn Queue, workspace export, cancel-default delete, inline `ArtifactWritten` Transcript Cards, status bar pending-review badge, and Session Controller Lock read-only enforcement.
+  - Added Web Studio session-scoped artifact REST endpoints and CSP-sandboxed preview route (`src/penna/web/routes_artifacts.py`, `<iframe sandbox="allow-scripts">` without `allow-same-origin` and `connect-src 'none'`), WebSocket Reconciliation Ledger frames, inline `ArtifactCard`, collapsible right-side `ArtifactDrawer` (full-width overlay at `<=900px`), and read-only controller lock enforcement.
+- CLI self-updater `penna update` (`src/penna/cli/update_cli.py`, aliases `upgrade`):
+  - Supports `--check`, `--version <TAG>`, `--force`, and `--yes` against GitHub Releases with mandatory `SHA256SUMS.txt` verification, PEP 440 semver comparison (including `.postN`), editable vs `uv tool` / `pip` vs standalone PyInstaller binary detection, Windows deferred PowerShell swap with rollback cleanup, POSIX atomic rename swap, and release workflow `update --help` executable smoke verification.
+- Runtime stress hardening and Web background wakeup:
+  - Added `WebIdleWake` (`src/penna/web/session_wiring.py`) with `MAX_AUTO_WAKES=5` and `0.15s` debounce so idle Web sessions automatically wake when Background Subagents finish while respecting read-only controller locks.
+  - Added Context Pointer spillover (`spill_subagent_output()` and `format_subagent_report_with_spill()` in `src/penna/runtime/subagent/policy.py`) for oversized (>100 KB) subagent reports and bounded `<background-task-done>` fan-in batches (`MAX_BG_NOTICE_BATCH_CHARS=24_000` in `src/penna/runtime/core/loop.py`) so simultaneous subagent completions never overflow the parent context window or drop peer reports.
+
+### Changed
+
+- Bounded `TaskStore` to `MAX_TASKS_PER_STORE=200` (`src/penna/task/store.py`), eliminated duplicate full-store scans on task ID allocation, offloaded `TaskCreate` writes via `asyncio.to_thread` (`src/penna/tools/tasks.py`), and capped `task_reminder_hook` to 20 open tasks (`src/penna/runtime/core/loop.py`).
+- Deduplicated task lists in compaction recovery headers via bounded `TaskStore.render_compact(25)` (`src/penna/context/compact.py`).
+- Compressed core always-on tool schemas (`WriteArtifact`, `ReadArtifact`, `Monitor`, `AskUser`, `Grep`) to keep the total always-on tool schema payload within the 8,000-byte Frozen System Prefix budget.
+- Updated `GLOSSARY.md`, `CODEMAP.md`, `docs/guides/commands-and-tools.md`, `docs/guides/commands-and-tools.zh-TW.md`, and tightened three ceilings in `scripts/arch_baseline.json`.
+
+### Fixed
+
+- Fixed Windows `ArtifactStore` concurrent reader/writer lock contention by guarding manifest reads with `file_lock` and writing `manifest.json` before unlinking pruned history files (`src/penna/context/artifacts.py`).
+- Fixed concurrent subagent spawn-limit over-admission by reserving background slots synchronously before worktree creation and cleaning untouched empty branches on aborted spawns (`src/penna/runtime/subagent/runner.py`, `src/penna/task/worktree.py`).
+- Fixed global `--version` flag interception of `penna update --version <TAG>` (`src/penna/cli/__init__.py`) and excluded `site-packages`/`dist-packages` from editable install detection (`src/penna/cli/update_cli.py`).
+- Fixed Web Studio stale `selectedVersion` 404 races on artifact switch, narrow-viewport drawer layout, duplicate Turn 2 `ArtifactCard` state attribution, and toast overlap (`web/src/components/chat/ArtifactDrawer.tsx`, `web/src/components/chat/ArtifactCard.tsx`, `web/src/styles/artifacts.css`, `web/src/styles/modals.css`).
+- Cleaned up legacy `plans/<session>.md` files during `delete_session_data()` (`src/penna/context/session_layout.py`).
+
 ## [0.13.2] - 2026-12-29
 
 ### Changed
