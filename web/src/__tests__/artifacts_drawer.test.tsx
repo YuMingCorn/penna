@@ -1,12 +1,17 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ArtifactCard, formatReviewBadge } from "../components/chat/ArtifactCard";
+import {
+  ArtifactCard,
+  formatReviewBadge,
+  resolveToolStepArtifact,
+} from "../components/chat/ArtifactCard";
 import {
   ArtifactDrawer,
   artifactRenderMode,
   buildExportDefaultPath,
   countPendingArtifactReviews,
+  resolveArtifactTargetVersion,
 } from "../components/chat/ArtifactDrawer";
 import { TranscriptHistory } from "../components/chat/TranscriptSteps";
 import {
@@ -511,5 +516,196 @@ describe("Artifact REST API client", () => {
     expect(delRes.deletedId).toBe("report-1");
     expect(delFetch.mock.calls[0][0]).toBe("/api/projects/p1/sessions/s1/artifacts/report-1");
     expect(delFetch.mock.calls[0][1]?.method).toBe("DELETE");
+  });
+});
+
+describe("Artifact regression fixes (Persona 3)", () => {
+  it("never resolves a stale version when switching from a v2+ artifact to a v1 artifact", () => {
+    const planV2 = makeArtifact({ id: "architecture-plan", version: 2, historyVersions: [1, 2] });
+    const widgetV1 = makeArtifact({ id: "demo-widget", version: 1, historyVersions: [1] });
+
+    // User was viewing v2 of architecture-plan
+    const prevSelection = { artifactId: planV2.id, version: 2 };
+    expect(resolveArtifactTargetVersion(planV2, prevSelection)).toBe(2);
+
+    // Same-commit switch to demo-widget (v1) must immediately resolve to 1, never stale 2
+    expect(resolveArtifactTargetVersion(widgetV1, prevSelection)).toBe(1);
+
+    // Explicit version pick for the active artifact still wins
+    expect(
+      resolveArtifactTargetVersion(planV2, { artifactId: planV2.id, version: 1 })
+    ).toBe(1);
+    expect(resolveArtifactTargetVersion(null, prevSelection)).toBeNull();
+  });
+
+  it("preserves distinct v1 and v2 cards in ledger frames and updates live review badges without overwriting version", () => {
+    const base = createEmptyEntry("p1", "s1");
+    const v1 = makeArtifact({
+      id: "architecture-plan",
+      version: 1,
+      historyVersions: [1],
+      reviewState: "pending_review",
+    });
+    const v2 = makeArtifact({
+      id: "architecture-plan",
+      version: 2,
+      historyVersions: [1, 2],
+      reviewState: "pending_review",
+    });
+
+    const afterV1 = applyHarnessWsFrame(base, "s1", {
+      type: "artifact_written",
+      projectId: "p1",
+      sessionId: "s1",
+      artifact: v1,
+      created: true,
+      pendingReviewCount: 1,
+    });
+    const afterV2 = applyHarnessWsFrame(afterV1, "s1", {
+      type: "artifact_written",
+      projectId: "p1",
+      sessionId: "s1",
+      artifact: v2,
+      created: false,
+      pendingReviewCount: 1,
+    });
+
+    expect(afterV2.artifacts[0].version).toBe(2);
+    expect(afterV2.ephemeralEvents).toHaveLength(2);
+    expect(afterV2.ephemeralEvents[0].artifactEvent?.artifact.version).toBe(1);
+    expect(afterV2.ephemeralEvents[0].artifactEvent?.created).toBe(true);
+    expect(afterV2.ephemeralEvents[1].artifactEvent?.artifact.version).toBe(2);
+    expect(afterV2.ephemeralEvents[1].artifactEvent?.created).toBe(false);
+
+    const afterApprove = applyHarnessWsFrame(afterV2, "s1", {
+      type: "artifact_updated",
+      projectId: "p1",
+      sessionId: "s1",
+      artifactId: "architecture-plan",
+      action: "review_changed",
+      artifact: { ...v2, reviewState: "approved", reviewNote: "Ship it" },
+      reviewState: "approved",
+      reviewNote: "Ship it",
+      exportPath: "",
+      pendingReviewCount: 0,
+    });
+    expect(afterApprove.ephemeralEvents[0].artifactEvent?.artifact.version).toBe(1);
+    expect(afterApprove.ephemeralEvents[0].artifactEvent?.artifact.reviewState).toBe("approved");
+    expect(afterApprove.ephemeralEvents[1].artifactEvent?.artifact.version).toBe(2);
+    expect(afterApprove.ephemeralEvents[1].artifactEvent?.artifact.reviewState).toBe("approved");
+  });
+
+  it("renders v1 and v2 WriteArtifact steps distinctly and renders zero cards on a turn without WriteArtifact", () => {
+    const latestPlan = makeArtifact({
+      id: "architecture-plan",
+      title: "Architecture Plan",
+      version: 2,
+      reviewState: "approved",
+      historyVersions: [1, 2],
+    });
+    const turn1Messages: WebMessage[] = [
+      { slotId: "u1", role: "user", content: "Write plan twice" },
+      {
+        slotId: "a1",
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "tc-v1",
+            name: "WriteArtifact",
+            args: { id: "architecture-plan", title: "Architecture Plan", kind: "plan", format: "markdown", summary: "Draft 1" },
+          },
+          {
+            id: "tc-v2",
+            name: "WriteArtifact",
+            args: { id: "architecture-plan", title: "Architecture Plan", kind: "plan", format: "markdown", summary: "Draft 2" },
+          },
+        ],
+      },
+      {
+        slotId: "t1",
+        role: "tool",
+        toolCallId: "tc-v1",
+        toolName: "WriteArtifact",
+        content: JSON.stringify({
+          id: "architecture-plan",
+          version: 1,
+          kind: "plan",
+          format: "markdown",
+          size_bytes: 120,
+          review_state: "pending_review",
+          sha256: "aaa",
+          created: true,
+        }),
+      },
+      {
+        slotId: "t2",
+        role: "tool",
+        toolCallId: "tc-v2",
+        toolName: "WriteArtifact",
+        content: JSON.stringify({
+          id: "architecture-plan",
+          version: 2,
+          kind: "plan",
+          format: "markdown",
+          size_bytes: 240,
+          review_state: "pending_review",
+          sha256: "bbb",
+          created: false,
+        }),
+      },
+      { slotId: "a2", role: "assistant", content: "Done." },
+    ];
+    const html1 = renderToStaticMarkup(
+      React.createElement(TranscriptHistory, {
+        messages: turn1Messages,
+        modelNode: "lead",
+        artifacts: [latestPlan],
+        onOpenLightbox: vi.fn(),
+        onOpenArtifact: vi.fn(),
+      })
+    );
+    expect(html1).toContain("v1");
+    expect(html1).toContain("已建立");
+    expect(html1).toContain("Draft 1");
+    expect(html1).toContain("v2");
+    expect(html1).toContain("已更新");
+    expect(html1).toContain("Draft 2");
+    // Both cards reflect live approved review badge without overwriting v1 to v2
+    expect(html1.match(/已核准/g)?.length).toBe(2);
+
+    // Direct helper check for error / non-artifact calls
+    expect(
+      resolveToolStepArtifact(
+        { id: "tc-err", name: "WriteArtifact", args: {} },
+        '{"id":"x","version":1}',
+        true,
+        [latestPlan]
+      )
+    ).toBeNull();
+    expect(
+      resolveToolStepArtifact(
+        { id: "tc-bash", name: "Bash", args: {} },
+        "ok",
+        false,
+        [latestPlan]
+      )
+    ).toBeNull();
+
+    // Turn 2 without WriteArtifact must render zero ArtifactCards
+    const turn2Messages: WebMessage[] = [
+      { slotId: "u2", role: "user", content: "Say hello" },
+      { slotId: "a3", role: "assistant", content: "Hello there!" },
+    ];
+    const html2 = renderToStaticMarkup(
+      React.createElement(TranscriptHistory, {
+        messages: turn2Messages,
+        modelNode: "lead",
+        artifacts: [latestPlan],
+        onOpenLightbox: vi.fn(),
+        onOpenArtifact: vi.fn(),
+      })
+    );
+    expect(html2).not.toContain("artifact-card");
   });
 });

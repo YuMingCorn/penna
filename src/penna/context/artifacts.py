@@ -9,14 +9,15 @@ import re
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Protocol
 
-from penna.utils.attachments.codecs import is_valid_image, sniff_image_type
+from penna.utils.attachments.codecs import inspect_image_bytes
 from penna.utils.attachments.models import (
-    SNIFF_BYTES,
+    AttachmentError,
     decode_base64_payload,
     parse_image_data_url,
 )
@@ -26,6 +27,16 @@ from penna.utils.project_paths import user_project_dir
 from penna.utils.temp_files import write_atomic
 
 ARTIFACT_ID_RX = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 _SAFE_EPHEMERAL_SID_RX = re.compile(r"[^A-Za-z0-9_.-]+")
 _UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MULTI_DASH_RE = re.compile(r"-{2,}")
@@ -138,6 +149,11 @@ def validate_artifact_id(artifact_id: str) -> str:
             "invalid_id",
             f"Invalid artifact id {artifact_id!r}: must match {ARTIFACT_ID_RX.pattern} without '..'",
         )
+    if artifact_id.split(".", 1)[0].lower() in _WINDOWS_RESERVED_STEMS:
+        raise ArtifactError(
+            "invalid_id",
+            f"Invalid artifact id {artifact_id!r}: Windows reserved device name",
+        )
     return artifact_id
 
 
@@ -226,14 +242,19 @@ def _decode_content(content: str | bytes, fmt: ArtifactFormat) -> bytes:
                 "too_large",
                 f"Artifact size {len(raw):,} bytes exceeds limit of {MAX_ARTIFACT_BYTES:,} bytes",
             )
-        sniffed = sniff_image_type(raw[:SNIFF_BYTES])
-        if sniffed != spec.mime:
+        try:
+            media_type, _width, _height = inspect_image_bytes(
+                raw,
+                name=f"artifact.{fmt}",
+                max_bytes=MAX_ARTIFACT_BYTES,
+            )
+        except AttachmentError as exc:
+            raise ArtifactError("invalid_content", f"Invalid {fmt!r} image content: {exc.message}") from exc
+        if media_type != spec.mime:
             raise ArtifactError(
                 "invalid_content",
-                f"Image bytes ({sniffed or 'unknown'}) do not match declared format {fmt!r} ({spec.mime})",
+                f"Image bytes ({media_type}) do not match declared format {fmt!r} ({spec.mime})",
             )
-        if not is_valid_image(raw, spec.mime):
-            raise ArtifactError("invalid_content", f"Corrupted or truncated {fmt!r} image content")
         return raw
 
     if not isinstance(content, str):
@@ -393,12 +414,21 @@ class ArtifactStore:
         """Path to the advisory lock file serializing store mutations."""
         return self.root / ARTIFACT_LOCK_NAME
 
+    def _locked(self) -> AbstractContextManager[None]:
+        return file_lock(self.lock_path, _LOCK_TIMEOUT_S, create_parent=True)
+
     def _history_dir(self, artifact_id: str) -> Path:
         return self.root / ARTIFACT_HISTORY_DIR / artifact_id
 
     def _assert_inside_root(self, candidate: Path) -> Path:
         root_resolved = self.root.resolve()
         cand_resolved = candidate.resolve()
+        if os.name == "nt":
+            root_norm = Path(os.path.normcase(str(root_resolved)))
+            cand_norm = Path(os.path.normcase(str(cand_resolved)))
+            if not cand_norm.is_relative_to(root_norm):
+                raise ArtifactError("invalid_id", f"Resolved artifact path escapes store root: {candidate}")
+            return candidate
         if not cand_resolved.is_relative_to(root_resolved):
             raise ArtifactError("invalid_id", f"Resolved artifact path escapes store root: {candidate}")
         return candidate
@@ -454,11 +484,14 @@ class ArtifactStore:
         data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         _write_private_atomic(self.manifest_path, data)
 
-    def _prune_history(self, artifact_id: str, versions: list[int]) -> tuple[int, ...]:
+    def _plan_history(self, versions: list[int]) -> tuple[tuple[int, ...], list[int]]:
         if len(versions) <= MAX_REVISIONS_PER_ARTIFACT:
-            return tuple(versions)
-        overflow = versions[:-MAX_REVISIONS_PER_ARTIFACT]
-        kept = versions[-MAX_REVISIONS_PER_ARTIFACT:]
+            return tuple(versions), []
+        return tuple(versions[-MAX_REVISIONS_PER_ARTIFACT:]), versions[:-MAX_REVISIONS_PER_ARTIFACT]
+
+    def _unlink_history_versions(self, artifact_id: str, overflow: list[int]) -> None:
+        if not overflow:
+            return
         hist_dir = self._assert_inside_root(self._history_dir(artifact_id))
         for old_v in overflow:
             for ext in _KNOWN_EXTS:
@@ -468,7 +501,6 @@ class ArtifactStore:
                         stale.unlink()
                     except OSError:
                         pass
-        return tuple(kept)
 
     def write(
         self,
@@ -498,12 +530,12 @@ class ArtifactStore:
         else:
             resolved_review = "none"
 
-        _ensure_private_dir(self.root)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         now = _now_iso()
         clean_summary = summary.strip()
 
-        with file_lock(self.lock_path, _LOCK_TIMEOUT_S, create_parent=True):
+        with self._locked():
+            _ensure_private_dir(self.root)
             records = self._load_manifest()
             prev = records.get(valid_id)
             created = prev is None
@@ -515,16 +547,13 @@ class ArtifactStore:
             version = 1 if prev is None else prev.version + 1
             created_at = now if prev is None else prev.created_at
             spec = FORMAT_SPECS[valid_fmt]
-            latest_file = self._assert_inside_root(self.root / f"{valid_id}{spec.ext}")
-            _write_private_atomic(latest_file, raw_bytes)
-            if prev is not None and FORMAT_SPECS[prev.format].ext != spec.ext:
-                old_latest = self._assert_inside_root(self.root / f"{valid_id}{FORMAT_SPECS[prev.format].ext}")
-                old_latest.unlink(missing_ok=True)
             hist_file = self._assert_inside_root(self._history_dir(valid_id) / f"v{version}{spec.ext}")
             _write_private_atomic(hist_file, raw_bytes)
+            latest_file = self._assert_inside_root(self.root / f"{valid_id}{spec.ext}")
+            _write_private_atomic(latest_file, raw_bytes)
             history_list = list(prev.history_versions) if prev is not None else []
             history_list.append(version)
-            pruned_versions = self._prune_history(valid_id, history_list)
+            pruned_versions, overflow_versions = self._plan_history(history_list)
             record = ArtifactRecord(
                 id=valid_id,
                 title=clean_title,
@@ -542,31 +571,45 @@ class ArtifactStore:
             )
             records[valid_id] = record
             self._save_manifest(records)
+            if prev is not None and FORMAT_SPECS[prev.format].ext != spec.ext:
+                old_latest = self._assert_inside_root(self.root / f"{valid_id}{FORMAT_SPECS[prev.format].ext}")
+                old_latest.unlink(missing_ok=True)
+            self._unlink_history_versions(valid_id, overflow_versions)
         return ArtifactWriteResult(record=record, path=latest_file, created=created)
 
-    def list_artifacts(self) -> list[ArtifactRecord]:
-        """Return all session Artifact records ordered newest-first by ``(updated_at, id)``."""
+    def _list_artifacts_unlocked(self) -> list[ArtifactRecord]:
         if not self.manifest_path.is_file():
             return []
         records = self._load_manifest()
         return sorted(records.values(), key=lambda r: (r.updated_at, r.id), reverse=True)
 
+    def list_artifacts(self) -> list[ArtifactRecord]:
+        """Return all session Artifact records ordered newest-first by ``(updated_at, id)``."""
+        if not self.root.is_dir():
+            return []
+        with self._locked():
+            return self._list_artifacts_unlocked()
+
     def pending_review_count(self) -> int:
         """Return the number of artifacts currently awaiting review."""
-        if not self.manifest_path.is_file():
+        if not self.root.is_dir():
             return 0
-        return sum(1 for rec in self._load_manifest().values() if rec.review_state == "pending_review")
+        with self._locked():
+            if not self.manifest_path.is_file():
+                return 0
+            return sum(1 for rec in self._load_manifest().values() if rec.review_state == "pending_review")
 
     def get_record(self, artifact_id: str) -> ArtifactRecord | None:
         """Return the manifest record for ``artifact_id``, or None if absent."""
         valid_id = validate_artifact_id(artifact_id)
-        if not self.manifest_path.is_file():
+        if not self.root.is_dir():
             return None
-        return self._load_manifest().get(valid_id)
+        with self._locked():
+            if not self.manifest_path.is_file():
+                return None
+            return self._load_manifest().get(valid_id)
 
-    def read(self, artifact_id: str, *, version: int | None = None) -> ArtifactContent:
-        """Read the latest or a historical revision of ``artifact_id``."""
-        valid_id = validate_artifact_id(artifact_id)
+    def _read_unlocked(self, valid_id: str, *, version: int | None = None) -> ArtifactContent:
         record = self._load_manifest().get(valid_id)
         if record is None:
             raise ArtifactError("not_found", f"Artifact {valid_id!r} not found")
@@ -592,12 +635,20 @@ class ArtifactStore:
         except OSError as exc:
             raise ArtifactError("version_not_found", f"Failed to read {valid_id!r} v{version}: {exc}") from exc
 
+    def read(self, artifact_id: str, *, version: int | None = None) -> ArtifactContent:
+        """Read the latest or a historical revision of ``artifact_id``."""
+        valid_id = validate_artifact_id(artifact_id)
+        if not self.root.is_dir():
+            raise ArtifactError("not_found", f"Artifact {valid_id!r} not found")
+        with self._locked():
+            return self._read_unlocked(valid_id, version=version)
+
     def set_review_state(self, artifact_id: str, state: ReviewState, *, note: str = "") -> ArtifactRecord:
         """Update the review state and optional note of ``artifact_id`` atomically."""
         valid_id = validate_artifact_id(artifact_id)
         valid_state = validate_review_state(state)
-        _ensure_private_dir(self.root)
-        with file_lock(self.lock_path, _LOCK_TIMEOUT_S, create_parent=True):
+        with self._locked():
+            _ensure_private_dir(self.root)
             records = self._load_manifest()
             prev = records.get(valid_id)
             if prev is None:
@@ -624,8 +675,8 @@ class ArtifactStore:
     def delete(self, artifact_id: str) -> ArtifactRecord:
         """Delete an Artifact's latest file, revision history, and manifest entry."""
         valid_id = validate_artifact_id(artifact_id)
-        _ensure_private_dir(self.root)
-        with file_lock(self.lock_path, _LOCK_TIMEOUT_S, create_parent=True):
+        with self._locked():
+            _ensure_private_dir(self.root)
             records = self._load_manifest()
             prev = records.pop(valid_id, None)
             if prev is None:

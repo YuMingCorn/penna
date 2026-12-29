@@ -2,11 +2,112 @@
 
 import React from "react";
 import { Code2, FileText, Globe, Image as ImageIcon, ChevronRight } from "lucide-react";
-import type { ArtifactReviewState, ArtifactSummary } from "../../types";
+import type { ArtifactReviewState, ArtifactSummary, WebToolCall } from "../../types";
 
 export interface ReviewBadgeInfo {
   label: string;
   className: string;
+}
+
+export interface ToolStepArtifactCardData {
+  artifact: ArtifactSummary;
+  created: boolean;
+}
+
+function isValidReviewState(value: unknown): value is ArtifactReviewState {
+  return (
+    value === "none" ||
+    value === "pending_review" ||
+    value === "approved" ||
+    value === "changes_requested"
+  );
+}
+
+/**
+ * Resolve the immutable step-version ArtifactCard data for a WriteArtifact or ExitPlanMode tool step.
+ * Preserves the exact version written by that step while reflecting live reviewState/reviewNote from `latestArtifacts`.
+ */
+export function resolveToolStepArtifact(
+  tc: WebToolCall,
+  resultContent: string,
+  isError: boolean,
+  latestArtifacts?: readonly ArtifactSummary[]
+): ToolStepArtifactCardData | null {
+  if (isError || !resultContent) return null;
+  if (tc.name === "ExitPlanMode") {
+    if (!resultContent.includes("Plan saved to:")) return null;
+    const plan = latestArtifacts?.find((item) => item.id === "plan");
+    return plan ? { artifact: plan, created: false } : null;
+  }
+  if (tc.name !== "WriteArtifact") return null;
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw: unknown = JSON.parse(resultContent);
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const id = typeof parsed.id === "string" ? parsed.id.trim() : "";
+  const version = typeof parsed.version === "number" && Number.isFinite(parsed.version)
+    ? parsed.version
+    : null;
+  if (!id || version === null) return null;
+
+  const args = tc.args ?? {};
+  const latest = latestArtifacts?.find((item) => item.id === id);
+  const kind =
+    typeof parsed.kind === "string" && parsed.kind
+      ? parsed.kind
+      : typeof args.kind === "string" && args.kind
+        ? args.kind
+        : latest?.kind ?? "report";
+  const format =
+    typeof parsed.format === "string" && parsed.format
+      ? parsed.format
+      : typeof args.format === "string" && args.format
+        ? args.format
+        : latest?.format ?? "markdown";
+  const title =
+    typeof args.title === "string" && args.title.trim()
+      ? args.title.trim()
+      : latest?.title ?? id;
+  const summary =
+    typeof args.summary === "string" ? args.summary : latest?.summary ?? "";
+  const sizeBytes =
+    typeof parsed.size_bytes === "number" && Number.isFinite(parsed.size_bytes)
+      ? parsed.size_bytes
+      : latest?.sizeBytes ?? 0;
+  const reviewState: ArtifactReviewState = latest
+    ? latest.reviewState
+    : isValidReviewState(parsed.review_state)
+      ? parsed.review_state
+      : "none";
+  const sha256 =
+    typeof parsed.sha256 === "string" ? parsed.sha256 : latest?.sha256 ?? "";
+
+  return {
+    created: Boolean(parsed.created),
+    artifact: {
+      id,
+      title,
+      kind,
+      format,
+      ext: latest?.ext ?? "",
+      filename: latest?.filename ?? "",
+      summary,
+      version,
+      sha256,
+      sizeBytes,
+      reviewState,
+      reviewNote: latest?.reviewNote ?? "",
+      createdAt: latest?.createdAt ?? "",
+      updatedAt: latest?.updatedAt ?? "",
+      historyVersions: latest?.historyVersions ?? [version],
+    },
+  };
 }
 
 export function formatReviewBadge(state: ArtifactReviewState): ReviewBadgeInfo | null {

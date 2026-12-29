@@ -11,14 +11,14 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { SessionLedgerEntry } from "../../state/ledger";
-import type { WebAttachment, WebMessage, WebToolCall } from "../../types";
+import type { ArtifactSummary, WebAttachment, WebMessage, WebToolCall } from "../../types";
 import { MarkdownContent, VirtualizedBlock } from "../VirtualizedBlock";
 import {
   ExplorationToolGroup,
   groupTranscriptSteps,
   type SpineEntry,
 } from "./ExplorationGroup";
-import { ArtifactCard } from "./ArtifactCard";
+import { ArtifactCard, resolveToolStepArtifact } from "./ArtifactCard";
 import { CompactionBoundaryDivider, MemoryEventPill } from "./HarnessEventPills";
 import { MessageAttachments } from "./TranscriptParts";
 
@@ -199,8 +199,13 @@ export const ThinkingStep: React.FC<{
   );
 });
 
-export const PairedToolStep: React.FC<{ tc: WebToolCall; result?: WebMessage }> = React.memo(
-  ({ tc, result }) => {
+export const PairedToolStep: React.FC<{
+  tc: WebToolCall;
+  result?: WebMessage;
+  artifacts?: readonly ArtifactSummary[];
+  onOpenArtifact?: (artifactId: string) => void;
+}> = React.memo(
+  ({ tc, result, artifacts, onOpenArtifact }) => {
     const [expanded, setExpanded] = useState(Boolean(result?.isError));
     const [fullContent, setFullContent] = useState<string | null>(null);
     const [loadingFull, setLoadingFull] = useState(false);
@@ -208,6 +213,14 @@ export const PairedToolStep: React.FC<{ tc: WebToolCall; result?: WebMessage }> 
     useEffect(() => {
       if (result?.isError) setExpanded(true);
     }, [result?.isError]);
+
+    const stepArtifact = useMemo(
+      () =>
+        result
+          ? resolveToolStepArtifact(tc, result.content, Boolean(result.isError), artifacts)
+          : null,
+      [tc, result, artifacts]
+    );
 
     const safeArgs = tc.args ?? {};
     const hasArgs = Object.keys(safeArgs).length > 0;
@@ -299,6 +312,13 @@ export const PairedToolStep: React.FC<{ tc: WebToolCall; result?: WebMessage }> 
           </span>
           <span className={`spine-meta${statusClass}`}>[{statusText}]</span>
         </button>
+        {stepArtifact && (
+          <ArtifactCard
+            artifact={stepArtifact.artifact}
+            created={stepArtifact.created}
+            onOpenArtifact={onOpenArtifact}
+          />
+        )}
         {expanded && canExpand && (
           <div className="spine-detail">
             {hasArgs && (
@@ -409,7 +429,9 @@ export const ToolMessageCard: React.FC<{ msg: WebMessage }> = React.memo(({ msg 
 export const LiveToolStep: React.FC<{
   tc: WebToolCall;
   res: SessionLedgerEntry["streamToolResults"][string] | undefined;
-}> = React.memo(({ tc, res }) => {
+  artifacts?: readonly ArtifactSummary[];
+  onOpenArtifact?: (artifactId: string) => void;
+}> = React.memo(({ tc, res, artifacts, onOpenArtifact }) => {
   const [expanded, setExpanded] = useState(Boolean(res?.isError));
   const safeArgs = tc.args ?? {};
   const { tool, detail } = summarizeToolIntent(tc.name, safeArgs);
@@ -417,6 +439,12 @@ export const LiveToolStep: React.FC<{
   useEffect(() => {
     if (res?.isError) setExpanded(true);
   }, [res?.isError]);
+
+  const stepArtifact = useMemo(
+    () =>
+      res ? resolveToolStepArtifact(tc, res.content, Boolean(res.isError), artifacts) : null,
+    [tc, res, artifacts]
+  );
 
   const statusText = res
     ? res.isError
@@ -460,6 +488,13 @@ export const LiveToolStep: React.FC<{
           [{statusText}]
         </span>
       </button>
+      {stepArtifact && (
+        <ArtifactCard
+          artifact={stepArtifact.artifact}
+          created={stepArtifact.created}
+          onOpenArtifact={onOpenArtifact}
+        />
+      )}
       {expanded && (
         <div className="spine-detail">
           {Object.keys(safeArgs).length > 0 && (
@@ -521,9 +556,10 @@ export const TranscriptHistory: React.FC<{
   messages: WebMessage[];
   modelNode: string;
   pendingApprovalToolCallIds?: ReadonlySet<string>;
+  artifacts?: readonly ArtifactSummary[];
   onOpenLightbox: (att: WebAttachment) => void;
   onOpenArtifact?: (artifactId: string) => void;
-}> = React.memo(({ messages, modelNode, pendingApprovalToolCallIds, onOpenLightbox, onOpenArtifact }) => {
+}> = React.memo(({ messages, modelNode, pendingApprovalToolCallIds, artifacts, onOpenLightbox, onOpenArtifact }) => {
   const blocks = useMemo(() => groupMessages(messages), [messages]);
   return (
     <>
@@ -659,6 +695,8 @@ export const TranscriptHistory: React.FC<{
                 key={item.key}
                 tc={item.tc}
                 result={item.result}
+                artifacts={artifacts}
+                onOpenArtifact={onOpenArtifact}
               />
             );
           }

@@ -415,7 +415,17 @@ export function upsertLedgerArtifact(
       : [...entry.artifacts, artifact];
   const nextEphemeral = entry.ephemeralEvents.map((m) =>
     m.artifactEvent && m.artifactEvent.artifact.id === artifact.id
-      ? { ...m, artifactEvent: { ...m.artifactEvent, artifact } }
+      ? {
+          ...m,
+          artifactEvent: {
+            ...m.artifactEvent,
+            artifact: {
+              ...m.artifactEvent.artifact,
+              reviewState: artifact.reviewState,
+              reviewNote: artifact.reviewNote,
+            },
+          },
+        }
       : m
   );
   return { ...entry, artifacts: nextArtifacts, ephemeralEvents: nextEphemeral };

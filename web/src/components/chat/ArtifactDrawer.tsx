@@ -56,6 +56,17 @@ export function countPendingArtifactReviews(artifacts: readonly ArtifactSummary[
   return count;
 }
 
+export function resolveArtifactTargetVersion(
+  activeArtifact: Pick<ArtifactSummary, "id" | "version"> | null,
+  versionSelection: { artifactId: string; version: number } | null
+): number | null {
+  if (!activeArtifact) return null;
+  if (versionSelection && versionSelection.artifactId === activeArtifact.id) {
+    return versionSelection.version;
+  }
+  return activeArtifact.version;
+}
+
 function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -94,8 +105,13 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
   onNotify,
 }) => {
   const [detail, setDetail] = useState<ArtifactDetailResponse | null>(initialDetail);
-  const [selectedVersion, setSelectedVersion] = useState<number | null>(
-    initialDetail?.version ?? null
+  const [versionSelection, setVersionSelection] = useState<{
+    artifactId: string;
+    version: number;
+  } | null>(
+    initialDetail
+      ? { artifactId: initialDetail.artifact.id, version: initialDetail.version }
+      : null
   );
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -119,6 +135,8 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
     }
     return artifacts[0];
   }, [artifacts, selectedId]);
+
+  const effectiveVersion = resolveArtifactTargetVersion(activeArtifact, versionSelection);
 
   const effectiveReadOnly = readOnly || remoteReadOnly || Boolean(detail?.readOnly);
 
@@ -145,14 +163,18 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
 
   useEffect(() => {
     if (!activeArtifact) {
-      setSelectedVersion(null);
+      setVersionSelection(
+        initialDetail
+          ? { artifactId: initialDetail.artifact.id, version: initialDetail.version }
+          : null
+      );
       setDetail(initialDetail);
       return;
     }
     if (selectedId !== activeArtifact.id) {
       onSelectArtifact(activeArtifact.id);
     }
-    setSelectedVersion(activeArtifact.version);
+    setVersionSelection({ artifactId: activeArtifact.id, version: activeArtifact.version });
     setShowSource(false);
     setFeedbackOpen(false);
     setFeedbackNote(activeArtifact.reviewNote || "");
@@ -170,16 +192,16 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
 
   useEffect(() => {
     if (!open || !projectId || !sessionId || !activeArtifact) return;
+    const targetVersion = effectiveVersion ?? activeArtifact.version;
     if (
       initialDetail &&
       initialDetail.artifact.id === activeArtifact.id &&
-      (selectedVersion === null || initialDetail.version === selectedVersion)
+      initialDetail.version === targetVersion
     ) {
       setDetail(initialDetail);
       return;
     }
     let cancelled = false;
-    const targetVersion = selectedVersion ?? activeArtifact.version;
     setLoading(true);
     setLoadError("");
     void getArtifact(projectId, sessionId, activeArtifact.id, targetVersion)
@@ -198,7 +220,7 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, projectId, sessionId, activeArtifact?.id, selectedVersion, initialDetail]);
+  }, [open, projectId, sessionId, activeArtifact?.id, activeArtifact?.version, effectiveVersion, initialDetail]);
 
   const handleApprove = useCallback(async () => {
     if (!activeArtifact || effectiveReadOnly || busyAction) return;
@@ -323,7 +345,7 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
       ).sort((a, b) => b - a)
     : [];
 
-  const activeVersion = selectedVersion ?? detail?.version ?? activeArtifact?.version ?? 1;
+  const activeVersion = effectiveVersion ?? detail?.version ?? activeArtifact?.version ?? 1;
   const displayedArtifact =
     detail && activeArtifact && detail.artifact.id === activeArtifact.id
       ? { ...activeArtifact, ...detail.artifact }
@@ -420,7 +442,14 @@ export const ArtifactDrawer: React.FC<ArtifactDrawerProps> = ({
                 className="artifact-version-select mono"
                 aria-label="選擇版本"
                 value={String(activeVersion)}
-                onChange={(e) => setSelectedVersion(Number(e.target.value))}
+                onChange={(e) => {
+                  if (activeArtifact) {
+                    setVersionSelection({
+                      artifactId: activeArtifact.id,
+                      version: Number(e.target.value),
+                    });
+                  }
+                }}
               >
                 {versions.map((v) => (
                   <option key={v} value={String(v)}>

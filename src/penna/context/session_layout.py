@@ -10,6 +10,7 @@ discoverable without forced migration.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import time
@@ -33,6 +34,29 @@ RESERVED_PROJECT_DIRS: frozenset[str] = frozenset({"traces", "memory", "tasks", 
 
 _DELETE_RETRY_DELAYS_S: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2)
 _LOCK_PROBE_TIMEOUT_S = 0.05
+_UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+
+
+def _safe_plan_segment(raw: str, *, max_len: int = 96) -> str:
+    cleaned = _MULTI_DASH_RE.sub("-", _UNSAFE_SEGMENT_RE.sub("-", raw.strip())).strip(".-")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    return cleaned[:max_len].rstrip(".-")
+
+
+def _delete_legacy_plan(sessions_root: Path, sid: str) -> bool:
+    safe_session = _safe_plan_segment(sid, max_len=96)
+    if not safe_session:
+        return False
+    plans_dir = sessions_root / "plans"
+    if not plans_dir.is_dir():
+        return False
+    legacy_plan = plans_dir / f"{safe_session}.md"
+    if not legacy_plan.resolve().is_relative_to(plans_dir.resolve()) or not legacy_plan.is_file():
+        return False
+    _unlink_with_retry(legacy_plan)
+    return True
 
 
 def is_valid_session_id(session_id: str) -> bool:
@@ -527,6 +551,9 @@ def delete_session_data(
             )
             or existed
         )
+
+    if _delete_legacy_plan(sessions_root, sid):
+        existed = True
 
     if with_traces:
         traces_dir = sessions_root / "traces"

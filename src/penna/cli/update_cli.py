@@ -46,7 +46,7 @@ _PRE_STAGE_ORDER: dict[str, int] = {
 _PRE_NUM_CAP = 1_000_000
 _SEMVER_RE = re.compile(
     r"^v?(\d+)\.(\d+)\.(\d+)"
-    r"(?:[-.]?(dev|a|alpha|b|beta|rc|pre|preview)[-.]?(\d+)?)?"
+    r"(?:[-.]?(dev|a|alpha|b|beta|rc|pre|preview|post)[-.]?(\d+)?)?"
     r"(?:\+[0-9A-Za-z.-]+)?$",
     re.IGNORECASE,
 )
@@ -100,7 +100,7 @@ def _validate_repo(repo: str) -> str:
 def _normalize_target_tag(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned:
-        return "latest"
+        raise UpdateError("Version cannot be empty")
     if cleaned.lower() == "latest":
         return "latest"
     if cleaned[0].isdigit():
@@ -111,7 +111,7 @@ def _normalize_target_tag(raw: str) -> str:
 
 
 def parse_semver(raw: str) -> tuple[int, int, int, int, int]:
-    """Parse a release version string into a sortable 5-tuple (final releases sort above pre-releases)."""
+    """Parse a release version string into a sortable 5-tuple (pre < final < post)."""
     cleaned = raw.strip()
     match = _SEMVER_RE.fullmatch(cleaned)
     if match is None:
@@ -124,9 +124,13 @@ def parse_semver(raw: str) -> tuple[int, int, int, int, int]:
         return (major, minor, patch, 1, 0)
     pre_num_raw = match.group(5)
     pre_num = int(pre_num_raw) if pre_num_raw is not None else 0
+    stage_lower = stage.lower()
     if pre_num >= _PRE_NUM_CAP:
-        raise UpdateError(f"Pre-release number too large in version string: {raw!r}")
-    stage_weight = _PRE_STAGE_ORDER[stage.lower()]
+        label = "Post-release" if stage_lower == "post" else "Pre-release"
+        raise UpdateError(f"{label} number too large in version string: {raw!r}")
+    if stage_lower == "post":
+        return (major, minor, patch, 2, pre_num)
+    stage_weight = _PRE_STAGE_ORDER[stage_lower]
     return (major, minor, patch, 0, stage_weight * _PRE_NUM_CAP + pre_num)
 
 
@@ -186,9 +190,11 @@ def detect_install_method(executable: Path, *, frozen: bool, package_file: Path)
     if frozen:
         return "frozen"
     resolved_pkg = package_file.resolve()
-    for parent in resolved_pkg.parents:
-        if (parent / "pyproject.toml").is_file() and (parent / ".git").exists():
-            return "editable"
+    pkg_parts = {part.lower() for part in resolved_pkg.parts}
+    if "site-packages" not in pkg_parts and "dist-packages" not in pkg_parts:
+        for parent in resolved_pkg.parents:
+            if (parent / "pyproject.toml").is_file() and (parent / ".git").exists():
+                return "editable"
     parts = [part.lower() for part in executable.resolve().parts]
     if "uv" in parts and "tools" in parts:
         return "uv_tool"
@@ -571,6 +577,9 @@ def _build_windows_swap_script(
         "if ($swapped) {",
         "    if (Test-Path -LiteralPath $oldInternal) { Remove-Item -LiteralPath $oldInternal -Recurse -Force -ErrorAction SilentlyContinue }",
         "    if (Test-Path -LiteralPath $oldExe) { Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }",
+        "} else {",
+        "    if (Test-Path -LiteralPath $newInternal) { Remove-Item -LiteralPath $newInternal -Recurse -Force -ErrorAction SilentlyContinue }",
+        "    if (Test-Path -LiteralPath $newExe) { Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue }",
         "}",
         "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
     ]
@@ -948,6 +957,9 @@ def run_update_cli(
             if already_latest:
                 msg = f"Already up to date ({installed_version})."
                 _emit_result(out, as_json=as_json, plan=plan, status="up_to_date", message=msg)
+            elif explicit_tag and tgt_tuple < cur_tuple:
+                msg = f"Pinned version (downgrade): {installed_version} -> {release.tag_name}."
+                _emit_result(out, as_json=as_json, plan=plan, status="update_available", message=msg)
             else:
                 msg = f"Update available: {installed_version} -> {release.tag_name}."
                 _emit_result(out, as_json=as_json, plan=plan, status="update_available", message=msg)

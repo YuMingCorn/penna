@@ -9,7 +9,6 @@ import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 from rich.console import Console
 from rich.text import Text
 
@@ -20,14 +19,19 @@ from penna.cli.commands.artifact_cmd import (
     export_artifact_remote,
 )
 from penna.cli.commands.registry import App, Result
-from penna.cli.views import cached_pending_artifacts
 from penna.cli.panels.artifact import ArtifactPanel, humanize_artifact_size
+from penna.cli.panels.common import cwidth
 from penna.cli.panels.widgets import NARROW_STRIP_BADGE
 from penna.cli.render.cards import artifact_card_text
 from penna.cli.render.renderer import Renderer
 from penna.cli.render.status import status_line
 from penna.cli.tui_state import ArtifactCard
-from penna.context.artifacts import ArtifactRecord, ArtifactStore, format_artifact_feedback_prompt
+from penna.cli.views import cached_pending_artifacts
+from penna.context.artifacts import (
+    ArtifactRecord,
+    ArtifactStore,
+    format_artifact_feedback_prompt,
+)
 from penna.utils import events as ev
 
 
@@ -519,6 +523,129 @@ def test_cached_pending_artifacts_tracks_manifest_mtime(tmp_path: Path) -> None:
 
     store.set_review_state("a1", "approved")
     assert cached_pending_artifacts(session) == 0
+
+
+def test_cached_pending_artifacts_reads_layout_when_controller_read_only(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "artifacts")
+    store.write("ro-1", title="RO1", content="# ro", kind="plan", fmt="markdown", request_review=True)
+    session = SimpleNamespace(
+        persist=False,
+        controller_read_only=True,
+        layout=SimpleNamespace(artifacts_dir=store.root),
+        ephemeral_root=tmp_path / "ephemeral",
+    )
+    assert cached_pending_artifacts(session) == 1
+
+
+def test_artifact_panel_read_only_blocks_mutations_and_shows_badge(tmp_path: Path) -> None:
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    store = _make_store(tmp_path)
+    emitted: list[ev.Event] = []
+    opened: list[str] = []
+    expected_msg = "唯讀模式無法變更產出物，請先輸入 /takeover 取得寫入控制權"
+
+    panel = ArtifactPanel(
+        store,
+        open_in_browser=lambda rec, _p: (opened.append(rec.id) or (True, f"opened {rec.id}")),
+        export_artifact=lambda rec, target: export_artifact_local(store, rec, workdir, target),
+        emit_event=emitted.append,
+        read_only=True,
+    )
+    list_text = _plain(panel.render(140, 24))
+    assert "[唯讀]" in list_text
+
+    # Mutating strip actions are blocked with a clear message.
+    for action_id in ("approve", "feedback", "export", "delete"):
+        _step_to_button(panel, action_id)
+        panel.handle("enter")
+        assert panel.message is not None and panel.message[1] == expected_msg
+        assert panel.view_mode == "list"
+        assert panel.editing is False
+        assert panel.strip.confirm is None
+
+    # Direct internal call guards also refuse mutation.
+    rec = panel.selected_record()
+    assert rec is not None
+    panel._execute_approve(rec)
+    assert panel.message is not None and panel.message[1] == expected_msg
+    panel._execute_delete(rec)
+    assert panel.message is not None and panel.message[1] == expected_msg
+    panel.view_mode = "feedback"
+    panel._set_field("should not save")
+    panel._handle_feedback_key("enter")
+    assert panel.view_mode == "list"
+    assert panel.pending_feedback_prompt is None
+    panel.view_mode = "export"
+    panel._set_field("should-not-write.md")
+    panel._handle_export_key("enter")
+    assert panel.view_mode == "list"
+
+    assert emitted == []
+    assert not (workdir / "should-not-write.md").exists()
+    assert not (workdir / "arch-plan.md").exists()
+    current = store.get_record("arch-plan")
+    assert current is not None and current.review_state == "pending_review" and current.version == 3
+
+    # Read-only browser preview, reader view, and version switching remain usable.
+    _step_to_button(panel, "browser")
+    panel.handle("enter")
+    assert opened == ["arch-plan"]
+
+    _step_to_button(panel, "view")
+    panel.handle("enter")
+    assert panel.view_mode == "reader"
+    assert "[唯讀]" in _plain(panel.render(90, 20))
+    panel.handle("left")
+    assert "第二版" in _plain(panel.render(90, 20))
+
+
+def test_cmd_artifact_passes_controller_read_only(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    seen_read_only: list[bool] = []
+    seen_messages: list[str] = []
+
+    async def _fake_open_panel(panel: ArtifactPanel) -> bool:
+        seen_read_only.append(panel.read_only)
+        _step_to_button(panel, "approve")
+        panel.handle("enter")
+        if panel.message is not None:
+            seen_messages.append(panel.message[1])
+        return True
+
+    app = _make_app(tmp_path, store, opener=_fake_open_panel, is_tty=True)
+    app.agent.scope.session.controller_read_only = True
+    res = asyncio.run(cmd_artifact(app, ""))
+    assert isinstance(res, Result)
+    assert res.run_prompt == ""
+    assert seen_read_only == [True]
+    assert seen_messages == ["唯讀模式無法變更產出物，請先輸入 /takeover 取得寫入控制權"]
+    assert app.agent.scope.session.recorded == []
+    rec = store.get_record("arch-plan")
+    assert rec is not None and rec.review_state == "pending_review"
+
+
+def test_artifact_panel_narrow_unfocused_row_uses_ellipsis(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    store.write(
+        "long-unfocused-doc",
+        title="這是一份非常非常長的產出物標題用以驗證窄螢幕省略號",
+        content="body",
+        kind="report",
+        fmt="markdown",
+    )
+    panel = ArtifactPanel(store)
+    assert panel.cursor == 0
+    # Render at 45x18; row 1 (unfocused) should end with ellipsis and not exceed 45 cells.
+    frags = panel.render(45, 18)
+    lines = _plain(frags).splitlines()
+    unfocused_lines = [ln for ln in lines if "long-unfocused-doc" in ln or "arch-plan" in ln]
+    assert len(unfocused_lines) >= 2
+    non_focused = [ln for ln in unfocused_lines if "❯" not in ln and "[操作" not in ln]
+    assert non_focused
+    assert "…" in non_focused[0]
+    assert cwidth(non_focused[0]) <= 45
+    assert all(cwidth(ln) <= 45 for ln in lines)
 
 
 def test_cmd_artifact_interactive_feedback_and_noninteractive_fallback(tmp_path: Path) -> None:

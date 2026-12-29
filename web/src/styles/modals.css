@@ -219,10 +219,10 @@
 
 .toast-stack {
   position: fixed;
-  bottom: 20px;
+  top: calc(var(--header-h) + 12px);
   right: 20px;
   display: flex;
-  flex-direction: column-reverse;
+  flex-direction: column;
   align-items: flex-end;
   gap: 8px;
   z-index: 80;
@@ -240,7 +240,7 @@
   line-height: 1.4;
   box-shadow: var(--shadow-toast);
   max-width: min(360px, calc(100vw - 40px));
-  transform-origin: bottom right;
+  transform-origin: top right;
   animation: penna-enter-scale var(--dur-enter) var(--ease-out);
 }
 

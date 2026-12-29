@@ -715,9 +715,11 @@ def cached_pending_artifacts(session: object | None) -> int:
     """Return pending-review artifact count cached by ``manifest.json`` mtime_ns."""
     if session is None:
         return 0
-    persist = bool(getattr(session, "persist", False))
+    use_layout = bool(getattr(session, "persist", False)) or bool(
+        getattr(session, "controller_read_only", False)
+    )
     artifacts_dir: Path | None
-    if persist:
+    if use_layout:
         layout = getattr(session, "layout", None)
         raw_dir = getattr(layout, "artifacts_dir", None) if layout is not None else None
         artifacts_dir = raw_dir if isinstance(raw_dir, Path) else None

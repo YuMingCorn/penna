@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import ast
 import base64
+import concurrent.futures
+import hashlib
 import json
 import struct
+import threading
 import zlib
 from pathlib import Path
 
@@ -447,3 +450,124 @@ def test_stream_json_acp_and_rewind_decoupling(tmp_path: Path) -> None:
     assert r2.record.version == 2
     assert store.read("plan", version=1).text.startswith("# Initial")
     session.close()
+
+
+def test_windows_reserved_device_ids_rejected() -> None:
+    for reserved in ("con", "nul", "aux", "prn", "com1", "com9", "lpt1", "lpt9", "con.report"):
+        with pytest.raises(ArtifactError) as exc_info:
+            validate_artifact_id(reserved)
+        assert exc_info.value.code == "invalid_id"
+
+    assert validate_artifact_id("con-report") == "con-report"
+    assert validate_artifact_id("console") == "console"
+    assert validate_artifact_id("com10") == "com10"
+
+
+def test_raster_polyglot_and_decompression_bomb_rejected(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "artifacts")
+
+    jpeg_polyglot = b"\xff\xd8\xff\xe0<script>alert(1)</script>\xff\xd9"
+    with pytest.raises(ArtifactError) as exc_jpg:
+        store.write("jpg-poly", title="JPG Poly", content=jpeg_polyglot, kind="visual", fmt="jpg")
+    assert exc_jpg.value.code == "invalid_content"
+
+    webp_payload = b"WEBP<script>alert(1)</script>"
+    webp_polyglot = b"RIFF" + struct.pack("<I", len(webp_payload)) + webp_payload
+    with pytest.raises(ArtifactError) as exc_webp:
+        store.write("webp-poly", title="WebP Poly", content=webp_polyglot, kind="visual", fmt="webp")
+    assert exc_webp.value.code == "invalid_content"
+
+    def _png_chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    bomb_ihdr = struct.pack(">IIBBBBB", 100_000, 100_000, 8, 2, 0, 0, 0)
+    bomb_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", bomb_ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    with pytest.raises(ArtifactError) as exc_bomb:
+        store.write("png-bomb", title="PNG Bomb", content=bomb_png, kind="visual", fmt="png")
+    assert exc_bomb.value.code == "invalid_content"
+
+
+def test_concurrent_reader_writer_storm_preserves_integrity(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "artifacts")
+    ids = [f"doc-{i}" for i in range(4)]
+    for aid in ids:
+        store.write(aid, title=f"Init {aid}", content=f"seed {aid}", fmt="markdown")
+
+    stop = threading.Event()
+    errors: list[BaseException] = []
+    err_lock = threading.Lock()
+    reads_completed = 0
+    reads_lock = threading.Lock()
+
+    def _record_error(exc: BaseException) -> None:
+        with err_lock:
+            errors.append(exc)
+
+    def _writer(worker_idx: int) -> None:
+        aid = ids[worker_idx]
+        try:
+            for step in range(25):
+                fmt = "markdown" if step % 2 == 0 else "text"
+                body = f"worker={worker_idx} step={step} payload=" + ("x" * 128)
+                res = store.write(aid, title=f"Title {worker_idx}-{step}", content=body, fmt=fmt)
+                assert res.record.sha256 == hashlib.sha256(body.encode("utf-8")).hexdigest()
+        except BaseException as exc:
+            _record_error(exc)
+
+    def _reader(reader_idx: int) -> None:
+        nonlocal reads_completed
+        try:
+            while not stop.is_set():
+                records = store.list_artifacts()
+                assert len(records) == len(ids)
+                for rec in records:
+                    loaded = store.read(rec.id)
+                    assert hashlib.sha256(loaded.raw_bytes).hexdigest() == loaded.record.sha256
+                    assert len(loaded.raw_bytes) == loaded.record.size_bytes
+                with reads_lock:
+                    reads_completed += 1
+        except BaseException as exc:
+            _record_error(exc)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        readers = [pool.submit(_reader, idx) for idx in range(6)]
+        writers = [pool.submit(_writer, idx) for idx in range(4)]
+        concurrent.futures.wait(writers)
+        stop.set()
+        concurrent.futures.wait(readers)
+
+    assert errors == [], f"Unexpected concurrent errors: {errors!r}"
+    assert reads_completed > 0
+    final_records = store.list_artifacts()
+    assert len(final_records) == len(ids)
+    for rec in final_records:
+        assert rec.version == 26
+        loaded = store.read(rec.id)
+        assert hashlib.sha256(loaded.raw_bytes).hexdigest() == rec.sha256
+
+
+def test_delete_session_data_removes_legacy_plan(tmp_path: Path) -> None:
+    sessions_root = tmp_path / "sessions"
+    plans_dir = sessions_root / "plans"
+    plans_dir.mkdir(parents=True)
+    legacy_plan = plans_dir / "orphan-sess.md"
+    legacy_plan.write_text("# Old plan\n", encoding="utf-8")
+
+    unrelated_plan = plans_dir / "other-sess.md"
+    unrelated_plan.write_text("# Keep me\n", encoding="utf-8")
+
+    assert delete_session_data(sessions_root, "orphan-sess") is True
+    assert not legacy_plan.exists()
+    assert unrelated_plan.is_file()
+
+    # Pathological ID that sanitizes to empty must not delete plans/session.md fallback.
+    fallback_plan = plans_dir / "session.md"
+    fallback_plan.write_text("# Fallback\n", encoding="utf-8")
+    assert delete_session_data(sessions_root, "!!!") is False
+    assert fallback_plan.is_file()

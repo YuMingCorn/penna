@@ -2,7 +2,7 @@
 
 [繁體中文](commands-and-tools.zh-TW.md)
 
-This reference lists all 45 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
+This reference lists all 46 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
 
@@ -23,6 +23,7 @@ Run `/help` inside an interactive session to print the command list. Type `/` to
 | `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
 | `/pager` | None | None | Opens the fullscreen pager for the most recent spilled tool output file. |
+| `/artifact` | `/artifacts` | `[id]` | Opens the session Artifacts review panel to inspect, switch versions, approve, request changes, export, or delete versioned session deliverables. |
 | `/select` | None | None | Toggles native terminal mouse selection mode (same as `F2`). |
 | `/rewind` | None | None | Rolls back conversation history, workspace files from a checkpoint, or both, without changing Git history. |
 | `/compact` | None | `[instructions]` | Runs context compaction immediately, with optional focus instructions. |
@@ -137,6 +138,8 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 | `WebFetch` | No | Fetches HTTP or HTTPS content within `WEB_FETCH_MAX_BYTES`. |
 | `AskUser` | No | Prompts the user with structured questions or choice pickers. |
 | `ToolSearch` | No | Searches and activates deferred tool schemas on demand. |
+| `WriteArtifact` | No | Creates or updates a versioned session Artifact (plan, spec, design, report, walkthrough, diagram, visual, data, or note) inside the Session Bundle without touching the workspace; allowed in `plan` mode and untrusted workspaces (lead only). |
+| `ReadArtifact` | No | Lists session Artifacts or reads a specific Artifact (latest or historical version) across lead and subagents. |
 | `ReadSessionArchive` | Yes | Retrieves original conversation turns from the session WAL after compaction. |
 | `SymbolOutline` | Yes | Extracts AST symbol outlines in local workspaces (omitted in SSH remote mode). |
 | `RepoMap` | Yes | Builds a compact repository symbol map in local workspaces (omitted in SSH remote mode). |

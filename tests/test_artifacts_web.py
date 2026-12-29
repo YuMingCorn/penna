@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import time
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
 from penna.context.artifacts import ArtifactStore, resolve_session_artifacts_dir
@@ -13,7 +16,9 @@ from penna.context.session import Session
 from penna.utils import events as ev
 from penna.web.manager import SessionManager
 from penna.web.server import create_app
+from penna.web.session_wiring import MAX_AUTO_WAKES, WebIdleWake
 from penna.web.turns import broadcast_runtime_event
+from tests.e2e.harness import API_KEY, MODEL, ScriptedModelServer, say, use
 
 # Valid 1x1 transparent PNG image bytes.
 _PNG_1X1 = base64.b64decode(
@@ -446,3 +451,126 @@ def test_broadcast_artifact_written_and_slash_catalog(tmp_path: Path) -> None:
             assert fb_frame["artifact"]["id"] == "synthetic"
             assert fb_frame["artifact"]["filename"] == "synthetic.md"
             assert fb_frame["artifact"]["reviewState"] == "pending_review"
+
+
+def test_web_idle_wake_delivers_background_subagent_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, cfg = _setup_workspace(tmp_path)
+    monkeypatch.setenv("PENNA_HOME", str(cfg))
+    # Turn 1 (lead): spawns background subagent.
+    # Subagent: completes with marker string.
+    # Turn 2 (lead): finishes Turn 1 immediately after spawning (may interleave with subagent).
+    # Turn 3 (lead auto-wake): receives <background-task-done> without any manual user message!
+    script = [
+        use(
+            "Agent",
+            {
+                "description": "Quick background check",
+                "prompt": "Report status quickly",
+                "run_in_background": True,
+            },
+        ),
+        say("BG_SUBAGENT_RESULT_OK"),
+        say("Turn 1 spawned background task."),
+        say("Auto-wake received subagent result."),
+    ]
+    with ScriptedModelServer(script, strict=False) as server:
+        settings_payload = {
+            "config": {"llm_judges_enabled": False, "auto_memory": False},
+            "models": {
+                "nodes": {
+                    "local-scripted": {
+                        "provider": "openai",
+                        "base_url": server.base_url,
+                        "model": MODEL,
+                        "api_key": API_KEY,
+                    }
+                },
+                "routing": {"lead": "local-scripted", "subagent": "local-scripted"},
+            },
+        }
+        (cfg / "settings.json").write_text(json.dumps(settings_payload), encoding="utf-8")
+        app = create_app(initial_workdir=repo, config_dir=cfg)
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            mgr: SessionManager = app.state.manager
+            pid = str(client.get("/api/projects").json()["projects"][0]["id"])
+            sid = str(client.post(f"/api/projects/{pid}/sessions").json()["sessionId"])
+            managed = mgr.get_or_load_session(pid, sid)
+
+            resp = client.post(
+                f"/api/projects/{pid}/sessions/{sid}/messages",
+                json={"text": "Start background subagent", "optimisticId": "wake-opt-1"},
+            )
+            assert resp.status_code == 202, resp.text
+
+            # Wait for auto-wake turn to deliver <background-task-done> to lead without sending any second user message.
+            deadline = time.time() + 10.0
+            delivered = False
+            while time.time() < deadline:
+                for req in server.requests:
+                    if any(
+                        m.get("role") == "user" and "<background-task-done" in str(m.get("content", ""))
+                        for m in req.messages
+                    ):
+                        delivered = True
+                        break
+                if delivered and not managed.running:
+                    break
+                time.sleep(0.05)
+
+            assert delivered, (
+                f"Expected Web Studio to auto-wake and deliver <background-task-done>; "
+                f"got {len(server.requests)} requests"
+            )
+            assert not managed.agent.services.background_tasks.has_notices(managed.agent.scope.task_owner)
+
+
+def test_web_idle_wake_respects_cap_reset_and_read_only() -> None:
+    async def _exercise() -> None:
+        wakes = 0
+        notices: list[str] = []
+        pending = True
+        writable = True
+
+        def _on_wake() -> None:
+            nonlocal wakes
+            wakes += 1
+
+        wake = WebIdleWake(
+            has_notices=lambda: pending,
+            can_wake=lambda: writable,
+            on_wake=_on_wake,
+            on_cap_reached=notices.append,
+            debounce_s=0.01,
+            settle_wait_s=0.0,
+        )
+
+        # Read-only / blocked session must never auto-wake.
+        writable = False
+        wake.schedule()
+        await asyncio.sleep(0.04)
+        assert wakes == 0
+        assert notices == []
+
+        # Writable session wakes up to MAX_AUTO_WAKES times, then emits one cap notice and stops.
+        writable = True
+        for _ in range(MAX_AUTO_WAKES + 2):
+            wake.schedule()
+            await asyncio.sleep(0.04)
+        assert wakes == MAX_AUTO_WAKES
+        assert len(notices) == 1
+
+        # Real user turn resets streak and cap flag.
+        wake.reset()
+        wake.schedule()
+        await asyncio.sleep(0.04)
+        assert wakes == MAX_AUTO_WAKES + 1
+
+        # Pending timer is cleanly cancelled on stop/teardown.
+        wake.schedule()
+        wake.cancel()
+        await asyncio.sleep(0.04)
+        assert wakes == MAX_AUTO_WAKES + 1
+
+    asyncio.run(_exercise())

@@ -124,7 +124,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             sys.stdout.write(_UPDATE_USAGE)
             sys.stdout.flush()
             raise SystemExit(0)
-    if {"-h", "--help", "--version"} & set(args):
+    elif {"-h", "--help", "--version"} & set(args):
         _reconfigure_win32_stdio(sys.stdout, sys.stderr)
         from penna.cli.args import parse_args
 

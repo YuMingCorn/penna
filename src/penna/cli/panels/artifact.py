@@ -54,6 +54,7 @@ ExportResult = tuple[bool, str] | Awaitable[tuple[bool, str]]
 
 _MIN_LABEL_WIDTH = 24
 _WRAP_CACHE_LIMIT = 16
+_READ_ONLY_MSG = "唯讀模式無法變更產出物，請先輸入 /takeover 取得寫入控制權"
 
 REVIEW_STATE_LABELS: dict[str, tuple[str, str]] = {
     "pending_review": ("待審閱", WARN),
@@ -113,12 +114,14 @@ class ArtifactPanel:
         emit_event: Callable[[ev.Event], None] | None = None,
         initial_artifact_id: str | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
+        read_only: bool = False,
     ) -> None:
         self._store = store
         self._open_in_browser = open_in_browser or _default_open_in_browser
         self._export_artifact = export_artifact
         self._emit_event = emit_event
         self._loop = loop
+        self.read_only = bool(read_only)
 
         self.field = Buffer(multiline=False)
         self.editing = False
@@ -418,6 +421,11 @@ class ArtifactPanel:
             return
         if key != "enter":
             return
+        if self.read_only:
+            self.editing = False
+            self.view_mode = "list"
+            self.message = (WARN, _READ_ONLY_MSG)
+            return
         rec = self.selected_record()
         if rec is None:
             self.editing = False
@@ -455,6 +463,11 @@ class ArtifactPanel:
             self.message = (MUTED, "已取消匯出")
             return
         if key != "enter":
+            return
+        if self.read_only:
+            self.editing = False
+            self.view_mode = "list"
+            self.message = (WARN, _READ_ONLY_MSG)
             return
         if self._exporting:
             self.message = (MUTED, "正在匯出中…")
@@ -551,6 +564,8 @@ class ArtifactPanel:
             self._enter_reader(rec)
         elif action_id == "browser":
             self._execute_open_browser(rec)
+        elif self.read_only and action_id in ("approve", "feedback", "export", "delete"):
+            self.message = (WARN, _READ_ONLY_MSG)
         elif action_id == "approve":
             self._execute_approve(rec)
         elif action_id == "feedback":
@@ -581,6 +596,9 @@ class ArtifactPanel:
         self.message = (OK if ok else ERROR, msg)
 
     def _execute_approve(self, rec: ArtifactRecord) -> None:
+        if self.read_only:
+            self.message = (WARN, _READ_ONLY_MSG)
+            return
         try:
             updated = self._store.set_review_state(rec.id, "approved", note="")
         except (OSError, ArtifactError) as exc:
@@ -601,6 +619,10 @@ class ArtifactPanel:
         self.message = (OK, f"已核准 {updated.id} v{updated.version}")
 
     def _execute_delete(self, rec: ArtifactRecord) -> None:
+        if self.read_only:
+            self.strip.reset()
+            self.message = (WARN, _READ_ONLY_MSG)
+            return
         try:
             deleted = self._store.delete(rec.id)
         except (OSError, ArtifactError) as exc:
@@ -640,6 +662,8 @@ class ArtifactPanel:
             (f"bold fg:{accent}", " 產出物 Artifacts "),
             (DIM, f" · 共 {len(self.records)} 筆"),
         ]
+        if self.read_only:
+            title.append((f"bold {WARN}", " [唯讀]"))
         if pending_n:
             title.append((WARN, f" · 待審閱 {pending_n}"))
 
@@ -682,7 +706,13 @@ class ArtifactPanel:
         rec = self.records[idx]
         label_frags = self._entry_summary_frags(rec, focused=focused, accent=accent)
         if not focused:
-            return [clip([("", "  "), *label_frags], width)]
+            avail = max(0, width - 2)
+            plain_w = sum(cwidth(part) for _, part in label_frags)
+            if plain_w <= avail:
+                return [[("", "  "), *label_frags]]
+            if avail <= 0:
+                return [[]]
+            return [[("", "  "), *clip(label_frags, max(0, avail - 1)), (DIM, "…")]]
         buttons = self._row_buttons(rec)
         return render_inline_strip_row(
             label_frags,
@@ -756,6 +786,8 @@ class ArtifactPanel:
             ("", rec.title),
             (DIM, f" · {rec.kind}/{rec.format} · {humanize_artifact_size(rec.size_bytes)}"),
         ]
+        if self.read_only:
+            title.append((f"bold {WARN}", " [唯讀]"))
         if badge_text:
             title.append((DIM, " · "))
             title.append((f"bold {badge_style}", f"[{badge_text}]"))

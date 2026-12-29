@@ -273,7 +273,11 @@ export function applyHarnessWsFrame(
             ...m,
             artifactEvent: {
               ...m.artifactEvent,
-              artifact: nextArtifact,
+              artifact: {
+                ...m.artifactEvent.artifact,
+                reviewState: nextArtifact.reviewState,
+                reviewNote: nextArtifact.reviewNote,
+              },
             },
           }
         : m

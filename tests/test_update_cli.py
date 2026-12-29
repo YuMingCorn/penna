@@ -27,6 +27,7 @@ from penna.cli import main as cli_main
 from penna.cli.update_cli import (
     UpdateError,
     _build_windows_swap_script,
+    _normalize_target_tag,
     cleanup_stale_backups,
     detect_install_method,
     is_newer_version,
@@ -181,9 +182,15 @@ def test_parse_semver_and_ordering() -> None:
     assert parse_semver("0.14.0a1") < parse_semver("0.14.0b2")
     assert parse_semver("0.14.0b2") < parse_semver("v0.14.0-rc.1")
     assert parse_semver("v0.14.0-rc.1") < parse_semver("0.14.0")
+    assert parse_semver("0.14.0") < parse_semver("0.14.0.post0")
+    assert parse_semver("0.14.0.post0") < parse_semver("0.14.0.post1")
+    assert parse_semver("0.14.0.post1") < parse_semver("0.14.0.post2")
+    assert parse_semver("0.14.0.post2") < parse_semver("0.14.1a1")
     assert parse_semver("v0.13.2") < parse_semver("0.14.0a1")
 
     assert is_newer_version("0.13.2", "v0.14.0") is True
+    assert is_newer_version("0.14.0", "0.14.0.post1") is True
+    assert is_newer_version("0.14.0.post1", "0.14.0.post2") is True
     assert is_newer_version("v0.14.0-rc.1", "0.14.0") is True
     assert is_newer_version("0.14.0", "v0.14.0-rc.1") is False
     assert is_newer_version("0.14.0", "0.14.0") is False
@@ -191,6 +198,15 @@ def test_parse_semver_and_ordering() -> None:
     for bad in ("", "latest", "1.2", "v1.2.3.4", "not-a-version", "1.2.3-unknown.1"):
         with pytest.raises(UpdateError):
             parse_semver(bad)
+
+
+def test_normalize_target_tag_rejects_empty() -> None:
+    with pytest.raises(UpdateError, match="Version cannot be empty"):
+        _normalize_target_tag("")
+    with pytest.raises(UpdateError, match="Version cannot be empty"):
+        _normalize_target_tag("   ")
+    assert _normalize_target_tag("0.14.0") == "v0.14.0"
+    assert _normalize_target_tag("latest") == "latest"
 
 
 def test_resolve_release_asset() -> None:
@@ -313,6 +329,17 @@ def test_detect_install_method(tmp_path: Path) -> None:
 
     pip_exe = tmp_path / "venv" / "bin" / "python"
     assert detect_install_method(pip_exe, frozen=False, package_file=pkg) == "pip"
+
+    # A venv site-packages or dist-packages living inside a git checkout must NOT be classified as editable.
+    venv_pkg = repo_root / ".venv" / "Lib" / "site-packages" / "penna" / "__init__.py"
+    venv_pkg.parent.mkdir(parents=True)
+    venv_pkg.write_text("", encoding="utf-8")
+    assert detect_install_method(pip_exe, frozen=False, package_file=venv_pkg) == "pip"
+    uv_in_repo_exe = repo_root / "uv" / "tools" / "penna" / "Scripts" / "penna.exe"
+    dist_pkg = repo_root / ".venv" / "lib" / "dist-packages" / "penna" / "__init__.py"
+    dist_pkg.parent.mkdir(parents=True)
+    dist_pkg.write_text("", encoding="utf-8")
+    assert detect_install_method(uv_in_repo_exe, frozen=False, package_file=dist_pkg) == "uv_tool"
 
 
 def test_cleanup_stale_backups_idempotent(tmp_path: Path) -> None:
@@ -489,6 +516,66 @@ def test_update_help_fast_path(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--check" in captured.out
 
 
+def test_update_version_flag_reaches_update_cli_subprocess() -> None:
+    # Empty --version must reach run_update_cli (not global penna --version).
+    res = subprocess.run(
+        [sys.executable, "-m", "penna", "update", "--version", "", "--check", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["status"] == "error"
+    assert "Version cannot be empty" in payload["message"]
+
+    # Non-empty --version with invalid repo also proves global --version did not intercept it.
+    res2 = subprocess.run(
+        [sys.executable, "-m", "penna", "update", "--version", "0.14.0", "--repo", "a/b/c", "--check", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert res2.returncode == 1
+    payload2 = json.loads(res2.stdout)
+    assert payload2["status"] == "error"
+    assert "Invalid repository" in payload2["message"]
+
+
+def test_update_check_pinned_older_version_reports_downgrade(tmp_path: Path) -> None:
+    repo = "owner/penna"
+    server_root = tmp_path / "server"
+    tags_dir = server_root / "repos" / repo / "releases" / "tags"
+    tags_dir.mkdir(parents=True)
+    (tags_dir / "v0.13.2").write_text(
+        json.dumps({"tag_name": "v0.13.2", "html_url": "https://example.invalid/v0.13.2", "published_at": ""}),
+        encoding="utf-8",
+    )
+    with _serve_dir(server_root) as base_url, httpx.Client(trust_env=False, follow_redirects=True) as client:
+        out, err = io.StringIO(), io.StringIO()
+        code = run_update_cli(
+            ["--version", "0.13.2", "--check", "--json", "--repo", repo],
+            stream=out,
+            err_stream=err,
+            api_base=base_url,
+            download_base=base_url,
+            executable=tmp_path / "penna.exe",
+            frozen=True,
+            current_version="0.14.0",
+            client=client,
+        )
+        assert code == 0, err.getvalue()
+        payload = json.loads(out.getvalue())
+        assert payload["status"] == "update_available"
+        assert payload["message"] == "Pinned version (downgrade): 0.14.0 -> v0.13.2."
+
+
 def test_update_editable_reports_manual_instructions(tmp_path: Path) -> None:
     repo = "owner/penna"
     server_root = tmp_path / "server"
@@ -540,6 +627,8 @@ def test_windows_swap_script_ast_valid(tmp_path: Path) -> None:
         old_internal=target_dir / "_internal.old.99999",
         swap_internal=True,
     )
+    assert "Remove-Item -LiteralPath $newInternal -Recurse -Force -ErrorAction SilentlyContinue" in script_text
+    assert "Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue" in script_text
     script_path = tmp_path / "swap.ps1"
     script_path.write_text(script_text, encoding="utf-8-sig")
     check_cmd = (

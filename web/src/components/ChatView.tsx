@@ -239,9 +239,8 @@ export const ChatView = React.memo(
       const [dismissedSidecarAt, setDismissedSidecarAt] = useState<number | null>(null);
       const transcriptMessages = useMemo(() => {
         if (!entry) return [];
-        return entry.ephemeralEvents.length > 0
-          ? [...entry.messages, ...entry.ephemeralEvents]
-          : entry.messages;
+        const nonArtifact = entry.ephemeralEvents.filter((m) => m.eventKind !== "artifact");
+        return nonArtifact.length > 0 ? [...entry.messages, ...nonArtifact] : entry.messages;
       }, [entry]);
       const hasEntry = Boolean(entry);
       const hasStreamThinking = Boolean(entry?.streamThinking);
@@ -579,6 +578,7 @@ export const ChatView = React.memo(
                   messages={transcriptMessages}
                   modelNode={entry.modelNode}
                   pendingApprovalToolCallIds={pendingApprovalToolCallIds}
+                  artifacts={entry.artifacts}
                   onOpenLightbox={setLightboxItem}
                   onOpenArtifact={handleOpenArtifact}
                 />
@@ -632,6 +632,8 @@ export const ChatView = React.memo(
                                 key={node.key}
                                 tc={node.item}
                                 res={entry.streamToolResults[node.item.id]}
+                                artifacts={entry.artifacts}
+                                onOpenArtifact={handleOpenArtifact}
                               />
                             );
                           }
@@ -653,6 +655,8 @@ export const ChatView = React.memo(
                                   key={tc.id}
                                   tc={tc}
                                   res={entry.streamToolResults[tc.id]}
+                                  artifacts={entry.artifacts}
+                                  onOpenArtifact={handleOpenArtifact}
                                 />
                               ))}
                             </ExplorationToolGroup>

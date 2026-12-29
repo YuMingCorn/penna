@@ -212,6 +212,8 @@ def _print_artifact_detail(app: App, store: ArtifactStore, artifact_id: str) -> 
 def _build_artifact_panel(app: App, store: ArtifactStore, initial_id: str | None) -> ArtifactPanel:
     remote = _resolve_remote_writer(app)
     workdir = app.agent.scope.workdir
+    session = getattr(app.agent.scope, "session", None)
+    read_only = bool(getattr(session, "controller_read_only", False))
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
@@ -223,6 +225,7 @@ def _build_artifact_panel(app: App, store: ArtifactStore, initial_id: str | None
             emit_event=lambda e: _emit_artifact_event(app, e),
             initial_artifact_id=initial_id,
             loop=loop,
+            read_only=read_only,
         )
     return ArtifactPanel(
         store,
@@ -230,6 +233,7 @@ def _build_artifact_panel(app: App, store: ArtifactStore, initial_id: str | None
         emit_event=lambda e: _emit_artifact_event(app, e),
         initial_artifact_id=initial_id,
         loop=loop,
+        read_only=read_only,
     )
 
 

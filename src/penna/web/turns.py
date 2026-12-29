@@ -228,6 +228,7 @@ class ManagedSession:
     controller_holder: ControllerLease | None = None
     trust_downgrade: dict[str, object] | None = None
     _remove_registry_listener: Callable[[], None] | None = field(default=None, repr=False)
+    idle_wake_hook: Callable[[str], None] | None = field(default=None, repr=False)
 
     def touch(self) -> None:
         self.last_activity_at = time.time()
@@ -417,7 +418,7 @@ def _build_slash_catalog_from_project(
     }
 
 
-def _launch_turn(
+def launch_turn(
     host: _TurnHost,
     managed: ManagedSession,
     *,
@@ -430,6 +431,7 @@ def _launch_turn(
     resolved_attachments: Sequence[UserAttachment] | None = None,
     attachment_metas: list[dict[str, object]] | None = None,
     record_optimistic: bool = True,
+    allow_empty: bool = False,
 ) -> dict[str, object]:
     project_id = managed.project_id
     session_id = managed.session_id
@@ -443,7 +445,7 @@ def _launch_turn(
             attachment_ids,
             workspace_paths,
         )
-    if not prompt and not resolved_attachments:
+    if not allow_empty and not prompt and not resolved_attachments:
         raise ValueError("Message text or at least one valid attachment is required.")
 
     if mode is not None or model_node is not None:
@@ -500,7 +502,7 @@ def _launch_turn(
         "projectId": project_id,
         "sessionId": session_id,
         "running": True,
-        "reason": "turn_start",
+        "reason": "idle_wake" if allow_empty else "turn_start",
         "modelNode": managed.model_node,
         "mode": managed.agent.config.mode,
         "optimisticId": optimistic_id,
@@ -549,7 +551,7 @@ def _drain_next_queued_turn(host: _TurnHost, managed: ManagedSession) -> None:
         _broadcast_queue(host.hub, managed)
         try:
             host.ensure_controller_writable(managed)
-            _launch_turn(
+            launch_turn(
                 host,
                 managed,
                 prompt=next_turn.prompt,
@@ -670,8 +672,11 @@ async def _run_turn(
             },
             droppable=False,
         )
-        if not was_cancelled and stop_reason != "interrupted" and not managed.cancel_event.is_set() and managed.queued_turns:
-            _drain_next_queued_turn(host, managed)
+        if not was_cancelled and stop_reason != "interrupted" and not managed.cancel_event.is_set():
+            if managed.queued_turns:
+                _drain_next_queued_turn(host, managed)
+            elif managed.idle_wake_hook is not None:
+                managed.idle_wake_hook("turn_end")
 
 
 def broadcast_runtime_event(
@@ -786,6 +791,8 @@ def broadcast_runtime_event(
             if is_display_subagent_row(r)
         ]
         hub.broadcast("subagents_updated", {**base, "subagents": rows}, droppable=False)
+        if isinstance(event, ev.SubagentFinished) and managed.idle_wake_hook is not None:
+            managed.idle_wake_hook("subagent_finished")
     elif isinstance(event, ev.TaskChanged):
         tasks = _serialize_session_tasks(managed)
         hub.broadcast(
@@ -842,16 +849,7 @@ def broadcast_runtime_event(
             droppable=False,
         )
     elif isinstance(event, ev.CompactionStarted):
-        hub.broadcast(
-            "compaction_started",
-            {
-                **base,
-                "tokensBefore": event.tokens_before,
-                "reason": event.reason,
-                "stage": event.kind,
-            },
-            droppable=False,
-        )
+        hub.broadcast("compaction_started", {**base, "tokensBefore": event.tokens_before, "reason": event.reason, "stage": event.kind}, droppable=False)
     elif isinstance(event, ev.CompactionDone):
         hub.broadcast(
             "compaction_done",
@@ -866,55 +864,16 @@ def broadcast_runtime_event(
             droppable=False,
         )
     elif isinstance(event, ev.SidecarStarted):
-        hub.broadcast(
-            "sidecar_status",
-            {
-                **base,
-                "status": "started",
-                "tokensBefore": event.tokens_before,
-                "snapshot": event.snapshot,
-            },
-            droppable=False,
-        )
+        hub.broadcast("sidecar_status", {**base, "status": "started", "tokensBefore": event.tokens_before, "snapshot": event.snapshot}, droppable=False)
     elif isinstance(event, ev.SidecarReady):
-        hub.broadcast(
-            "sidecar_status",
-            {
-                **base,
-                "status": "ready",
-                "snapshot": event.snapshot,
-                "seconds": round(event.seconds, 2),
-            },
-            droppable=False,
-        )
+        hub.broadcast("sidecar_status", {**base, "status": "ready", "snapshot": event.snapshot, "seconds": round(event.seconds, 2)}, droppable=False)
     elif isinstance(event, ev.SidecarFailed):
-        hub.broadcast(
-            "sidecar_status",
-            {
-                **base,
-                "status": "failed",
-                "error": event.error,
-            },
-            droppable=False,
-        )
+        hub.broadcast("sidecar_status", {**base, "status": "failed", "error": event.error}, droppable=False)
     elif isinstance(event, (ev.ArtifactWritten, ev.ArtifactUpdated)):
-        frame_type, frame_payload = project_artifact_event(
-            managed.agent.scope.session,
-            managed.project_id,
-            managed.session_id,
-            event,
-        )
+        frame_type, frame_payload = project_artifact_event(managed.agent.scope.session, managed.project_id, managed.session_id, event)
         hub.broadcast(frame_type, frame_payload, droppable=False)
     elif isinstance(event, ev.SidecarWaiting):
-        hub.broadcast(
-            "sidecar_status",
-            {
-                **base,
-                "status": "waiting",
-                "tokensBefore": event.tokens_before,
-            },
-            droppable=False,
-        )
+        hub.broadcast("sidecar_status", {**base, "status": "waiting", "tokensBefore": event.tokens_before}, droppable=False)
 
 
 class SessionTurnMixin:
@@ -1187,6 +1146,8 @@ class SessionTurnMixin:
                 "optimisticId": optimistic_id,
                 "running": managed.running,
             }
+        if managed.idle_wake_hook is not None:
+            managed.idle_wake_hook("user_turn")
         if managed.running:
             project_root = Path(self.require_project(project_id).path).resolve()
             resolved_attachments, attachment_metas = _resolve_turn_attachments(
@@ -1227,7 +1188,7 @@ class SessionTurnMixin:
                 "queuedTurns": all_queued,
             }
 
-        return _launch_turn(
+        return launch_turn(
             self,
             managed,
             prompt=prompt,
@@ -1293,6 +1254,8 @@ class SessionTurnMixin:
         had_queued = bool(managed.queued_turns)
         managed.queued_turns.clear()
         managed.cancel_event.set()
+        if managed.idle_wake_hook is not None:
+            managed.idle_wake_hook("stop")
         self.approvals.cancel_turn(session_id, agent_name="lead", reason="Turn stopped.")
         if managed.active_task is not None and not managed.active_task.done():
             managed.active_task.cancel()
