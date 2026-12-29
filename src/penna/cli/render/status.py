@@ -169,6 +169,7 @@ def _build_status_segments(
     activity_tags: Sequence[str],
     keybind_hint: str | None,
     remote: str | None = None,
+    pending_artifacts: int = 0,
 ) -> tuple[dict[str, Text], Text | None, Text | None]:
     segs: dict[str, Text] = {}
     if remote and str(remote).strip():
@@ -205,6 +206,13 @@ def _build_status_segments(
     )
     if agents_seg is not None:
         segs["agents"] = agents_seg
+
+    if pending_artifacts > 0:
+        segs["artifacts"] = Text(
+            safe(console, f"審閱 {pending_artifacts}"),
+            style=theme.status_warn,
+            no_wrap=True,
+        )
 
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
@@ -337,6 +345,9 @@ def _fit_status_line(
     if line.cell_len > avail and "agents" in names:
         names.remove("agents")
         line = compose()
+    if line.cell_len > avail and "artifacts" in names:
+        names.remove("artifacts")
+        line = compose()
 
     # Compactify P0 mode suffix (drop parenthetical Shift+Tab hint while keeping ⏵⏵ mode)
     if line.cell_len > avail and non_default_mode and "hint" in names:
@@ -365,6 +376,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 activity_tags: Sequence[str] = (),
                 keybind_hint: str | None = None,
                 remote: str | None = None,
+                pending_artifacts: int = 0,
                 reserved_cells: int = 0) -> Text:
     _ = (clear_at, summarize_at)
     sep = f" {safe(console, '·')} "
@@ -385,10 +397,11 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         activity_tags=activity_tags,
         keybind_hint=keybind_hint,
         remote=remote,
+        pending_artifacts=pending_artifacts,
     )
     level = bar_style(ctx_tokens / window) if window > 0 else ""
     names = [
-        n for n in ("remote", "task", "ctx", "bg", "tokens", "turns", "last", "hint", "keybind_hint", "agents")
+        n for n in ("remote", "task", "ctx", "bg", "tokens", "turns", "last", "hint", "keybind_hint", "agents", "artifacts")
         if n in segs or (n == "ctx" and window > 0)
     ]
     return _fit_status_line(

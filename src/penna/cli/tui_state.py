@@ -97,7 +97,24 @@ class AgentCard:
     result_total_lines: int = 0
 
 
-Card = ToolCard | ThinkingCard | AgentCard
+@dataclass(frozen=True, slots=True)
+class ArtifactCard:
+    """Inline Transcript Card emitted when a session Artifact is created or updated."""
+
+    id: str
+    artifact_id: str
+    title: str
+    kind: str
+    format: str
+    version: int
+    summary: str = ""
+    size_bytes: int = 0
+    review_state: str = "none"
+    created: bool = True
+    expanded: bool = False
+
+
+Card = ToolCard | ThinkingCard | AgentCard | ArtifactCard
 
 
 @dataclass(frozen=True, slots=True)

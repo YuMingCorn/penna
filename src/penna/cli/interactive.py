@@ -43,6 +43,7 @@ from penna.cli.task_list import all_tasks_completed, task_list_lines
 from penna.cli.tui_state import Choice
 from penna.cli.views import (
     background_summary_label,
+    cached_pending_artifacts,
     context_estimate,
     effective_window,
     project_shell_rows,
@@ -440,6 +441,7 @@ def build_status_line(
         panel_rows=len(non_main),
         activity_tags=transient_tags,
         remote=remote.target.status_badge() if remote is not None else None,
+        pending_artifacts=cached_pending_artifacts(getattr(agent.scope, "session", None)),
         reserved_cells=screen.status_reserved_cells if screen is not None else 0,
     )
 

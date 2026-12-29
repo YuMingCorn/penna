@@ -641,7 +641,7 @@ class ArtifactStore:
 
 def resolve_session_artifacts_dir(session: _SessionLike) -> Path:
     """Resolve the active session's Artifact directory, allocating a temp root when ``persist=False``."""
-    if session.persist:
+    if session.persist or bool(getattr(session, "controller_read_only", False)):
         return session.layout.artifacts_dir
     root = session.ephemeral_root
     if not isinstance(root, Path):
@@ -701,7 +701,7 @@ def render_artifact_catalog(records: Sequence[ArtifactRecord], *, max_items: int
 def session_artifact_catalog(session: _SessionLike, *, max_items: int = 30) -> str:
     """Return a compact artifact catalog for ``session`` without allocating ephemeral storage."""
     artifacts_dir: Path | None
-    if session.persist:
+    if session.persist or bool(getattr(session, "controller_read_only", False)):
         artifacts_dir = session.layout.artifacts_dir
     else:
         ephemeral = session.ephemeral_root
