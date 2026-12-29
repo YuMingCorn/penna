@@ -102,7 +102,7 @@ ARTIFACT_MANIFEST_NAME = "manifest.json"
 ARTIFACT_HISTORY_DIR = ".history"
 ARTIFACT_LOCK_NAME = ".artifacts.lock"
 _MANIFEST_SCHEMA_VERSION = 1
-_LOCK_TIMEOUT_S = 10.0
+_LOCK_TIMEOUT_S = 15.0
 
 ArtifactErrorCode = Literal[
     "invalid_id",

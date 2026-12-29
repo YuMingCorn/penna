@@ -34,6 +34,9 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Install Python 3.13
         run: uv python install 3.13
@@ -45,19 +48,19 @@ jobs:
         run: uv run --python 3.13 python scripts/verify.py --tier precommit
 
       - name: Layering and bounded concurrency
-        run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_guardrails_tooling.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
+        run: uv run --python 3.13 pytest -p no:cov -q tests/test_architecture_layers.py tests/test_guardrails_tooling.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
 
       - name: Compaction and loop-guard regression gates (offline deterministic replay)
-        run: uv run --python 3.13 pytest -q tests/test_compaction_hardening.py tests/test_loop_guard_denial_format.py
+        run: uv run --python 3.13 pytest -p no:cov -q tests/test_compaction_hardening.py tests/test_loop_guard_denial_format.py
 
       - name: Crash recovery (real SIGKILL) and the session event log
-        run: uv run --python 3.13 pytest -q tests/test_sigkill_recovery.py tests/test_session_wal.py
+        run: uv run --python 3.13 pytest -p no:cov -q tests/test_sigkill_recovery.py tests/test_session_wal.py
 
       - name: Concurrency limits, time limits and the call breaker
-        run: uv run --python 3.13 pytest -q tests/test_hot_reload_concurrency.py tests/test_tiered_loop_guard.py
+        run: uv run --python 3.13 pytest -p no:cov -q tests/test_hot_reload_concurrency.py tests/test_tiered_loop_guard.py
 
       - name: Protocol hardening, failover invariants and mid-stream retry
-        run: uv run --python 3.13 pytest -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
+        run: uv run --python 3.13 pytest -p no:cov -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
 
   web:
     runs-on: ubuntu-latest
@@ -93,7 +96,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.13"]
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -104,6 +107,9 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Install Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -113,11 +119,11 @@ jobs:
 
       - name: Run unit, property, proof, and terminal tests (with coverage)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto --dist worksteal -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
 
       - name: Run unit, property, proof, and terminal tests
         if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
-        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto --dist worksteal -p no:cov -m "not live_llm" -q
 
       - name: Build penna wheel
         run: uv build --out-dir dist
@@ -143,13 +149,35 @@ jobs:
           "$BIN_DIR/penna" setup
           test -f "$PENNA_HOME/.env"
 
+  unit-py312:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync workspace dependencies
+        run: uv sync --python 3.12 --extra test
+
+      - name: Run unit, property, proof, and terminal tests
+        run: uv run --python 3.12 pytest tests --ignore=tests/e2e -n auto --dist worksteal -p no:cov -m "not live_llm" -q
+
   e2e:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.13"]
-        shard: [1, 2]
+        shard: [1, 2, 3]
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -160,6 +188,9 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Install Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -167,7 +198,7 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra test
 
-      - name: Run E2E test shard ${{ matrix.shard }}/2
+      - name: Run E2E test shard ${{ matrix.shard }}/3
         shell: bash
         run: |
           uv run --python ${{ matrix.python-version }} python -c '
@@ -184,8 +215,8 @@ jobs:
               sizes[i] += f.stat().st_size
           selected = bins[shard - 1]
           print(f"E2E shard {shard}/{total} ({len(selected)} files): {selected}", flush=True)
-          raise SystemExit(pytest.main([*selected, "-n", "auto", "-m", "not live_llm", "-q"]))
-          ' ${{ matrix.shard }} 2
+          raise SystemExit(pytest.main([*selected, "-n", "auto", "--dist", "worksteal", "-p", "no:cov", "-m", "not live_llm", "-q"]))
+          ' ${{ matrix.shard }} 3
 
   macos-smoke:
     runs-on: macos-latest
@@ -197,6 +228,9 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Install Python 3.13
         run: uv python install 3.13
@@ -205,7 +239,7 @@ jobs:
         run: uv sync --python 3.13 --extra test
 
       - name: Run unit, property, and proof tests
-        run: uv run --python 3.13 pytest tests --ignore=tests/e2e --ignore=tests/terminal -n auto -m "not live_llm" -q
+        run: uv run --python 3.13 pytest tests --ignore=tests/e2e --ignore=tests/terminal -n auto --dist worksteal -p no:cov -m "not live_llm" -q
 
       - name: Build penna wheel
         run: uv build --out-dir dist
