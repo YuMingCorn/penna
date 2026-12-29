@@ -3,10 +3,30 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, Protocol
 
 Channel = Literal["thinking", "text", "tool_args"]
 CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")
+
+
+class ActivityRegistry(Protocol):
+    def register_activity(
+        self,
+        activity_id: str,
+        *,
+        kind: str,
+        model: str = ...,
+        summary: str = ...,
+        cancel_fn: Callable[[], None] | None = ...,
+    ) -> str: ...
+
+    def finish_activity(
+        self,
+        activity_id: str,
+        *,
+        status: str = ...,
+        summary: str = ...,
+    ) -> None: ...
 
 
 @dataclass(slots=True)

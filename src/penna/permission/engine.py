@@ -95,14 +95,14 @@ from penna.utils.remote import (
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
+CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：llm_judges_enabled 未啟用（請至使用者設定開啟），改回詢問"
+CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
 # bypassPermissions 也要問的系統資料夾：刪改它們或它們底下的東西（B3）
 _SYSTEM_DIRS = ("C:/Windows", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData",
                 "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/var",
                 "/System", "/Library", "/Applications")
 _POSIX_SYSTEM_DIRS: tuple[str, ...] = (
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root",
-    "/sbin", "/sys", "/usr", "/var", "/System", "/Library", "/Applications",
-)
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var", "/System", "/Library", "/Applications")
 _HOME_VARS = re.compile(r"^(?:\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=$|[\\/])", re.IGNORECASE)
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",

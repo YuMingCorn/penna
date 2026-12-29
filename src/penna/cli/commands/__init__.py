@@ -9,11 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from penna.cli.commands.memory_cmd import cmd_memory
     from penna.cli.commands.model_cmd import cmd_model
-    from penna.cli.commands.model_ops import (
-        CLASSIFIER_DISABLED_JUDGES_REASON,
-        CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-        resolve_classifier_model,
-    )
+    from penna.cli.commands.model_ops import resolve_classifier_model
     from penna.cli.commands.plugins_cmd import cmd_plugins, run_plugin_subcommand
     from penna.cli.commands.registry import (
         ALIASES,
@@ -74,8 +70,6 @@ _REQUIRES_ALL_COMMANDS = frozenset({
 _EXPORT_MAP: dict[str, str] = {
     "cmd_memory": "memory_cmd",
     "cmd_model": "model_cmd",
-    "CLASSIFIER_DISABLED_JUDGES_REASON": "model_ops",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON": "model_ops",
     "resolve_classifier_model": "model_ops",
     "cmd_plugins": "plugins_cmd",
     "run_plugin_subcommand": "plugins_cmd",
@@ -146,8 +140,6 @@ def __getattr__(name: str) -> object:
 
 __all__ = [
     "ALIASES",
-    "CLASSIFIER_DISABLED_JUDGES_REASON",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "COMMANDS",
     "HANDLERS",
     "HIDDEN_CONFIG_UI_KEYS",

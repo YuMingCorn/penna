@@ -31,6 +31,7 @@ from penna.context.frontmatter import (
 )
 from penna.model.json_repair import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
+from penna.utils.events import ActivityRegistry
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
 from penna.utils.json_text import loads_untrusted
@@ -41,26 +42,6 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
-
-
-class ActivityRegistry(Protocol):
-    def register_activity(
-        self,
-        activity_id: str,
-        *,
-        kind: str,
-        model: str = ...,
-        summary: str = ...,
-        cancel_fn: Callable[[], None] | None = ...,
-    ) -> str: ...
-
-    def finish_activity(
-        self,
-        activity_id: str,
-        *,
-        status: str = ...,
-        summary: str = ...,
-    ) -> None: ...
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
 Scope = Literal["project"]      # 單一 repository 範圍的記憶（跨 git worktree 共用）
