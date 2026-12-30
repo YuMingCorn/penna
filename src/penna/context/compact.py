@@ -139,10 +139,10 @@ NOT_A_USER_MESSAGE_RULE = "This compaction instruction was issued by the system.
 
 # Q20: what Shard C (and section 6 of the single request) must not copy as a "user message".
 USER_MESSAGE_EXCLUSIONS = (
-    f"These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts with <conversation-summary>, up to and including the line {RECOVERY_HEADER_END}; "
-    "text after that line in the same message is the user's own), system reminders (<system-reminder>), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), "
-    "background notices (<background-job-done>, <background-task-done>, <monitor-event>, <session-recovered>), loop warnings (<loop-guard-warning>, <repetition-warning>), "
-    "<selected-memories> and <rehydrated-files> blocks, skill bodies loaded by the /skill command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>."
+    "These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts with <conversation-summary>, up to and including the line "
+    f"{RECOVERY_HEADER_END}; text after that line in the same message is the user's own), system reminders (<system-reminder>), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), "
+    "background notices (<background-job-done>, <background-task-done>, <monitor-event>, <session-recovered>), loop warnings (<loop-guard-warning>, <repetition-warning>), <selected-memories> and "
+    "<rehydrated-files> blocks, skill bodies loaded by the /skill command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>."
 )
 
 _CARRY_FORWARD_RULE = "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 forward. In section 6, write only the user messages that come after that header."
