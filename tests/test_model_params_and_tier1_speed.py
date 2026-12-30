@@ -435,7 +435,7 @@ def test_tier1_speed_aware_prefers_10x_faster_node_when_idle_and_saturated() -> 
     pool, slow, fast = _make_two_tier1_pool(slow_slots=4, fast_slots=2)
 
     def _dispatch_name() -> tuple[str, str]:
-        decision = asyncio.run(pool.dispatch_auxiliary("classifier", deferrable=False))
+        decision = asyncio.run(pool.dispatch_auxiliary("hook", deferrable=False))
         name, reason = decision.node_name, decision.reason
         if decision.reservation is not None:
             decision.reservation.release()
@@ -482,7 +482,7 @@ def test_tier1_no_latency_skew_keeps_legacy_free_slot_order() -> None:
     slow.last_probe = EngineProbe(healthy=True, latency_ms=100.0)
     fast.last_probe = EngineProbe(healthy=True, latency_ms=95.0)
     # Ratio < 1.5x -> exact legacy (-free_slots, order_map) ordering applies.
-    decision = asyncio.run(pool.dispatch_auxiliary("classifier", deferrable=False))
+    decision = asyncio.run(pool.dispatch_auxiliary("hook", deferrable=False))
     try:
         assert decision.node_name == "slow"
     finally:

@@ -497,3 +497,27 @@ def test_guard_packed_lines_flags_code_and_ignores_strings_and_comments() -> Non
     assert _scan_source(wide_str) == []
     assert _scan_source(wide_comment) == []
     assert _scan_source(wide_multiline_str) == []
+
+
+def test_h11_enforces_fork_only_guard_in_llm_summarizer(tmp_path: Path) -> None:
+    gate = tmp_path / "benchmarks" / "manifests" / "harness_gate_v1.json"
+    gate.parent.mkdir(parents=True)
+    gate.write_text(
+        '{"thresholds": {"min_steady_state_kv_hit_pct": 90.0, '
+        '"min_steady_state_prefix_retention_pct": 95.0, "max_unexpected_cache_busts": 0}}',
+        encoding="utf-8",
+    )
+    compact_src = (REPO_ROOT / "src" / "penna" / "runtime" / "core" / "compaction.py").read_text(encoding="utf-8")
+    target = tmp_path / "src" / "penna" / "runtime" / "core" / "compaction.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(compact_src, encoding="utf-8")
+
+    res_ok = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert res_ok.ok, res_ok.findings
+
+    mutated = compact_src.replace("fork_only", "unbounded_cold_ok")
+    assert mutated != compact_src
+    target.write_text(mutated, encoding="utf-8")
+    res_bad = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert not res_bad.ok
+    assert any("fork_only=True" in f.message for f in res_bad.findings)

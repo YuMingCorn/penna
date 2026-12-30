@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from penna.model.classifier import ClassifierFacts
 from penna.permission.bash_policy import (
     bash_outside_posix_paths,
     file_targets,
@@ -21,23 +20,6 @@ from penna.permission.trust import TrustStore, normalize_dir
 from penna.sandbox.sandbox import IsolationTier, SandboxBackend, remote_ssh_sandbox_status
 from penna.tools import default_tools
 from penna.tools.base import Tool
-
-
-class _RecordingClassifier:
-    def __init__(self, verdict: str = "ask", reason: str = "recorded") -> None:
-        self.verdict = verdict
-        self.reason = reason
-        self.calls: list[tuple[str, dict[str, Any], ClassifierFacts | None]] = []
-
-    async def classify(
-        self,
-        tool: Tool,
-        args: dict[str, Any],
-        context: list[dict[str, Any]],
-        facts: ClassifierFacts | None = None,
-    ) -> tuple[str, str]:
-        self.calls.append((tool.name, dict(args), facts))
-        return self.verdict, self.reason
 
 
 def _remote_scope(
@@ -236,15 +218,13 @@ def test_remote_case_sensitive_rule_matching() -> None:
     ],
 )
 def test_remote_protected_paths_ask_in_accept_edits_and_auto(path: str) -> None:
-    clf = _RecordingClassifier("allow", "would allow")
-    engine = PermissionEngine(classifier=clf)
+    engine = PermissionEngine()
     write_tool = _tool("Write")
 
     for mode in ("acceptEdits", "auto"):
         scope = _remote_scope(mode, workdir="/srv/app", home="/home/alice")
         decision = asyncio.run(engine.decide_async(scope, write_tool, {"file_path": path, "content": "x"}))
         assert decision.verdict == "ask"
-    assert clf.calls == []
 
 
 def test_remote_protected_paths_in_repo_root_and_unprotected_plans() -> None:
@@ -283,8 +263,7 @@ def test_remote_auto_mode_honest_sandbox_still_asks_mutating_bash_and_reports_fa
     assert status.tier == IsolationTier.NONE
     assert status.backend == SandboxBackend.REMOTE_SSH
 
-    clf = _RecordingClassifier("ask", "needs human confirmation")
-    engine = PermissionEngine(classifier=clf, sandbox_status=status)
+    engine = PermissionEngine(sandbox_status=status)
     assert engine.is_hard_sandbox() is False
 
     scope = _remote_scope(
@@ -297,16 +276,10 @@ def test_remote_auto_mode_honest_sandbox_still_asks_mutating_bash_and_reports_fa
     bash_tool = _tool("Bash")
     write_tool = _tool("Write")
 
-    # Mutating remote Bash must NOT be auto-allowed by sandbox; it asks via classifier with remote facts.
+    # Mutating remote Bash must NOT be auto-allowed by sandbox; it asks deterministically.
     decision = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "touch out.txt"}))
     assert decision.verdict == "ask"
-    assert len(clf.calls) == 1
-    _, _, facts = clf.calls[0]
-    assert facts is not None
-    assert facts.os_name == "linux"
-    assert facts.cwd == "/srv/app/sub"
-    assert facts.workspace_root == "/srv/app"
-    assert facts.inside_workspace is True
+    assert decision.source == "auto"
 
     # Normal in-workspace remote Write is auto-allowed in auto mode without touching local FS.
     write_decision = asyncio.run(

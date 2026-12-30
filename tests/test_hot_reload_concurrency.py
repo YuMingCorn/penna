@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 import penna.model.pool as pool_mod
-from penna.cli.commands import App, resolve_classifier_model
+from penna.cli.commands import App
 from penna.cli.commands.settings_cmd import _config_reload
 from penna.cli.panels.activity import ActivityPanel, coerce_activity_item
 from penna.cli.panels.agent import agent_panel_lines
@@ -138,15 +138,7 @@ def test_add_node_replaces_member_updates_endpoint_limit_and_clears_role_views()
     old_m = pool.models["lead"]
     old_ep = old_m.endpoint
 
-    # Attach a peer/classifier model on the same base_url that inherited max_concurrency=1,
-    # and populate _role_views cache for ("subagent", "lead").
-    cfg = _make_test_config(Path.cwd(), base_url=node_url)
-    cfg.classifier_model = "clf-model"
-    attached = resolve_classifier_model(pool, cfg)
-    assert isinstance(attached, OpenAIModel)
-    assert attached.concurrency_setting == 1
-    assert old_ep.semaphore.limit == 1
-
+    # Populate _role_views cache for ("subagent", "lead").
     cached_view = pool.for_role("subagent")
     assert ("subagent", "lead") in pool._role_views
     assert cached_view.base is old_m
@@ -156,8 +148,6 @@ def test_add_node_replaces_member_updates_endpoint_limit_and_clears_role_views()
     assert new_m.endpoint is old_ep
     assert old_m not in old_ep.members
     assert new_m in old_ep.members
-    assert attached in old_ep.members
-    assert attached.concurrency_setting == 4
     assert old_ep.semaphore.limit == 4
     assert old_ep.subagent_semaphore.limit == 4
     assert old_ep.background_subagent_semaphore.limit == 3

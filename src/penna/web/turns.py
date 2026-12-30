@@ -17,13 +17,8 @@ import httpx
 from penna.context.project import ProjectContext
 from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import session_turn_lock
-from penna.model.classifier import PermissionClassifier
-from penna.model.client import ModelClient, ModelHTTPError
+from penna.model.client import ModelHTTPError
 from penna.model.pool import NoModelConfiguredError
-from penna.permission.engine import (
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-)
 from penna.runtime.agent.defs import load_agent_defs
 from penna.runtime.agent.wiring import attach_subagents
 from penna.runtime.core.compaction import compact_now
@@ -82,60 +77,7 @@ __all__ = [
     "SessionTurnMixin",
     "broadcast_runtime_event",
     "serialize_queued_turn",
-    "sync_session_classifier",
 ]
-
-
-def _resolve_classifier_model_for_web(pool: ModelPool | None) -> ModelClient | None:
-    if pool is None or not pool.is_configured:
-        return None
-    explicit = (pool.routing.get("classifier") or "").strip()
-    if explicit and explicit in pool.models:
-        try:
-            return pool.for_role("classifier")
-        except (NoModelConfiguredError, KeyError):
-            return None
-    try:
-        return pool.for_role("classifier")
-    except (NoModelConfiguredError, KeyError):
-        return None
-
-
-def sync_session_classifier(managed_agent: Agent, pool: ModelPool | None, cfg: Config) -> None:
-    """Wire or fail-close the PermissionClassifier on a Web session's PermissionEngine."""
-    perms = managed_agent.services.permissions
-    if perms is None:
-        return
-    if not cfg.llm_judges_enabled:
-        perms.classifier = None
-        perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
-        return
-    clf_model = _resolve_classifier_model_for_web(pool)
-    if clf_model is None:
-        perms.classifier = None
-        perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
-        return
-    timeout = float(cfg.classifier_timeout)
-    two_stage = bool(cfg.classifier_two_stage)
-    existing = perms.classifier
-    if isinstance(existing, PermissionClassifier):
-        existing.model = clf_model
-        existing.timeout = timeout
-        existing.pool = pool
-        existing.two_stage = two_stage
-        existing.activity_registry = managed_agent.services.agent_registry
-        perms.classifier_disabled_reason = ""
-        return
-    clf = PermissionClassifier(
-        clf_model,
-        timeout=timeout,
-        pool=pool,
-        two_stage=two_stage,
-        activity_registry=managed_agent.services.agent_registry,
-        on_usage=lambda p, c: managed_agent.scope.usage.root().child("classifier").call(p, c),
-    )
-    perms.classifier = clf
-    perms.classifier_disabled_reason = ""
 
 
 @dataclass(frozen=True, slots=True)

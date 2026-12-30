@@ -17,12 +17,11 @@ from penna.context.config import (
     is_project_env_denied,
     resolve_web_search_settings,
 )
-from penna.context.memory.extract import (
+from penna.context.memory.wal import (
     EXTERNAL_TAINT_TOOLS,
     has_external_context_taint,
 )
 from penna.context.settings import WebSearchSettings, load_settings
-from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
@@ -511,7 +510,7 @@ def test_web_search_omitted_when_unconfigured_and_eager_when_configured() -> Non
 # --- 5. PermissionEngine handling ---
 
 
-def test_permission_engine_modes_rules_and_classifier_for_web_search(tmp_path: Path) -> None:
+def test_permission_engine_modes_and_rules_for_web_search(tmp_path: Path) -> None:
     cfg = SearchConfig(provider="searxng", base_url="https://search.example.org:8443")
     assert search_endpoint_host(cfg) == "search.example.org"
     tool = web_search_tool(cfg)
@@ -538,21 +537,9 @@ def test_permission_engine_modes_rules_and_classifier_for_web_search(tmp_path: P
     deny_domain = PermissionEngine.from_strings(deny=["WebSearch(domain:search.example.org)"])
     assert deny_domain.check(CheckScope("default", tmp_path), tool, args).verdict == "deny"
 
-    seen_facts: list[ClassifierFacts | None] = []
-
-    class StubClassifier:
-        async def classify(self, t, a, context, facts=None):
-            seen_facts.append(facts)
-            return ("allow", "safe docs search")
-
-    engine.classifier = StubClassifier()
     auto_dec = asyncio.run(engine.check_async(CheckScope("auto", tmp_path), tool, args, []))
-    assert auto_dec.verdict == "allow"
-    assert auto_dec.source == "classifier"
-    assert len(seen_facts) == 1
-    assert seen_facts[0] is not None
-    assert seen_facts[0].tool_kind == "web"
-    assert seen_facts[0].inside_workspace is None
+    assert auto_dec.verdict == "ask"
+    assert auto_dec.source == "auto"
 
     engine.local_settings = tmp_path / ".penna" / "settings.local.json"
     assert engine.persists(tool) is True

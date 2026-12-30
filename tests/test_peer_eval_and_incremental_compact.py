@@ -783,10 +783,10 @@ class _SamplingRecordingModel:
 
 
 def test_compaction_and_sidecar_disable_thinking_unless_explicit_effort_set(tmp_path: Path) -> None:
-    async def _run_sync(explicit_effort: str | None) -> list[Sampling | None]:
+    async def _run_fork(explicit_effort: str | None) -> list[Sampling | None]:
         model = _SamplingRecordingModel(sampling=Sampling(effort=explicit_effort))
         cfg = CompactionConfig(clear_at=400, summarize_at=800, keep_tool_results=0, keep_recent_turns=1)
-        session = Session(path=tmp_path / f"sync_{explicit_effort}.jsonl", persist=False)
+        session = Session(path=tmp_path / f"fork_{explicit_effort}.jsonl", persist=False)
         agent = make_agent(workdir=tmp_path, session=session, model=model, compaction=cfg)
         session.replace([
             {"role": "user", "content": "Start " + ("x" * 1200)},
@@ -797,10 +797,41 @@ def test_compaction_and_sidecar_disable_thinking_unless_explicit_effort_set(tmp_
             pass
         return list(model.calls)
 
-    sync_default_calls = asyncio.run(_run_sync(None))
+    # Cache-Safe Fork (#68) keeps sampling byte-identical with Lead (None override) to protect KV prefix.
+    fork_default_calls = asyncio.run(_run_fork(None))
+    assert fork_default_calls and all(c is None for c in fork_default_calls)
+
+    fork_explicit_calls = asyncio.run(_run_fork("high"))
+    assert fork_explicit_calls and all(c is None for c in fork_explicit_calls)
+
+    async def _run_cold_sync(explicit_effort: str | None) -> list[Sampling | None]:
+        lead = _SamplingRecordingModel(sampling=Sampling(effort=explicit_effort))
+        compact_model = _SamplingRecordingModel(sampling=Sampling(effort=explicit_effort))
+        compact_model.base_url = "http://127.0.0.1:8081/v1"
+        pool = ModelPool(
+            {
+                "lead": ModelNodeConfig(name="lead", base_url="http://127.0.0.1:8080/v1", model="lead-m"),
+                "compact": ModelNodeConfig(name="compact", base_url="http://127.0.0.1:8081/v1", model="compact-m"),
+            },
+            RoleRouting(lead="lead", compact="compact"),
+            instances={"lead": lead, "compact": compact_model},  # type: ignore[dict-item]
+        )
+        cfg = CompactionConfig(clear_at=400, summarize_at=800, keep_tool_results=0, keep_recent_turns=1)
+        session = Session(path=tmp_path / f"cold_{explicit_effort}.jsonl", persist=False)
+        agent = make_agent(workdir=tmp_path, session=session, model=lead, model_pool=pool, compaction=cfg)
+        session.replace([
+            {"role": "user", "content": "Start " + ("x" * 1200)},
+            {"role": "assistant", "content": "Done " + ("y" * 1200)},
+            {"role": "user", "content": "Next"},
+        ])
+        async for _ in compact_context(agent, Tokens(), "Next", force_reason="manual"):
+            pass
+        return list(compact_model.calls)
+
+    sync_default_calls = asyncio.run(_run_cold_sync(None))
     assert sync_default_calls and all(c == Sampling(effort="none") for c in sync_default_calls)
 
-    sync_explicit_calls = asyncio.run(_run_sync("high"))
+    sync_explicit_calls = asyncio.run(_run_cold_sync("high"))
     assert sync_explicit_calls and all(c is None for c in sync_explicit_calls)
 
     async def _run_sidecar(explicit_effort: str | None) -> list[Sampling | None]:

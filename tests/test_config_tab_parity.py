@@ -106,7 +106,6 @@ def test_config_groups_and_restart_metadata_cover_all_38_visible_and_hidden_keys
         spec = CONFIG_SPECS[key]
         assert spec.group in ("model", "compaction", "memory")
     assert CONFIG_SPECS["provider"].restart_bound is True
-    assert CONFIG_SPECS["classifier_model"].restart_bound is True
 
     with pytest.raises(ValueError, match="Unknown config group"):
         ConfigSpec("bad_key", "str", "desc", group="nonexistent")

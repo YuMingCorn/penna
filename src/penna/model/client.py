@@ -1126,11 +1126,16 @@ class OpenAIModel:
                 body["tools"] = tools
             if self._stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            req_rep_cfg = self.repetition_config.for_request(
+                effort=effective.effort,
+                max_tokens=effective.max_tokens,
+                window_tokens=self.window.tokens,
+            )
             t0 = time.monotonic()
             completed = False
             resp = await self._open_stream(body, fallback_instruction=fallback_instruction)
             try:
-                async for event in self._read(resp):
+                async for event in self._read(resp, repetition_config=req_rep_cfg):
                     yield event
                 completed = True
             finally:
@@ -1143,12 +1148,13 @@ class OpenAIModel:
         if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀；在背景讀，不拖慢這一回合
             self._start_reprobe()
 
-    async def _read(self, resp: httpx.Response) -> AsyncIterator[Event]:
+    async def _read(self, resp: httpx.Response, *,
+                    repetition_config: RepetitionConfig | None = None) -> AsyncIterator[Event]:
         splitter = ThinkSplitter()
         seen: dict[int, str] = {}
         seen_names: dict[int, str] = {}
         text_buf: list[str] = []
-        detector = RepetitionDetector(self.repetition_config)
+        detector = RepetitionDetector(repetition_config if repetition_config is not None else self.repetition_config)
         alert: RepetitionAlert | None = None
         usage: dict[str, Any] | None = None
         cache_n: int | None = None

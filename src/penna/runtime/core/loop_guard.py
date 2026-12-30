@@ -427,7 +427,7 @@ class LoopGuard:
         self._turns_since_llm_judge: int = 0
         self._has_run_llm_judge: bool = False
 
-        self.consecutive_classifier_denials: int = 0
+        self.consecutive_hook_denials: int = 0
         self.consecutive_format_errors: int = 0
 
     def update_toggles(self, guards: Mapping[str, Any] | None) -> None:
@@ -647,11 +647,12 @@ class LoopGuard:
         *,
         is_interactive_lead: bool,
     ) -> PermissionDenialAction:
-        """Count consecutive classifier/hook denials regardless of arguments; escalate or stop at 3."""
-        if not self.config.rules or source not in ("classifier", "hook"):
+        """Count consecutive hook denials regardless of arguments; stop at 3."""
+        del is_interactive_lead
+        if not self.config.rules or source != "hook":
             return PermissionDenialAction("none")
-        self.consecutive_classifier_denials += 1
-        count = self.consecutive_classifier_denials
+        self.consecutive_hook_denials += 1
+        count = self.consecutive_hook_denials
         self._recent_steps.append(
             StepDigest(
                 step=self._step + 1,
@@ -669,23 +670,15 @@ class LoopGuard:
         )
         if count < 3:
             return PermissionDenialAction("none")
-        if is_interactive_lead and source == "classifier":
-            self.consecutive_classifier_denials = 0
-            notice = (
-                f"分類器連續拒絕了 {count} 次工具呼叫（最新：{tool_name}），"
-                "改由使用者手動決定是否允許或拒絕。"
-            )
-            return PermissionDenialAction("escalate_ask", notice=notice)
-        who = "before_tool hook" if source == "hook" else "分類器"
         notice = (
-            f"{who} 連續拒絕了 {count} 次工具呼叫（最後一次：{tool_name}），"
+            f"before_tool hook 連續拒絕了 {count} 次工具呼叫（最後一次：{tool_name}），"
             "已停止執行以避免空轉；請調整權限設定、hook 或指示下一步。"
         )
         return PermissionDenialAction("stop", notice=notice)
 
     def record_allowed(self) -> None:
-        """Reset consecutive classifier/hook denial streak once any tool call is allowed."""
-        self.consecutive_classifier_denials = 0
+        """Reset consecutive hook denial streak once any tool call is allowed."""
+        self.consecutive_hook_denials = 0
 
     def record_format_error(self, tool_name: str, reason: str) -> LoopBreak | None:
         """Count consecutive argument parse/schema/validate_args errors regardless of payload."""
@@ -1174,7 +1167,7 @@ class LoopGuard:
         mutates: bool = False,
     ) -> None:
         """Record a completed tool call across Rule, State, and LLM history ledgers."""
-        self.consecutive_classifier_denials = 0
+        self.consecutive_hook_denials = 0
         self.consecutive_format_errors = 0
         self._step += 1
         norm, args_hash = self._norm_and_hash(tool_name, args)
@@ -1354,5 +1347,5 @@ class LoopGuard:
         self._turns_without_progress = 0
         self._turns_since_llm_judge = 0
         self._has_run_llm_judge = False
-        self.consecutive_classifier_denials = 0
+        self.consecutive_hook_denials = 0
         self.consecutive_format_errors = 0

@@ -219,7 +219,8 @@ class FixedClassifier:
 
 
 def unattended_allows(workdir: Path, mode: str, classifier_verdict: str, deny_asks: bool = False) -> set[str]:
-    engine = scoped_engine(workdir, mode, classifier=FixedClassifier(classifier_verdict), deny_asks=deny_asks)
+    del classifier_verdict
+    engine = scoped_engine(workdir, mode, deny_asks=deny_asks)
     table = call_table(workdir)
     return {call for call, (tool, args) in table.items() if call != "merge_worktree"
             and asyncio.run(engine.check_async(tool, args)).verdict == "allow"}
@@ -238,17 +239,13 @@ def pairs_where_the_child_gains_unattended_allows(workdir: Path, classifier_verd
     return found
 
 
-def test_a_child_gains_no_unattended_allow_over_its_parent_when_the_classifier_allows_everything(workdir):
+def test_a_child_gains_no_unattended_allow_over_its_parent_in_auto_mode(workdir):
     assert pairs_where_the_child_gains_unattended_allows(workdir, "allow") == []
 
 
-def test_a_child_gains_no_unattended_allow_over_its_parent_when_the_classifier_denies_everything(workdir):
-    assert pairs_where_the_child_gains_unattended_allows(workdir, "deny") == []
-
-
 def merge_verdict(workdir: Path, mode: str, classifier_verdict: str | None) -> str:
-    classifier = None if classifier_verdict is None else FixedClassifier(classifier_verdict)
-    engine = scoped_engine(workdir, mode, classifier=classifier)
+    del classifier_verdict
+    engine = scoped_engine(workdir, mode)
     return asyncio.run(engine.check_async(MERGE_TOOL, {"taskId": "1"})).verdict
 
 

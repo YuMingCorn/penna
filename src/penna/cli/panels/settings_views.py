@@ -303,8 +303,8 @@ def models_detail_footer(
         tail = f"（寫入 {model_scope}：{target_path}）" if target_path else f"（寫入 {model_scope}）"
         return [(MUTED, fit(f"按 Enter 開啟空白表單新增模型節點{tail}", width))]
     if cur_kind == "role":
-        if cur_value == "classifier":
-            msg = f"classifier：按 Enter 選擇節點（可設為 {AUTO_ROUTE_LABEL}）；綁定不會自動開啟 llm_judges_enabled"
+        if cur_value == "memory":
+            msg = f"memory：按 Enter 選擇節點（可設為 {AUTO_ROUTE_LABEL}），用於記憶挑選與背景萃取"
             return [(MUTED, fit(msg, width))]
         empty_label = UNASSIGNED if cur_value == "lead" else AUTO_ROUTE_LABEL
         return [(MUTED, fit(f"{cur_value}：按 Enter 選擇節點（可設為 {empty_label}）", width))]
@@ -360,6 +360,7 @@ def render_models_section(
     lines.append(render_creation_slot(CREATE_MODEL_LABEL, focused=on_add, width=width, accent=accent))
 
     lines += [[], [("bold", " 角色分流")]]
+    _ = judges_on
     for role in VALID_ROLES:
         on = in_body and cur_kind == "role" and cur_val == role
         if on:
@@ -374,14 +375,6 @@ def render_models_section(
             width=width,
             accent=accent,
         ))
-        if role == "classifier" and routes.get("classifier") and judges_on is False:
-            warn_line = clip(
-                [(WARN, "  ⚠ llm_judges_enabled 目前關閉，classifier 尚未生效（請至 Config 分頁開啟）")],
-                width,
-            )
-            lines.append(warn_line)
-            if on:
-                cursor_end = len(lines) - 1
 
     top = max(offset, cursor_end - height + 1)
     top = min(top, max(0, cursor_start - 1))

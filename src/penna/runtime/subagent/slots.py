@@ -6,9 +6,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.model.client import unwrap_model_endpoint
+from penna.model.scheduler import Priority
 from penna.tools.base import ToolOutput
 
 if TYPE_CHECKING:
+    from penna.model.client import ModelClient
     from penna.model.endpoint import Endpoint, SlotReservation
     from penna.model.pool import ModelNodeConfig, ModelPool
     from penna.runtime.agent.agent import Agent
@@ -93,9 +95,28 @@ def make_endpoint_slot_helpers(
     *,
     shared_with_lead: bool,
     drive: DriveFn,
+    child_model: ModelClient | None = None,
 ) -> tuple[Callable[..., bool], Callable[..., Any]]:
+    pool = parent.services.model_pool
+
+    def _scheduler_target(ep: Endpoint | None) -> tuple[str, int, bool]:
+        if pool is None or not hasattr(pool, "scheduler") or not hasattr(pool, "scheduler_target_for"):
+            return "", 1, True
+        target_model: object = child_model
+        if target_model is None and ep is not None and ep.members:
+            target_model = ep.members[0]
+        if target_model is None:
+            return "", 1, True
+        return pool.scheduler_target_for(target_model)
+
     def endpoint_sem_busy(ep: Endpoint | None, *, is_bg: bool) -> bool:
         if ep is None:
+            return False
+        sched_key, sched_cap, sched_iso = _scheduler_target(ep)
+        if pool is not None and hasattr(pool, "scheduler") and sched_key and not sched_iso:
+            prio = Priority.P2 if is_bg else Priority.P1
+            if pool.scheduler.is_busy(sched_key, priority=prio, capacity=sched_cap, kv_isolated=False):
+                return True
             return False
         sub_sem = getattr(ep, "subagent_semaphore", None)
         bg_sem = getattr(ep, "background_subagent_semaphore", None)
@@ -120,7 +141,31 @@ def make_endpoint_slot_helpers(
         is_background: bool,
         on_waiting: Callable[[], None] | None = None,
         on_acquired: Callable[[], None] | None = None,
+        on_queue_wait: Callable[[float], None] | None = None,
     ) -> ev.Done | None:
+        sched_key, sched_cap, sched_iso = _scheduler_target(reservation.endpoint if reservation is not None else child_ep)
+        if pool is not None and hasattr(pool, "scheduler") and sched_key and not sched_iso:
+            if reservation is not None:
+                reservation.release()
+            prio = Priority.P2 if is_background else Priority.P1
+            async with pool.scheduler.acquire(
+                sched_key,
+                capacity=sched_cap,
+                kv_isolated=False,
+                priority=prio,
+                allow_handoff=not is_background,
+                task_id=child_agent.scope.name,
+                on_waiting=on_waiting,
+                on_acquired=on_acquired,
+            ) as lease:
+                if on_queue_wait is not None:
+                    lease.add_wait_listener(on_queue_wait)
+                    on_queue_wait(lease.queue_wait_ms)
+                try:
+                    return await drive(child_agent, child_prompt, can_use_tool, forward, progress)
+                finally:
+                    if on_queue_wait is not None:
+                        on_queue_wait(lease.queue_wait_ms)
         # A nested foreground child spawned by a foreground subagent on the same endpoint inherits
         # its suspended parent's slot rather than re-acquiring a second slot (prevents depth>=concurrency deadlock).
         if not is_background and parent.scope.depth > 0 and shared_with_lead:

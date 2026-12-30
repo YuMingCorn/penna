@@ -275,7 +275,7 @@ def test_e2e_kv_cache_llamacpp_precompute_sidecar_does_not_evict_lead_slot(tmp_p
         assert retention >= 0.95, f"prefix evicted between turn {prev_entry.turn_index} and {curr_entry.turn_index}: {retention:.3f}"
 
 
-def test_e2e_single_slot_maintains_lead_without_llm_compaction_or_summary(tmp_path: Path) -> None:
+def test_e2e_single_slot_uses_cache_safe_fork_without_sidecar_or_cold_compaction(tmp_path: Path) -> None:
     work = write_files(
         tmp_path / "work",
         {
@@ -284,12 +284,22 @@ def test_e2e_single_slot_maintains_lead_without_llm_compaction_or_summary(tmp_pa
         },
     )
     home = tmp_path / "home"
+    fork_summary_1 = (
+        "## Progress\nRead s0.txt, s1.txt, and s2.txt.\n"
+        "<user_messages>\nread all four files under single slot\n</user_messages>"
+    )
+    fork_summary_2 = (
+        "## Progress\nRead s0.txt, s1.txt, s2.txt, and s3.txt.\n"
+        "<user_messages>\nread all four files under single slot\n</user_messages>"
+    )
     script = [
         use("Read", {"file_path": "s0.txt"}),
         use("Read", {"file_path": "s1.txt"}),
         use("Read", {"file_path": "s2.txt"}),
+        say(fork_summary_1),
         use("Read", {"file_path": "s3.txt"}),
-        say("SINGLE_SLOT_NO_LLM_COMPACT_OK"),
+        say(fork_summary_2),
+        say("SINGLE_SLOT_CACHE_SAFE_FORK_OK"),
     ]
     with ScriptedModelServer(
         script,
@@ -316,21 +326,32 @@ def test_e2e_single_slot_maintains_lead_without_llm_compaction_or_summary(tmp_pa
         )
 
     assert res.ok, res.describe()
-    assert "SINGLE_SLOT_NO_LLM_COMPACT_OK" in res.final_text
-    assert len(server.requests) == 5, f"expected 5 lead turns only, got {len(server.requests)}"
-    assert not any(_is_sidecar_compact_request(r.messages) for r in server.requests)
+    assert "SINGLE_SLOT_CACHE_SAFE_FORK_OK" in res.final_text
+    assert len(server.requests) == 7, f"expected 5 lead turns + 2 Cache-Safe Fork summaries, got {len(server.requests)}"
+
+    # Both compaction requests (#3 and #5) must be Cache-Safe Forks preserving exact tools[] and Lead prefix.
+    for fork_idx in (3, 5):
+        fork_req = server.requests[fork_idx]
+        prev_lead_req = server.requests[fork_idx - 1]
+        assert fork_req.tools and fork_req.tools == prev_lead_req.tools
+        assert fork_req.messages[: len(prev_lead_req.messages)] == prev_lead_req.messages
 
     trace_dir = _find_latest_trace_dir(home, work)
     events = _read_trace_events(trace_dir)
     assert not any(e.get("type") == "sidecar_started" for e in events)
     assert not any(
-        e.get("type") == "model_call" and e.get("role") in ("compact", "memory_select", "memory_extract")
+        e.get("type") == "model_call" and e.get("role") in ("memory_select", "memory_extract")
         for e in events
     )
+    compact_calls = [e for e in events if e.get("type") == "model_call" and e.get("role") == "compact"]
+    assert len(compact_calls) == 2
 
     report = analyze_cache(trace_dir)
+    assert report.cause_counts.get("aux_slot_eviction", 0) == 0
     assert report.unexpected_busts == 0, f"unexpected cache busts: {report.cause_counts} / {report.entries}"
     for prev_entry, curr_entry in zip(report.entries, report.entries[1:], strict=False):
+        if any(c.kind == "compaction" for c in curr_entry.causes):
+            continue
         retention = curr_entry.cached_tokens / max(1, prev_entry.prompt_tokens)
         assert retention >= 0.95, f"prefix evicted between turn {prev_entry.turn_index} and {curr_entry.turn_index}: {retention:.3f}"
 

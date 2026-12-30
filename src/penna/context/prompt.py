@@ -79,7 +79,7 @@ Scale actions to the request rather than running a fixed script:
 
 
 LANGUAGE_TEMPLATE = """<language>
-- Reply in {language}; switch if the user writes in another language or explicitly asks otherwise.
+- Match the user's input language; default to {language} when the language is ambiguous or unspecified.
 - Never translate code, paths, commands, tool args, identifiers, or quoted logs/errors.
 </language>"""
 
@@ -168,9 +168,10 @@ def mode_blocks(mode: str, *, today: str | None = None, is_lead: bool = True) ->
                 "simple read-only git/listing commands (no scripts, {...}, (...), or mutating flags).",
             ))
     if mode == "auto":
-        blocks.append(Block("auto 模式提示", "Permission mode is AUTO: calls that would normally prompt are judged by a permission "
-                                        "classifier, which may allow, deny, or still ask. Write your plan in your reply as usual, so "
-                                        "the classifier can tell what the user asked for; never assume a call is pre-approved."))
+        blocks.append(Block("auto 模式提示", "Permission mode is AUTO: safe read-only calls, ordinary edits inside the "
+                                        "workspace, and commands confined by a hard OS sandbox are auto-allowed; other "
+                                        "calls fall back to asking the user for approval (no LLM classifier). Never "
+                                        "assume an unapproved call is pre-approved."))
     return blocks
 
 

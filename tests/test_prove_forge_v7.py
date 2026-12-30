@@ -612,7 +612,6 @@ def test_loop_guard_exhaustive_peelability_lattice() -> None:
     silent = LoopGuard(LoopGuardConfig(rules=False, state=False, llm=False))
     for _ in range(5):
         assert silent.record_format_error("Read", "bad json") is None
-        assert silent.record_permission_denial("Bash", "classifier", is_interactive_lead=True).action == "none"
         assert silent.record_permission_denial("Bash", "hook", is_interactive_lead=True).action == "none"
 
 
@@ -700,7 +699,7 @@ def _make_judge_pool(model: _ScriptedJudgeModel) -> ModelPool:
             )
         },
         instances={"lead": model},
-        routing=RoleRouting(lead="lead", classifier="lead"),
+        routing=RoleRouting(lead="lead", memory="lead"),
     )
 
 

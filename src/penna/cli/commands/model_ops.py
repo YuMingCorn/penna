@@ -50,7 +50,6 @@ from penna.config.primitives import (
 from penna.config.sources import RANK, describe, effective_rank, scoped_value_notice
 from penna.config.specs import CONFIG_SPECS
 from penna.context.config import (
-    Config,
     activate_user_env_var,
     node_key_env_name,
     remove_user_env_var,
@@ -68,7 +67,6 @@ from penna.context.settings import (
     save_local_node,
     save_local_routing,
 )
-from penna.model.classifier import PermissionClassifier
 from penna.model.dialect import EngineProbe, parse_engine
 from penna.model.endpoint import endpoint_key
 from penna.model.pool import (
@@ -80,14 +78,9 @@ from penna.model.pool import (
     resolve_api_key,
 )
 from penna.model.providers import make_model
-from penna.permission.engine import (
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-)
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
-    from penna.model.repetition import RepetitionConfig
 
 
 async def reprobe_node(app: App, model: ModelClient) -> None:
@@ -189,62 +182,6 @@ def _key_label(ncfg: ModelNodeConfig) -> str:
     return mask_api_key(ncfg.api_key) or "—"
 
 
-def _classifier_timeout(app: App) -> float:
-    val = getattr(app.cfg, "classifier_timeout", None)
-    if val is None:
-        val = getattr(getattr(app.agent, "config", None), "classifier_timeout", None)
-    return float(val) if val is not None else float(Config.classifier_timeout)
-
-
-def _classifier_two_stage(app: App) -> bool:
-    val = getattr(app.cfg, "classifier_two_stage", None)
-    return bool(val) if val is not None else bool(Config.classifier_two_stage)
-
-def resolve_classifier_model(pool: ModelPool | None, cfg: Config | None, *, rep_cfg: RepetitionConfig | None = None) -> ModelClient | None:
-    """Resolve the runtime classifier model.
-
-    Precedence: explicit `models.routing.classifier` Role Route > legacy `cfg.classifier_model` > pool fallback.
-    """
-    if pool is None or not getattr(pool, "is_configured", False):
-        return None
-    explicit = (pool.routing.get("classifier") or "").strip() if hasattr(pool, "routing") else ""
-    if explicit and explicit in getattr(pool, "models", {}):
-        return pool.for_role("classifier")
-    legacy = (getattr(cfg, "classifier_model", "") or "").strip() if cfg is not None else ""
-    lead_model = pool.for_role("lead")
-    lead_name = getattr(lead_model, "name", "") or (getattr(cfg, "model", "") if cfg is not None else "")
-    if legacy and legacy != lead_name:
-        base_lead = getattr(lead_model, "base", lead_model)
-        target_base_url = getattr(base_lead, "base_url", "") or (getattr(cfg, "base_url", "") if cfg is not None else "")
-        target_key = endpoint_key(target_base_url)
-        for attached in getattr(pool, "attached", ()):
-            if (
-                getattr(attached, "name", "") == legacy
-                and endpoint_key(getattr(attached, "base_url", "")) == target_key
-            ):
-                attached.concurrency_setting = getattr(base_lead, "concurrency_setting", None)
-                ep = getattr(attached, "endpoint", None)
-                if ep is not None and hasattr(ep, "refresh"):
-                    ep.refresh()
-                return attached
-        effective_rep = rep_cfg if rep_cfg is not None else getattr(pool, "repetition_config", None)
-        inline_tc = (getattr(cfg, "inline_tool_calls", getattr(pool, "inline_tool_calls", True))
-                     if cfg is not None else getattr(pool, "inline_tool_calls", True))
-        clf_model = make_model(
-            getattr(base_lead, "provider", "") or (getattr(cfg, "provider", "") if cfg is not None else ""),
-            base_url=target_base_url,
-            api_key=getattr(base_lead, "api_key", "") or (getattr(cfg, "api_key", "") if cfg is not None else ""),
-            model=legacy,
-            temperature=0.0,
-            max_concurrency=getattr(base_lead, "concurrency_setting", None),
-            engine=getattr(base_lead, "engine", getattr(cfg, "engine", "auto") if cfg is not None else "auto"),
-            repetition_config=effective_rep,
-            inline_tool_calls=inline_tc,
-        )
-        pool.attach(clf_model)
-        return clf_model
-    return pool.for_role("classifier")
-
 def model_setting_value(node_name: str, model: ModelClient | None) -> str:
     name = str(getattr(model, "name", "") or "")
     node = (node_name or "").strip()
@@ -253,11 +190,8 @@ def model_setting_value(node_name: str, model: ModelClient | None) -> str:
     return name or node or ""
 
 def sync_agent_models(app: App, reason: str = "/model") -> None:
-    """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
+    """同步 agent.scope.model、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
     pool = app.agent.services.model_pool
-    perms = getattr(app.agent.services, "permissions", None)
-    judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
-                     or getattr(getattr(app.agent, "config", None), "llm_judges_enabled", False))
     if pool.is_configured:
         new_lead = pool.for_role("lead")
         if app.agent.scope.model is not new_lead:
@@ -272,32 +206,6 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.cfg is not None:
             app.cfg.base_url = getattr(new_lead, "base_url", "") or getattr(app.cfg, "base_url", "")
             app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")
-        if perms is not None:
-            if not judges_on:
-                perms.classifier = None
-                perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
-            else:
-                clf_model = resolve_classifier_model(pool, app.cfg)
-                timeout = _classifier_timeout(app)
-                two_stage = _classifier_two_stage(app)
-                if clf_model is None:
-                    perms.classifier = None
-                    perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
-                elif perms.classifier is not None:
-                    perms.classifier.model = clf_model
-                    perms.classifier.timeout = timeout
-                    perms.classifier.two_stage = two_stage
-                    perms.classifier_disabled_reason = ""
-                else:
-                    perms.classifier = PermissionClassifier(
-                        clf_model,
-                        timeout=timeout,
-                        pool=pool,
-                        two_stage=two_stage,
-                    )
-                    perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
-                    perms.classifier.activity_registry = app.agent.services.agent_registry
-                    perms.classifier_disabled_reason = ""
         if hasattr(pool, "wire"):
             pool.wire()
     else:
@@ -307,11 +215,6 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.cfg is not None:
             app.cfg.base_url = ""
             app.cfg.model = ""
-        if perms is not None:
-            perms.classifier = None
-            perms.classifier_disabled_reason = (
-                CLASSIFIER_DISABLED_JUDGES_REASON if not judges_on else CLASSIFIER_UNAVAILABLE_ROUTE_REASON
-            )
     services = getattr(app.agent, "services", None)
     if services is not None and hasattr(services, "sync_concurrency"):
         sync_cfg = app.cfg if hasattr(app.cfg, "max_background_tasks") else getattr(app.agent, "config", app.cfg)
@@ -992,10 +895,6 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
         return True, f"已刪除節點 {name}{where}{cleared_text}；注意：lead 目前未指派", "yellow"
     return True, f"已刪除節點 {name}{where}{cleared_text}", "green"
 
-CLASSIFIER_FAIL_CLOSED_REMINDER = (
-    "提醒：llm_judges_enabled 目前關閉，請至使用者層 Config 分頁開啟後才啟用 auto 模式與 prompt hook"
-)
-
 def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) -> tuple[bool, str, str]:
     """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0002 fail-closed)."""
     if is_remote_app(app) and scope in ("project", "local"):
@@ -1025,10 +924,6 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
     record_setting(app, scope, setting_key, old_value, new_value, "model_panel")
 
     shown = target or (UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL)
-    judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
-                     or getattr(getattr(app.agent, "config", None), "llm_judges_enabled", False))
-    if role == "classifier" and target and not judges_on:
-        return True, f"已將 classifier 設為 {shown}（{scope}）；{CLASSIFIER_FAIL_CLOSED_REMINDER}", "yellow"
     return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
 
 def build_models_callbacks(app: App) -> ModelsCallbacks:

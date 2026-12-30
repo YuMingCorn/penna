@@ -11,8 +11,8 @@ A user-configured language model endpoint with its provider identity, connection
 _Avoid_: Default node, synthetic fallback endpoint
 
 **Role Route**:
-A binding that pins a runtime role such as lead, subagent, classifier, or compaction to a **Model Node**, or leaves an auxiliary role unassigned for automatic **Model Tier** overflow dispatch.
-_Avoid_: Model preset, hardwired route
+A binding that pins a runtime role such as lead, subagent, compaction, or memory to a **Model Node**, or leaves an auxiliary role unassigned for automatic **Model Tier** overflow dispatch.
+_Avoid_: Model preset, hardwired route, classifier route
 
 **Model Tier**:
 A priority class (primary quality tier or overflow lightweight tier) assigned to a **Model Node** so auxiliary work uses primary capacity while free slots remain beyond the lead reservation and spills over to lightweight capacity under saturation.
@@ -101,7 +101,7 @@ A deterministic interception point in the agent loop that runs outside the model
 _Avoid_: Prompt reminder, soft guardrail
 
 **Tiered Loop Guard**:
-A three-layer, independently peelable loop-detection pipeline progressing from rule-based cycle matching, to state-level zero-progress tracking, to an advisory LLM semantic check dispatched via **Model Tier**. All three layers start enabled by default and can be retired from the bottom up as model capability improves.
+A three-layer, independently peelable loop-detection pipeline progressing from rule-based cycle matching, to state-level zero-progress tracking, to an advisory LLM semantic check dispatched via **Model Tier** (automatically skipped when it shares non-isolated local KV slots with the lead turn). All three layers start enabled by default and can be retired from the bottom up as model capability improves.
 _Avoid_: Hardcoded single-layer breaker, deterministic-only loop guard
 
 **Checkpoint**:
@@ -109,12 +109,32 @@ An immutable snapshot of workspace files captured before mutating work without a
 _Avoid_: Git commit, stash, backup branch
 
 **Rewind**:
-A session rollback to an earlier user turn that branches **Conversation History**, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
+A session rollback to an earlier user **Turn** that branches **Conversation History**, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
 _Avoid_: File-only undo, draft clear
 
+**Turn**:
+A complete user-initiated conversation cycle running from prompt submission through one or more **Steps** until the agent finishes and returns to idle or is interrupted.
+_Avoid_: Agent run, prompt request, single model call
+
+**Step**:
+A single model inference and its complete, paired tool-call batch within an active **Turn**, always finishing its full tool batch without mid-batch skipping or abort.
+_Avoid_: Inner turn, tool micro-step, mid-batch cut
+
 **Turn Queue**:
-The single ordered queue that holds follow-up user input submitted during an active turn and delivers it at the next turn boundary without aborting in-flight work.
-_Avoid_: Steer queue, dual input queue, mid-turn abort
+The single ordered user-facing input queue for an active **Turn**, backed by the **Session Inbox** for conversational messages while delivering items via **Steering** or **Follow-up** without aborting in-flight **Steps**, and clearing undelivered items on interruption.
+_Avoid_: Dual input queue, mid-turn abort
+
+**Session Inbox**:
+The durable, event-sourced log of undelivered messages belonging to a session inside its **Session Bundle**, backing **Turn Queue** delivery via **Steering** and **Follow-up** as well as inter-agent messages for **Subagents**, without auto-running unclaimed items after crash recovery.
+_Avoid_: In-memory prompt queue, ephemeral steer buffer
+
+**Steering**:
+The batch delivery of pending plain-text input from the **Turn Queue** at the next **Step** boundary within an active **Turn**, appending to **Conversation History** without rewriting earlier prefixes or interrupting the current **Step**, and downgrading to a **Follow-up** when it misses the final **Step** boundary.
+_Avoid_: Mid-stream abort, mid-batch tool skip, prompt rewrite
+
+**Follow-up**:
+The FIFO, one-at-a-time launch of a new **Turn** from the **Turn Queue** after the active **Turn** finishes, handling items that missed **Steering**, standalone commands or attachments, and surfaces that deliver only at **Turn** boundaries.
+_Avoid_: Separate follow-up queue, post-cancel auto-run
 
 **Local Shell Escape**:
 A user-owned shell command invoked directly from the prompt, running in the active local workspace or **Remote Target**, that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
@@ -149,6 +169,10 @@ _Avoid_: Inline status-bar error, dim transcript notice
 **Resizable Slot Pool**:
 A hot-reloadable concurrency quota pool that dynamically resizes active execution permits and immediately drains queued work when **Model Node** or slot settings change, while preserving lead reservations and **Worktree Isolation** locks.
 _Avoid_: Static startup semaphore, stale slot snapshot
+
+**Endpoint Request Scheduler**:
+An endpoint-scoped hybrid task-lease scheduler unified inside the **Model Node** pool that coordinates competing lead, **Subagent**, and deferred idle workloads on shared-KV endpoints using priority tiers, synchronous lease handoff, turn-boundary soft yield, human-wait grace release, and prefix-affinity aging without engine-side slot pinning.
+_Avoid_: Engine slot pinning, per-request HTTP semaphore, second parallel queue
 
 **Blocked Reason**:
 A structured scheduling state surfaced on queued **Background Activity** entries explaining why execution has not started, distinguishing concurrency slot exhaustion from shared-workspace serialization.
@@ -260,6 +284,18 @@ _Avoid_: Chronological edit log, summary-only file state
 A compaction pass that preserves the prior structured summary verbatim and merges only newly dropped conversation messages into it, preserving uncleared deltas and shrinking oversized payloads before dropping turns.
 _Avoid_: Full lossy re-summarization, unbounded summary concatenation
 
+**Cache-Safe Fork**:
+A compaction summary request that keeps the active **Frozen System Prefix**, tool schemas, and **Conversation History** byte-identical and appends only a final summarization instruction so shared-KV inference engines reuse warm prefix cache during summary generation.
+_Avoid_: Cold rewrite summary, stripped-prefix summary, sidecar cold anchor
+
+**Clear-at-Ingest**:
+Bounding large tool outputs when they first enter **Conversation History** by spilling full content behind a **Context Pointer** before they enter the cached prefix, keeping subsequent turns append-only.
+_Avoid_: Mid-history rewrite, retrospective tool clearing, destructive truncation
+
+**Pending Extraction WAL**:
+A crash-safe, bounded on-disk write-ahead queue storing deferred **Memory Extraction** work recorded at compaction boundaries on shared-KV endpoints for incremental drainage during idle or session-end windows rather than eagerly on startup or mid-conversation.
+_Avoid_: In-memory extraction queue, startup replay batch, pending memory inbox
+
 **Input History**:
 The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.
 _Avoid_: Conversation history, session turns, last conversation history
@@ -277,7 +313,7 @@ The harness-driven mechanism that surfaces relevant entries from a **Memory Stor
 _Avoid_: Memory tool, auto memory, memory summary, context dump
 
 **Memory Extraction**:
-An automated zero-tool **Background Activity** that distills durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, yielding mid-conversation batches on single-slot endpoints while preserving idle compaction and clean-exit capture, and surfacing a concise status only when entries change.
+An automated zero-tool **Background Activity** that distills durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, pausing mid-conversation batches and deferring pre-compaction capture into the **Pending Extraction WAL** on shared-KV endpoints without an isolated memory **Role Route**, and surfacing a concise status only when entries change.
 _Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
 
 **Memory Consolidation**:

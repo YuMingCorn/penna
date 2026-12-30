@@ -458,8 +458,7 @@ def test_prop_auto_mode_classifier_cannot_approve_user_memory_write(topic: str, 
 
         user_store = FileMemoryStore(root=user_mem_dir, scope="user", source="default")
         proj_store = FileMemoryStore(root=proj_mem_dir, scope="project", source="default")
-        classifier = _AllowClassifier()
-        engine = PermissionEngine(classifier=classifier, memory_stores=(proj_store, user_store))
+        engine = PermissionEngine(memory_stores=(proj_store, user_store))
         scope = CheckScope("auto", workdir)
 
         target = user_mem_dir / f"{topic}.md"
@@ -471,14 +470,11 @@ def test_prop_auto_mode_classifier_cannot_approve_user_memory_write(topic: str, 
         decision = asyncio.run(engine.decide_async(scope, tool, args))
         assert decision.verdict == "ask"
         assert decision.source == "memory"
-        assert classifier.calls == 0
 
-        # Contrast: project memory write is auto-allowed by memory scope without invoking classifier
         proj_decision = asyncio.run(
             engine.decide_async(scope, _WRITE_TOOL, {"file_path": str(proj_mem_dir / f"{topic}.md"), "content": "ok"})
         )
         assert proj_decision.verdict == "allow" and proj_decision.source == "memory"
-        assert classifier.calls == 0
 
 
 # ============================================================================

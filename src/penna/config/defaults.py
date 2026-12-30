@@ -31,7 +31,6 @@ GROUPS: Mapping[str, str] = MappingProxyType({
     "tools": "工具與 Shell 逾時、輸出上限",
     "concurrency": "並行與背景任務上限",
     "memory": "記憶與回顧預算",
-    "classifier": "分類器與重複偵測",
     "tui": "終端介面預覽與貼上收合",
 })
 
@@ -162,6 +161,9 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MAX_BACKGROUND_JOBS", 8, 1, 256, "concurrency", "同時存在的背景 Bash 工作上限", True),
     _c("IO_FANOUT", 8, 1, 64, "concurrency", "探測節點、關閉連線時的並行度"),
     _c("EVENT_QUEUE_MAXSIZE", 256, 1, 100_000, "concurrency", "事件佇列容量；滿了就讓產生者等待", True),
+    _c("SCHEDULER_HUMAN_GRACE_S", 60.0, 0.0, 3600.0, "concurrency", "Wait grace window before releasing a lead lease on user input or permission prompts (seconds)", True),
+    _c("SCHEDULER_AGING_THRESHOLD_S", 30.0, 0.0, 3600.0, "concurrency", "Queue wait threshold before P2/P3 and N=1 fan-out waiters beat prefix affinity (seconds)", True),
+    _c("SCHEDULER_IDLE_THRESHOLD_S", 300.0, 0.0, 86_400.0, "concurrency", "Idle duration on shared-KV endpoints before P3 background jobs may run (seconds)", True),
     # Memory & recap budgets
     _c("MEMORY_MAX_HEADERS", 200, 1, 10_000, "memory", "掃描記憶目錄時最多讀幾份主題檔的標頭"),
     _c("MEMORY_INDEX_MAX_LINES", 200, 10, 100_000, "memory", "載入 MEMORY.md 索引的行數上限"),
@@ -174,12 +176,9 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MEMORY_EXTRACTION_TIMEOUT_S", 120.0, 1.0, 600.0, "memory", "背景記憶萃取單次模型請求的逾時上限（秒）；若目標節點設定較大 timeout_s 則取較大者"),
     _c("PRE_COMPACT_EXTRACTION_TIMEOUT_S", 15.0, 1.0, 120.0, "memory", "壓縮前記憶萃取（pre_compact）等待逾時上限（秒）"),
     _c("RECAP_TRANSCRIPT_BUDGET", 48_000, 1_000, 10_000_000, "memory", "回顧時給模型的對話稿字元上限"),
-    # Classifier & duplicate / repetition detection
-    _c("CLASSIFIER_MAX_ARG_CHARS", 2_000, 100, 1_000_000, "classifier", "權限分類器看到的工具參數字元上限"),
-    _c("CLASSIFIER_MAX_CONTEXT_MSGS", 8, 0, 200, "classifier", "權限分類器附帶的最近對話訊息數"),
-    _c("CLASSIFIER_MAX_CONTEXT_CHARS", 1_200, 100, 1_000_000, "classifier", "權限分類器每則對話訊息的字元上限"),
-    _c("READ_REPEAT_BREAK_REPEATS", 2, 1, 100, "classifier", "同一檔案同一範圍重讀幾次後改回提示"),
-    _c("READ_REPEAT_BREAK_CHARS", 2_000, 100, 1_000_000, "classifier", "重讀提示裡附上的內容字元數"),
+    # Read duplicate / repetition detection
+    _c("READ_REPEAT_BREAK_REPEATS", 2, 1, 100, "read", "同一檔案同一範圍重讀幾次後改回提示"),
+    _c("READ_REPEAT_BREAK_CHARS", 2_000, 100, 1_000_000, "read", "重讀提示裡附上的內容字元數"),
     # TUI previews & paste folding
     _c("RESULT_PREVIEW_LINES", 3, 1, 200, "tui", "工具結果卡片預設顯示的行數"),
     _c("DIFF_PREVIEW_LINES", 12, 1, 1_000, "tui", "差異卡片預設顯示的行數"),

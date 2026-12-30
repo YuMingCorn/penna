@@ -3,7 +3,7 @@
 Security boundary (ADR 0002):
 This module provides deterministic lexical inspection over shell command strings, not an
 OS-level process or filesystem sandbox. Probabilistic LLM-assisted layers
-(PermissionClassifier, prompt hooks, and compaction summaries) carry no security-isolation
+(prompt hooks and compaction summaries) carry no security-isolation
 guarantee and must never weaken deterministic permission rules.
 """
 
@@ -18,6 +18,7 @@ from collections.abc import Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 
+from penna.permission.bash_ast import parse_and_check_read_only
 from penna.utils.remote import normalize_remote_posix, remote_is_relative_to
 from penna.utils.shell import current_shell
 
@@ -62,10 +63,24 @@ READ_ONLY_WINDOWS = {
     "group-object", "get-member", "get-unique", "where-object",
 }
 READ_ONLY_GIT = {
-    "status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "ls-tree",
-    "rev-list", "describe", "shortlog", "cat-file", "grep", "show-ref",
-    "merge-base", "check-ignore",
+    "status", "diff", "log", "show", "rev-parse", "describe", "shortlog",
+    "blame", "annotate", "ls-files", "ls-tree", "cat-file", "rev-list",
+    "merge-base", "name-rev", "grep", "diff-tree", "diff-index", "diff-files",
+    "for-each-ref", "show-ref", "check-ignore", "check-attr", "count-objects",
+    "var", "version",
 }
+_SAFE_GIT_GLOBAL_FLAGS = frozenset({
+    "--no-pager", "-P", "--bare", "--no-optional-locks",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+})
+_GIT_CONFIG_ALLOWED_FLAGS = frozenset({
+    "--get", "--get-all", "--get-regexp",
+    "--local", "--global", "--system", "--worktree",
+    "--name-only", "--show-origin", "--show-scope", "--null", "-z",
+})
+_GIT_CONFIG_QUERY_FLAGS = frozenset({"--get", "--get-all", "--get-regexp"})
+_GIT_SYMBOLIC_REF_FLAGS = frozenset({"-q", "--quiet", "--short", "--no-recurse", "--recurse"})
+_GIT_HELP_UNSAFE_FLAGS = ("-w", "--web", "-m", "--man", "-i", "--info")
 READ_ONLY_GIT_LISTING = {
     "branch": {"-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current", "--merged", "--no-merged"},
     "remote": {"-v", "--verbose", "show", "get-url"},
@@ -344,22 +359,64 @@ def _git_remote_read_only(rest: Sequence[str]) -> bool:
     return False
 
 
+def _has_git_write_or_exec_option(args: Sequence[str]) -> bool:
+    for w in args:
+        if w == "-o" or (w.startswith("-o") and not w.startswith("--")):
+            return True
+        if w.startswith(("--output", "--ext-diff", "--textconv")):
+            return True
+    return False
+
+
+def _git_tag_read_only(rest: Sequence[str]) -> bool:
+    if not rest:
+        return True
+    if "-l" in rest or "--list" in rest:
+        ok = READ_ONLY_GIT_LISTING["tag"]
+        return all(w in ok or not w.startswith("-") for w in rest)
+    if "-v" in rest or "--verify" in rest:
+        return any(not w.startswith("-") for w in rest) and all(
+            w in ("-v", "--verify") or not w.startswith("-") for w in rest
+        )
+    return False
+
+
+def _git_config_read_only(rest: Sequence[str]) -> bool:
+    query_count = sum(1 for w in rest if w in _GIT_CONFIG_QUERY_FLAGS)
+    positional = [w for w in rest if not w.startswith("-")]
+    return (
+        query_count == 1
+        and 1 <= len(positional) <= 2
+        and all(w in _GIT_CONFIG_ALLOWED_FLAGS or not w.startswith("-") for w in rest)
+    )
+
+
 def _git_read_only(words: Sequence[str]) -> bool:
     i = 1
     while i < len(words):
-        if words[i] == "--no-pager":
+        w = words[i]
+        if w in _SAFE_GIT_GLOBAL_FLAGS:
             i += 1
-        elif words[i] == "-C" and i + 1 < len(words) and words[i + 1]:
+        elif w == "-C" and i + 1 < len(words) and words[i + 1]:
             i += 2
         else:
             break
     if i >= len(words):
         return False
     sub, rest = words[i], words[i + 1:]
+    if sub == "--version" and not rest:
+        return True
     if _has_option(rest, SUBCOMMAND_UNSAFE_OPTIONS.get(("git", sub), ())):
         return False
-    if sub in READ_ONLY_GIT:   # --ext-diff / --textconv 會執行設定裡的外部 diff/filter 程式
-        return not _has_option(rest, ("--output", "--ext-diff", "--textconv"))
+    if _has_git_write_or_exec_option(rest):
+        return False
+    if sub in READ_ONLY_GIT:
+        return True
+    if sub == "help":
+        return not _has_option(rest, _GIT_HELP_UNSAFE_FLAGS) and all(
+            w in ("-a", "--all", "-g", "--guides", "-c", "--config") or not w.startswith("-")
+            for w in rest
+        )
     if sub == "worktree":
         return bool(rest) and rest[0] == "list" and all(
             w in ("--porcelain", "-v", "--verbose", "-z") for w in rest[1:]
@@ -369,19 +426,16 @@ def _git_read_only(words: Sequence[str]) -> bool:
         has_list = "--list" in rest
         return all(w in ok or (has_list and not w.startswith("-")) for w in rest)
     if sub == "tag":
-        if not rest:
-            return True
-        ok = READ_ONLY_GIT_LISTING["tag"]
-        has_list = "-l" in rest or "--list" in rest
-        return has_list and all(w in ok or not w.startswith("-") for w in rest)
+        return _git_tag_read_only(rest)
     if sub == "remote":
         return _git_remote_read_only(rest)
     if sub == "stash":
-        return (
-            bool(rest)
-            and rest[0] in ("list", "show")
-            and not _has_option(rest[1:], ("--output", "--ext-diff", "--textconv"))
-        )
+        return bool(rest) and rest[0] in ("list", "show")
+    if sub == "symbolic-ref":
+        positional = [w for w in rest if not w.startswith("-")]
+        return len(positional) == 1 and all(w in _GIT_SYMBOLIC_REF_FLAGS or not w.startswith("-") for w in rest)
+    if sub == "config":
+        return _git_config_read_only(rest)
     return False
 
 
@@ -390,7 +444,7 @@ def _segment_read_only(words: Sequence[str]) -> bool:
     if not head or "/" in words[0] or "\\" in words[0]:
         return False
     if len(words) == 2 and words[1] == "--version":
-        return True
+        return head not in NEVER_ALWAYS and head not in RUNS_OTHER_COMMANDS and head not in (".", "tee")
     args = words[1:]
     if head == "sort" and any(w.lower() in ("/o", "/output") for w in args):   # Windows 的 sort /O 檔名
         return False
@@ -499,93 +553,14 @@ def _is_read_only_bash_cached(cmd: str, is_windows: bool, shell_kind: str) -> bo
     return _is_read_only_bash_uncached(cmd, is_windows, shell_kind)
 
 
-def _read_only_segments(cmd: str, is_windows: bool, shell_kind: str) -> tuple[str, ...]:
-    """Quote-aware splitter used ONLY by read-only classification (leaves bash_segments unchanged)."""
-    track_single = (not is_windows) or (shell_kind != "cmd")
-    backslash_escapes = (not is_windows) or (shell_kind == "bash")
-    segments: list[str] = []
-    start = 0
-    quote: str | None = None
-    i = 0
-    n = len(cmd)
-    while i < n:
-        ch = cmd[i]
-        if quote is not None:
-            if ch in ("\n", "\r"):
-                return ()
-            if quote == '"' and backslash_escapes and ch == "\\" and i + 1 < n and cmd[i + 1] == "\\":
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if backslash_escapes and ch == "\\" and i + 1 < n:
-            nxt = cmd[i + 1]
-            if nxt == "\\":
-                i += 2
-                continue
-            if nxt in ('"', "'"):
-                return ()
-        if ch == '"' or (track_single and ch == "'"):
-            quote = ch
-            i += 1
-        elif ch in ("\n", "\r"):
-            seg = cmd[start:i].strip()
-            if seg:
-                segments.append(seg)
-            i += 1
-            start = i
-        elif cmd[i:i + 2] in ("||", "&&"):
-            seg = cmd[start:i].strip()
-            if seg:
-                segments.append(seg)
-            i += 2
-            start = i
-        elif ch in (";", "|"):
-            seg = cmd[start:i].strip()
-            if seg:
-                segments.append(seg)
-            i += 1
-            start = i
-        else:
-            i += 1
-    if quote is not None:
-        return ()
-    tail = cmd[start:].strip()
-    if tail:
-        segments.append(tail)
-    return tuple(segments)
-
-
 def _is_read_only_bash_uncached(cmd: str, is_windows: bool, shell_kind: str = "") -> bool:
-    if "${" in cmd or _hides_effects(cmd, is_windows):
-        return False
     effective_shell = shell_kind or (current_shell().kind if is_windows else "bash")
-    track_single = (not is_windows) or (effective_shell != "cmd")
-    bare = _unquoted(cmd) if track_single else _DOUBLE_QUOTED.sub(" ", cmd)
-    if "{" in bare:
-        return False
-    if not track_single:
-        # On cmd.exe, ^ escapes quotes/operators (^", ^&, ^|, ^>) and single quotes do NOT quote.
-        if "^" in cmd:
-            return False
-        if "(" in bare:
-            return False
-        rest = _safe_redirect(is_windows).sub(" ", bare).replace("&&", " ")
-        if ">" in rest or "&" in rest:
-            return False
-    segments = _read_only_segments(cmd, is_windows, effective_shell)
-    if not segments:
-        return False
-    for seg in segments:
-        try:
-            words = split_words(seg)
-        except ValueError:
-            return False
-        if not _segment_read_only(words):
-            return False
-    return True
+    return parse_and_check_read_only(
+        cmd,
+        is_windows=is_windows,
+        shell_kind=effective_shell,
+        check_segment=_segment_read_only,
+    )
 
 
 def is_read_only_bash(cmd: str, *, is_windows: bool | None = None) -> bool:
@@ -630,44 +605,100 @@ def shell_drive_path(word: str) -> str:
     return git_bash_path(word) if _git_bash_active() else word
 
 
+_CD_COMMANDS = frozenset({"cd", "pushd", "set-location", "sl", "chdir"})
+
+
+def _is_quoted_token(tok: str) -> bool:
+    return tok.startswith(('"', "'", "$'"))
+
+
+def _unwrap_segment_tokens(seg: str) -> tuple[list[str], int, int]:
+    """Split a command segment and unwrap leading/trailing unquoted group delimiters `(`, `{`, `)`, `}`."""
+    raw = shlex.split(seg, posix=False)
+    opens = 0
+    while raw and not _is_quoted_token(raw[0]):
+        tok = raw[0]
+        while tok and (tok[0] == "(" or (tok[0] == "{" and not tok.startswith("{}"))):
+            if tok[0] == "(":
+                opens += 1
+            tok = tok[1:]
+        if not tok:
+            raw.pop(0)
+        else:
+            raw[0] = tok
+            break
+    closes = 0
+    while raw and not _is_quoted_token(raw[-1]):
+        tok = raw[-1]
+        while tok and (tok[-1] == ")" or (tok[-1] == "}" and not tok.endswith("{}"))):
+            if tok[-1] == ")":
+                closes += 1
+            tok = tok[:-1]
+        if not tok:
+            raw.pop()
+        else:
+            raw[-1] = tok
+            break
+    cmd_idx = 0
+    while cmd_idx < len(raw) and _ASSIGNMENT.match(raw[cmd_idx]):
+        cmd_idx += 1
+    return [_unquote(t) for t in raw[cmd_idx:]], opens, closes
+
+
+def _classify_outside_arg(w: str, *, is_cd: bool, safe_redirect: re.Pattern[str]) -> tuple[str, str, bool]:
+    """Classify one command argument for outside-workspace path checks."""
+    if safe_redirect.fullmatch(w):
+        return "skip", "", False
+    if is_cd and w == "-":
+        return "outside", w, False
+    was_opt = False
+    is_path_opt = False
+    was_redirect = False
+    if w.startswith("-"):
+        sep = _OPT_VALUE_SEP.search(w)
+        if sep is None:
+            return "skip", "", False
+        was_opt = True
+        is_path_opt = w[:sep.start()].lower() in _PATH_OPTIONS
+        w = _unquote(w[sep.end():])
+    else:
+        stripped = INPUT_REDIRECT_PREFIX.sub("", w)
+        if stripped != w:
+            was_redirect = True
+            w = _unquote(stripped)
+    if not w:
+        return "skip", "", False
+    if "$" in w or _WIN_ENV_VAR.search(w):
+        return "outside", w, False
+    tracks_cd = is_cd and not was_redirect and (not was_opt or is_path_opt)
+    if not _looks_like_path(w) and not tracks_cd:
+        return "skip", "", False
+    return "path", w, tracks_cd
+
+
 def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Path] = Path.resolve) -> list[str]:
     """Return path arguments (including cd targets and variable paths) pointing outside workdir."""
     wd = workdir if isinstance(workdir, Path) else Path(workdir)
     resolved_workdir = resolve(wd)
     outside: list[str] = []
     base = resolved_workdir
+    base_stack: list[Path] = []
     safe_redirect = _safe_redirect()
     for seg in bash_segments(cmd):
         try:
-            words = split_words(seg)
+            words, opens, closes = _unwrap_segment_tokens(seg)
         except ValueError:
             return [seg]
+        for _ in range(opens):
+            base_stack.append(base)
         head = _head(words)
-        for w in words[1:]:
-            if safe_redirect.fullmatch(w):   # 2>$null、2>/dev/null 不是路徑參數
+        is_cd = head in _CD_COMMANDS
+        for raw_arg in words[1:]:
+            kind, w, tracks_cd = _classify_outside_arg(raw_arg, is_cd=is_cd, safe_redirect=safe_redirect)
+            if kind == "skip":
                 continue
-            was_opt = False
-            is_path_opt = False
-            was_redirect = False
-            if w.startswith("-"):
-                sep = _OPT_VALUE_SEP.search(w)
-                if sep is None:
-                    continue
-                was_opt = True
-                is_path_opt = w[:sep.start()].lower() in _PATH_OPTIONS
-                w = _unquote(w[sep.end():])
-            else:
-                stripped = INPUT_REDIRECT_PREFIX.sub("", w)
-                if stripped != w:
-                    was_redirect = True
-                    w = _unquote(stripped)
-            if not w:
-                continue
-            if "$" in w or _WIN_ENV_VAR.search(w):
+            if kind == "outside":
                 outside.append(w)
-                continue
-            is_cd = head in ("cd", "pushd", "set-location", "sl", "chdir")
-            if not _looks_like_path(w) and (not is_cd or was_redirect or (was_opt and not is_path_opt)):
                 continue
             if not IS_WINDOWS and _WIN_DRIVE_ABS.match(w):
                 outside.append(w)
@@ -679,10 +710,13 @@ def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Pat
             target = resolve(base / shell_path)
             if not target.is_relative_to(resolved_workdir):
                 outside.append(w)
-            elif is_cd and not was_redirect and (not was_opt or is_path_opt):
+            elif tracks_cd:
                 base = target
-        if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
+        if is_cd and len(words) == 1:
             outside.append("~")
+        for _ in range(closes):
+            if base_stack:
+                base = base_stack.pop()
     return outside
 
 
@@ -691,43 +725,25 @@ def bash_outside_posix_paths(cmd: str, workdir: str, *, home: str | None = None)
     resolved_workdir = normalize_remote_posix(workdir, ".")
     outside: list[str] = []
     base = resolved_workdir
+    base_stack: list[str] = []
     safe_redirect = _safe_redirect(is_windows=False)
     for seg in bash_segments(cmd):
         try:
-            words = split_words(seg)
+            words, opens, closes = _unwrap_segment_tokens(seg)
         except ValueError:
             return [seg]
+        for _ in range(opens):
+            base_stack.append(base)
         head = _head(words)
-        for w in words[1:]:
-            if safe_redirect.fullmatch(w):
+        is_cd = head in _CD_COMMANDS
+        for raw_arg in words[1:]:
+            kind, w, tracks_cd = _classify_outside_arg(raw_arg, is_cd=is_cd, safe_redirect=safe_redirect)
+            if kind == "skip":
                 continue
-            was_opt = False
-            is_path_opt = False
-            was_redirect = False
-            if w.startswith("-"):
-                sep = _OPT_VALUE_SEP.search(w)
-                if sep is None:
-                    continue
-                was_opt = True
-                is_path_opt = w[:sep.start()].lower() in _PATH_OPTIONS
-                w = _unquote(w[sep.end():])
-            else:
-                stripped = INPUT_REDIRECT_PREFIX.sub("", w)
-                if stripped != w:
-                    was_redirect = True
-                    w = _unquote(stripped)
-            if not w:
-                continue
-            if "$" in w or _WIN_ENV_VAR.search(w):
+            if kind == "outside":
                 outside.append(w)
                 continue
-            is_cd = head in ("cd", "pushd", "set-location", "sl", "chdir")
-            if not _looks_like_path(w) and (not is_cd or was_redirect or (was_opt and not is_path_opt)):
-                continue
-            if _WIN_DRIVE_ABS.match(w):
-                outside.append(w)
-                continue
-            if w.startswith("~") and w != "~" and not w.startswith("~/"):
+            if _WIN_DRIVE_ABS.match(w) or (w.startswith("~") and w != "~" and not w.startswith("~/")):
                 outside.append(w)
                 continue
             try:
@@ -737,9 +753,9 @@ def bash_outside_posix_paths(cmd: str, workdir: str, *, home: str | None = None)
                 continue
             if not remote_is_relative_to(target, resolved_workdir):
                 outside.append(w)
-            elif is_cd and not was_redirect and (not was_opt or is_path_opt):
+            elif tracks_cd:
                 base = target
-        if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
+        if is_cd and len(words) == 1:
             if home is None:
                 outside.append("~")
             else:
@@ -752,6 +768,9 @@ def bash_outside_posix_paths(cmd: str, workdir: str, *, home: str | None = None)
                         outside.append("~")
                     else:
                         base = home_norm
+        for _ in range(closes):
+            if base_stack:
+                base = base_stack.pop()
     return outside
 
 

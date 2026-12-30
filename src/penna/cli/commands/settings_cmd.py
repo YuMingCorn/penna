@@ -102,7 +102,7 @@ _LIVE_VALUES: dict[str, Callable[[App], object]] = {
     "max_turns": lambda app: app.agent.config.max_turns,
 }
 
-_NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "provider")
+_NEXT_START_KEYS = ("browser", "worktrees", "provider")
 
 _LEGACY_KEYS = {"ip": "base_url", "host": "base_url", "url": "base_url", "base_url": "base_url",
                 "base-url": "base_url", "endpoint": "base_url",
@@ -498,8 +498,6 @@ HIDDEN_CONFIG_UI_KEYS: frozenset[str] = frozenset({
     "base_url",
     "api_key",
     "provider",
-    "classifier_model",
-    "classifier_two_stage",
     *_MOVED_MODEL_CONFIG_KEYS,
     "memory_select",
     "compact_swap_cap_tokens",
@@ -863,15 +861,11 @@ async def cmd_settings(app: App, args: str) -> Result | None:
         cfg = app.cfg
         if cfg is None:
             return _config_list(app, show_usage=False)
-        clf = app.agent.services.permissions.classifier
-        clf_desc = ("self（共用主模型）" if clf is not None and app.agent.scope.model is not None and clf.model is app.agent.scope.model
-                    else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
             ("端點位址", mask_url_password(cfg.base_url)),
             ("API Key", CONFIG_SPECS["api_key"].format((cfg.api_key or "").strip())),
             ("模型", getattr(app.agent.scope.model, "name", "") or cfg.model or "(未設定)"),
             ("上下文視窗", f"{effective_window(app.agent, cfg):,} tokens"),
-            ("分類器", clf_desc),
             ("寫入位置（預設 user）", str(path)),
         ]
         app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))

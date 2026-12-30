@@ -1,13 +1,12 @@
-"""Deterministic six-mode permission engine with bucketed rule lookup and auto-mode classification."""
+"""Deterministic six-mode permission engine with bucketed rule lookup and auto-mode fast-paths."""
 
 from __future__ import annotations
 
 import os
-import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import Literal
 
 from penna.config.rules import Rule, parse_rule
 from penna.context.memory.store import (
@@ -32,7 +31,6 @@ from penna.permission.auto_tier import (
     bash_touches_protected,
     bash_touches_remote_config_dir,
     bypass_still_asks,
-    classifier_facts_fields,
     is_key_file,
     norm_part,
     plan_deny_reason,
@@ -80,20 +78,15 @@ from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool
 from penna.utils.path_safety import is_secret_env_name
 
-if TYPE_CHECKING:
-    from penna.model.classifier import ClassifierFacts
-
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
-CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：llm_judges_enabled 未啟用（請至使用者設定開啟），改回詢問"
-CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
     "acceptEdits": "檔案編輯自動批准（.git、.penna（worktrees 與 plans 除外）、.env、AGENTS.md 除外）；其他所有變更操作需提示。",
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一般操作一律允許、不提示。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。僅內部/測試用。",
     "dontAsk": "不詢問：本來要詢問的操作一律拒絕，不提示使用者。allow 規則或 before_tool hook 放行的與唯讀操作照常執行；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、受保護的檔案、合併 worktree 也一律拒絕，hook 的 allow 放不過這些。",
-    "auto": "工作區內一般檔案編輯自動批准（受保護路徑除外）；Bash、網路、MCP 與工作區外操作由分類器（LLM）審查。",
+    "auto": "工作區內唯讀、一般檔案寫入與硬沙盒工作區指令自動批准（受保護路徑除外）；其餘操作詢問使用者。",
 }
 MODE_ORDER = ("bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan")
 
@@ -104,8 +97,6 @@ _system_dirs = system_dirs
 __all__ = [
     "API_KEY_SETTINGS_FILE",
     "BASH_UNPROTECTED_AGENT_SUBDIRS",
-    "CLASSIFIER_DISABLED_JUDGES_REASON",
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "EDIT_PROBE",
     "MODE_LABELS",
     "MODE_ORDER",
@@ -117,7 +108,6 @@ __all__ = [
     "UNPROTECTED_AGENT_SUBDIRS",
     "WRITE_PROBE",
     "CheckScope",
-    "Classifier",
     "CommandViews",
     "Decision",
     "PermissionEngine",
@@ -146,38 +136,17 @@ class Decision:
     rules: tuple[str, ...] = ()
 
 
-class Classifier(Protocol):
-    """Protocol for auto-mode LLM risk classifiers."""
-
-    async def classify(
-        self,
-        tool: Tool,
-        args: dict[str, Any],
-        context: list[dict[str, Any]],
-        facts: ClassifierFacts | None = None,
-    ) -> tuple[str, str]:
-        """Classify a tool call as allow, ask, or deny with a human-readable reason."""
-        ...
-
-
 @dataclass
 class PermissionEngine:
-    """Evaluate tool permissions using tool-bucketed rule lookup, protected-path guards, and auto classification."""
+    """Evaluate tool permissions using tool-bucketed rule lookup, protected-path guards, and deterministic auto fast-paths."""
 
     allow: list[Rule] = field(default_factory=list)
     ask: list[Rule] = field(default_factory=list)
     deny: list[Rule] = field(default_factory=list)
     session_allow: list[Rule] = field(default_factory=list)
     local_settings: Path | None = None
-    classifier: Classifier | None = None
-    classifier_disabled_reason: str = ""
-    classifier_fail_limit: int = 2
-    classifier_retry_after: float = 60.0
     memory_stores: Sequence[FileMemoryStore] = ()
     sandbox_status: SandboxStatus | None = None
-    _classifier_failures: int = field(default=0, repr=False)
-    _classifier_paused_until: float = field(default=0.0, repr=False)
-    _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     _guard_root_cache: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False, compare=False)
     _deny_cache: RuleIndexCache = field(default_factory=RuleIndexCache, init=False, repr=False, compare=False)
     _ask_cache: RuleIndexCache = field(default_factory=RuleIndexCache, init=False, repr=False, compare=False)
@@ -506,7 +475,7 @@ class PermissionEngine:
         return self.convert_ask(at, tool, args, self.decide(at, tool, args))
 
     def mode_default_ask(self, at: CheckScope, tool: Tool, args: Mapping[str, object], d: Decision) -> bool:
-        """Return True iff d is a mode-default ask eligible for hook or classifier pre-approval."""
+        """Return True iff d is a mode-default ask eligible for hook pre-approval or auto-mode fallback."""
         return (
             d.verdict == "ask"
             and d.source not in ("rule", "memory", "guard")
@@ -521,10 +490,11 @@ class PermissionEngine:
         args: Mapping[str, object],
         context: Sequence[Mapping[str, object]] | None = None,
     ) -> Decision:
-        """Evaluate rules, mode defaults, and auto-mode classifier without dontAsk conversion."""
+        """Evaluate rules and deterministic mode defaults without dontAsk conversion."""
+        del context
         d = self.decide(at, tool, args)
         if at.mode == "auto" and self.mode_default_ask(at, tool, args, d):
-            return await self._classify(at, tool, args, context or ())
+            return Decision("ask", "auto 模式：超出安全自動放行範圍，改為詢問", "auto")
         return d
 
     async def check_async(
@@ -534,60 +504,8 @@ class PermissionEngine:
         args: Mapping[str, object],
         context: Sequence[Mapping[str, object]] | None = None,
     ) -> Decision:
-        """Evaluate a tool call asynchronously with auto-mode classification and dontAsk conversion."""
+        """Evaluate a tool call asynchronously with deterministic auto-mode fallback and dontAsk conversion."""
         return self.convert_ask(at, tool, args, await self.decide_async(at, tool, args, context))
-
-    def _classifier_facts(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> ClassifierFacts:
-        from penna.model.classifier import ClassifierFacts
-
-        ws_root = None if at.remote_workdir is not None else self._guard_root_resolved(at)
-        os_name, cwd, workspace_root, inside_workspace, tool_kind = classifier_facts_fields(at, tool, args, ws_root)
-        return ClassifierFacts(
-            os_name=os_name,
-            cwd=cwd,
-            workspace_root=workspace_root,
-            inside_workspace=inside_workspace,
-            tool_kind=tool_kind,
-        )
-
-    async def _classify(
-        self,
-        at: CheckScope,
-        tool: Tool,
-        args: Mapping[str, object],
-        context: Sequence[Mapping[str, object]],
-    ) -> Decision:
-        if self.classifier is None:
-            reason = self.classifier_disabled_reason or "auto 模式：未設定分類器，改回詢問"
-            return Decision("ask", reason, "classifier")
-        if self._classifier_paused_until and self._clock() < self._classifier_paused_until:
-            left = int(self._classifier_paused_until - self._clock()) + 1
-            return Decision("ask", f"auto 模式：分類器暫停中（{left}s 後重試），改回詢問", "classifier")
-        facts = self._classifier_facts(at, tool, args)
-        try:
-            verdict, reason = await self.classifier.classify(
-                tool,
-                dict(args),
-                [dict(item) for item in context],
-                facts=facts,
-            )
-        except Exception as e:  # noqa: BLE001
-            self._classifier_failures += 1
-            note = ""
-            if self.classifier_fail_limit and self._classifier_failures >= self.classifier_fail_limit:
-                self._classifier_paused_until = self._clock() + self.classifier_retry_after
-                self._classifier_failures = 0
-                note = f"，暫停 {int(self.classifier_retry_after)}s"
-            return Decision("ask", f"auto 模式：分類器失敗（{type(e).__name__}: {e}），改回詢問{note}", "classifier")
-        self._classifier_failures = 0
-        self._classifier_paused_until = 0.0
-        if verdict == "allow":
-            return Decision("allow", reason, "classifier", record=True)
-        if verdict == "deny":
-            return Decision("deny", reason, "classifier", record=True)
-        if verdict == "ask":
-            return Decision("ask", reason, "classifier", record=True)
-        return Decision("ask", f"auto 模式：分類器回傳不明（{verdict!r}），改回詢問", "classifier")
 
     def _default(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> Decision:
         if secret_env_call(at, tool, args):

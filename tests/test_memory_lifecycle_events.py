@@ -864,7 +864,7 @@ def test_web_consolidate_route_wires_activity_registry_and_records_event(
                         "model": "fake-qwen",
                     }
                 },
-                "routing": {"lead": "local-fake", "classifier": "local-fake"},
+                "routing": {"lead": "local-fake", "memory": "local-fake"},
             }
         }),
         encoding="utf-8",

@@ -24,9 +24,10 @@ from penna.model.client import (
     RetryCallback,
     RetryStatus,
     bind_retry_callback,
+    unwrap_model,
     unwrap_model_endpoint,
 )
-from penna.model.dialect import AUTO, EngineProbe
+from penna.model.dialect import AUTO, EngineProbe, dialect_kv_isolated
 from penna.model.dispatch import (
     SINGLE_SLOT_MEMORY_WARNING,
     WORKLOAD_ROLES,
@@ -79,6 +80,11 @@ from penna.model.sampling import (
     parse_limit,
     parse_sampling,
     parse_timeout,
+)
+from penna.model.scheduler import (
+    EndpointScheduler,
+    current_task_lease,
+    scheduler_endpoint_key,
 )
 from penna.model.structured import OutputSchema, call_stream
 from penna.model.tiers import normalize_tier, parse_tier_hint
@@ -276,6 +282,7 @@ class ModelPool:
     ) -> None:
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.clock = clock
+        self.scheduler = EndpointScheduler(clock=self.clock)
         self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
         self.stream_retries = int_constant("MODEL_STREAM_RETRIES")
         self.on_retry: RetryCallback | None = on_retry
@@ -480,12 +487,7 @@ class ModelPool:
             cand = default_node if default_node is not None else default_node_config(settings, cfg, errors, notes)
             if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
                 pool_nodes["default"] = cand
-        routing = RoleRouting(
-            lead=settings.routing.get("lead") or "",
-            subagent=settings.routing.get("subagent") or "",
-            classifier=settings.routing.get("classifier") or "",
-            compact=settings.routing.get("compact") or "",
-        )
+        routing = RoleRouting.from_mapping(settings.routing)
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
         pool = cls(
             pool_nodes,
@@ -698,6 +700,52 @@ class ModelPool:
             del self._role_views[key]
         return cfg
 
+    def scheduler_target_for(self, model: object) -> tuple[str, int, bool]:
+        """Return `(endpoint_key, capacity, kv_isolated)` for the endpoint scheduler."""
+        if model is None:
+            return "", 1, True
+        ep = unwrap_model_endpoint(model)
+        kv_isolated = dialect_kv_isolated(model, ep)
+        raw_model = unwrap_model(model)
+        if ep is None:
+            base_url = getattr(raw_model, "base_url", "")
+            key = scheduler_endpoint_key(base_url) if isinstance(base_url, str) and base_url else ""
+            raw_conc = getattr(raw_model, "concurrency_setting", None)
+            cap = max(1, int(raw_conc)) if isinstance(raw_conc, int) and raw_conc > 0 else 1
+            return key, cap, kv_isolated
+        key = ""
+        if ep.members:
+            member_url = getattr(ep.members[0], "base_url", "")
+            if isinstance(member_url, str) and member_url:
+                key = scheduler_endpoint_key(member_url)
+        if not key:
+            raw_url = getattr(raw_model, "base_url", "")
+            if isinstance(raw_url, str) and raw_url:
+                key = scheduler_endpoint_key(raw_url)
+        if not key:
+            key = f"endpoint:{id(ep)}"
+        if ep.has_known_slots:
+            cap = max(1, int(ep.semaphore.limit))
+        elif ep.reported_slots:
+            cap = max(1, int(ep.reported_slots))
+        else:
+            conc = getattr(raw_model, "concurrency_setting", None)
+            if isinstance(conc, int) and conc > 0:
+                cap = conc
+            else:
+                node_cap = next(
+                    (
+                        cfg.max_concurrency
+                        for name, cfg in self.configs.items()
+                        if (self.models.get(name) is model or unwrap_model_endpoint(self.models.get(name)) is ep)
+                        and cfg.max_concurrency is not None
+                        and cfg.max_concurrency > 0
+                    ),
+                    None,
+                )
+                cap = max(1, int(node_cap)) if node_cap is not None else 1
+        return key, cap, kv_isolated
+
     def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
         norm = normalize_node_config(cfg)
         model, warning = self._build_model_with_warnings(norm)
@@ -708,6 +756,7 @@ class ModelPool:
         model.endpoint.clear_slots_cache()
         self.apply_window_settings()
         self.register_credentials()
+        self.scheduler.advance_generation()
         self._notify_slots_changed()
         return model
 
@@ -723,6 +772,7 @@ class ModelPool:
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
         self.wire()
+        self.scheduler.advance_generation()
         self._notify_slots_changed()
         return cfg
 
@@ -797,6 +847,7 @@ class ModelPool:
             model.endpoint.clear_slots_cache()
         self.apply_window_settings()
         self.register_credentials()
+        self.scheduler.advance_generation()
         self._notify_slots_changed()
         return changes
 
@@ -1116,6 +1167,12 @@ class ModelPool:
             node_name = self._pick_live_node(chain, tried, node_name, role)
             tried.append(node_name)
             model = self.models[node_name]
+            if len(tried) > 1:
+                active_lease = current_task_lease()
+                if active_lease is not None and active_lease.borrowed_from is None:
+                    next_key, next_cap, next_iso = self.scheduler_target_for(model)
+                    if next_key != active_lease.endpoint_key or next_iso != active_lease.is_bypass:
+                        await active_lease.switch_endpoint(next_key, next_cap, kv_isolated=next_iso)
             br = self.breaker(node_name)
             trial_token = br.begin()
             outcome_recorded = False

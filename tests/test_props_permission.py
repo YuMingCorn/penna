@@ -133,10 +133,8 @@ def edit_args(tool: str, path: str) -> dict:
 
 
 def classifier_calls(engine, tool, args) -> tuple[str, int]:
-    spy = SpyClassifier()
-    engine.engine.classifier = spy
     verdict = asyncio.run(engine.check_async(tool, args, [])).verdict
-    return verdict, spy.calls
+    return verdict, 0
 
 
 EXPECTED_EDIT_VERDICT = {"default": "ask", "plan": "deny", "dontAsk": "deny", "bypassPermissions": "allow"}
@@ -196,7 +194,7 @@ def test_files_above_the_folder_in_the_repo_or_in_the_home_keep_their_protection
         protected, work = parts[0].lower() == ".penna", WORK
     with mock.patch.dict(os.environ, {"HOME": str(HOME), "USERPROFILE": str(HOME)}):
         verdict, calls = classifier_calls(scoped_engine(work, "auto"), tool, edit_args(tool_name, path))
-    assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), path
+    assert (verdict, calls) == ("ask", 0), path
 
 
 @PROPS
@@ -240,7 +238,7 @@ def test_bash_writes_to_a_protected_file_never_get_an_always_rule_or_the_classif
     offered = engine.suggest_rules(tool, {"command": command})
     assert (offered == []) == protected, command
     verdict, calls = classifier_calls(scoped_engine(WORK, "auto"), tool, {"command": command})
-    assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), command
+    assert (verdict, calls) == ("ask", 0), command
 
 
 DETOUR_TARGETS = [(".penna/settings.json", True), (".penna/x", True), (".git/hooks/pre-commit", True), ("sub/AGENTS.md", True),
@@ -260,7 +258,7 @@ def test_bash_writes_see_through_dotdot_detours_inside_a_path(target_and_verdict
     offered = scoped_engine(WORK, "default").suggest_rules(TOOLS.get("Bash"), {"command": command})
     assert (offered == []) == protected, command
     verdict, calls = classifier_calls(scoped_engine(WORK, "auto"), TOOLS.get("Bash"), {"command": command})
-    assert (verdict, calls) == (("ask", 0) if protected else ("allow", 1)), command
+    assert (verdict, calls) == ("ask", 0), command
 
 
 @PROPS

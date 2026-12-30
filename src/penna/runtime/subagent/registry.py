@@ -27,7 +27,7 @@ LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（
 RUNNING, QUEUED, DONE, FAILED, STOPPED = "running", "queued", "done", "failed", "stopped"
 ACTIVE_STATUSES = frozenset({RUNNING, QUEUED})
 MAIN = "main"
-SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "classifier", "recall", "hook"})
+SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "recall", "hook"})
 LONG_LIVED_KINDS = frozenset({"agent", "shell", "monitor"})
 
 
@@ -64,7 +64,7 @@ class AgentEntry:
     activity: str = ""            # 例如「執行 Read」
     blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace"
     error: str = ""
-    kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
+    kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "recall" | "hook"
     long_lived: bool = True
     usage: UsageTracker | None = field(default=None, repr=False)
     stop: Callable[[], bool] | None = field(default=None, repr=False)
@@ -152,7 +152,7 @@ class AgentRegistry:
         cancel_fn: Callable[[], None] | None = None,
         long_lived: bool | None = None,
     ) -> str:
-        """登記短促系統活動或背景活動（summary/memory/classifier/recall/hook/shell）。"""
+        """登記短促系統活動或背景活動（summary/memory/recall/hook/shell）。"""
         is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
         stop_cb: Callable[[], bool] | None = None
         if cancel_fn is not None:

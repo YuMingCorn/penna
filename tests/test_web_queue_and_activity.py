@@ -1,4 +1,4 @@
-"""Behavioral tests for Web PermissionClassifier wiring, Turn Queue, Background Jobs, and Tasks."""
+"""Behavioral tests for Web legacy routing compatibility, Turn Queue, Background Jobs, and Tasks."""
 
 from __future__ import annotations
 
@@ -13,11 +13,6 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from penna.model.classifier import PermissionClassifier
-from penna.permission.engine import (
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-)
 from penna.utils import events as ev
 from penna.web.manager import SessionManager
 from penna.web.server import create_app
@@ -51,7 +46,7 @@ class _GateModel:
 def _write_config(config_dir: Path, *, llm_judges_enabled: bool = True, with_model: bool = True) -> None:
     config_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "config": {"llm_judges_enabled": llm_judges_enabled, "classifier_timeout": 12.5},
+        "config": {"llm_judges_enabled": llm_judges_enabled},
     }
     if with_model:
         payload["models"] = {
@@ -62,7 +57,7 @@ def _write_config(config_dir: Path, *, llm_judges_enabled: bool = True, with_mod
                     "model": "fake-qwen",
                 }
             },
-            "routing": {"lead": "local-fake", "classifier": "local-fake"},
+            "routing": {"lead": "local-fake", "memory": "local-fake"},
         }
     (config_dir / "settings.json").write_text(json.dumps(payload), encoding="utf-8")
 
@@ -76,13 +71,11 @@ def _setup_app(tmp_path: Path, *, llm_judges_enabled: bool = True, with_model: b
     return repo, cfg_dir
 
 
-def test_web_classifier_wiring_enabled_and_fail_closed(
+def test_web_auto_mode_has_no_llm_classifier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Enabled with configured model node -> PermissionClassifier wired.
     repo1, cfg1 = _setup_app(tmp_path / "enabled", llm_judges_enabled=True, with_model=True)
     monkeypatch.setenv("PENNA_HOME", str(cfg1))
-    monkeypatch.setenv("AGENT_CLASSIFIER_TIMEOUT", "12.5")
     app1 = create_app(initial_workdir=repo1, config_dir=cfg1)
     with TestClient(app1, base_url="http://127.0.0.1:8765") as client:
         mgr: SessionManager = app1.state.manager
@@ -91,37 +84,7 @@ def test_web_classifier_wiring_enabled_and_fail_closed(
         managed = mgr.get_or_load_session(pid, sid)
         perms = managed.agent.services.permissions
         assert perms is not None
-        assert isinstance(perms.classifier, PermissionClassifier)
-        assert perms.classifier.timeout == 12.5
-        assert perms.classifier_disabled_reason == ""
-
-    # 2. llm_judges_enabled=False -> fail-closed with explicit reason.
-    repo2, cfg2 = _setup_app(tmp_path / "disabled", llm_judges_enabled=False, with_model=True)
-    monkeypatch.setenv("PENNA_HOME", str(cfg2))
-    app2 = create_app(initial_workdir=repo2, config_dir=cfg2)
-    with TestClient(app2, base_url="http://127.0.0.1:8765") as client:
-        mgr2: SessionManager = app2.state.manager
-        pid2 = client.get("/api/projects").json()["projects"][0]["id"]
-        sid2 = client.post(f"/api/projects/{pid2}/sessions").json()["sessionId"]
-        managed2 = mgr2.get_or_load_session(pid2, sid2)
-        perms2 = managed2.agent.services.permissions
-        assert perms2 is not None
-        assert perms2.classifier is None
-        assert perms2.classifier_disabled_reason == CLASSIFIER_DISABLED_JUDGES_REASON
-
-    # 3. Enabled but no model configured -> fail-closed with explicit reason.
-    repo3, cfg3 = _setup_app(tmp_path / "nomodel", llm_judges_enabled=True, with_model=False)
-    monkeypatch.setenv("PENNA_HOME", str(cfg3))
-    app3 = create_app(initial_workdir=repo3, config_dir=cfg3)
-    with TestClient(app3, base_url="http://127.0.0.1:8765") as client:
-        mgr3: SessionManager = app3.state.manager
-        pid3 = client.get("/api/projects").json()["projects"][0]["id"]
-        sid3 = client.post(f"/api/projects/{pid3}/sessions").json()["sessionId"]
-        managed3 = mgr3.get_or_load_session(pid3, sid3)
-        perms3 = managed3.agent.services.permissions
-        assert perms3 is not None
-        assert perms3.classifier is None
-        assert perms3.classifier_disabled_reason == CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+        assert not hasattr(perms, "classifier")
 
 
 def test_web_turn_queue_fifo_autodrain_and_stop_clears(

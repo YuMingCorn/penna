@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -51,6 +52,7 @@ from penna.utils.temp_files import sibling_temp
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[Scope, ...] = ("user", "project", "local")
+logger = logging.getLogger(__name__)
 UNTRUSTED_SCOPES: tuple[str, ...] = ("project", "local")
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey", "api_key_env"), "context_tokens": ("context_tokens", "contextTokens"),
@@ -119,7 +121,7 @@ class Settings:
     config_scopes: dict[str, str] = field(default_factory=dict)
     skipped: list[RiskItem] = field(default_factory=list)
     auto_memory_directory: str = ""         # 專案層記憶資料夾的位置（名稱沿用舊版）
-    llm_judges_enabled: bool = False        # 機率式 LLM 裁判（auto 分類器與 prompt hook）：僅使用者層可開啟，專案層只能關閉
+    llm_judges_enabled: bool = False        # 機率式 LLM 裁判（prompt hook）：僅使用者層可開啟，專案層只能關閉
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
     constant_layers: dict[str, dict[str, int | float]] = field(default_factory=dict)   # 常數名稱 → {範圍: 該範圍寫的合格值}（不含自動產生的預設值）
@@ -182,6 +184,9 @@ class Settings:
 
 
 _DEPRECATED_IGNORED_CONFIG_KEYS: frozenset[str] = frozenset({"theme"})
+_LEGACY_CLASSIFIER_CONFIG_KEYS: frozenset[str] = frozenset({
+    "classifier_model", "classifier_two_stage", "classifier_timeout", "classifier_fail_limit", "classifier_retry_after",
+})
 
 
 def _read_config_block(s: Settings, block: object, path: Path, scope: str) -> None:
@@ -192,6 +197,9 @@ def _read_config_block(s: Settings, block: object, path: Path, scope: str) -> No
         return
     for key, raw in block.items():
         if key in _DEPRECATED_IGNORED_CONFIG_KEYS:
+            continue
+        if key in _LEGACY_CLASSIFIER_CONFIG_KEYS:
+            logger.warning("%s: 設定鍵 %s 已廢棄，已忽略", path, key)
             continue
         spec = CONFIG_SPECS.get(key)
         if spec is None:
@@ -432,9 +440,13 @@ def _read_models_pool_section(s: Settings, data: dict[str, Any], path: Path, sco
     raw_routing = models_block.get("routing")
     if isinstance(raw_routing, dict):
         for rname, target in raw_routing.items():
+            role_key = str(rname).strip()
+            if role_key == "classifier":
+                logger.warning("%s: models.routing.classifier 已廢棄，已忽略", path)
+                continue
             if str(target or "").strip():
-                s.routing[str(rname).strip()] = str(target).strip()
-                s.routing_layers.setdefault(str(rname).strip(), {})[scope] = str(target).strip()
+                s.routing[role_key] = str(target).strip()
+                s.routing_layers.setdefault(role_key, {})[scope] = str(target).strip()
     raw_sampling = models_block.get("sampling")
     if isinstance(raw_sampling, dict):
         for rname, params in raw_sampling.items():
@@ -475,11 +487,7 @@ def _read_web_search_section(s: Settings, data: dict[str, Any], path: Path, scop
                 else:
                     s.errors.append(f"{path}: webSearch.timeout_s 必須大於 0")
     s.web_search = WebSearchSettings(
-        provider=provider,
-        base_url=base_url,
-        api_key=api_key,
-        api_key_env=api_key_env,
-        timeout_s=timeout_s,
+        provider=provider, base_url=base_url, api_key=api_key, api_key_env=api_key_env, timeout_s=timeout_s,
     )
 
 
@@ -501,6 +509,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     _read_model_section(s, data, path, scope)
     _read_web_search_section(s, data, path, scope)
     _read_config_block(s, data.get("config"), path, scope)
+    for legacy_key in _LEGACY_CLASSIFIER_CONFIG_KEYS:
+        if legacy_key in data:
+            logger.warning("%s: 設定鍵 %s 已廢棄，已忽略", path, legacy_key)
     if "llmJudgesEnabled" in data:
         raw_judge = data["llmJudgesEnabled"]
         if isinstance(raw_judge, bool):
@@ -1445,35 +1456,26 @@ def _update_user_plugin_list(
         raw = data.get(key)
         existing: list[str] = []
         seen: set[str] = set()
-        if isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, str) and item.strip():
-                    val = item.strip()
-                    fold = val.casefold()
-                    if fold not in seen:
-                        seen.add(fold)
-                        existing.append(val)
+        for item in raw if isinstance(raw, list) else ():
+            if isinstance(item, str) and (val := item.strip()) and (fold := val.casefold()) not in seen:
+                seen.add(fold)
+                existing.append(val)
         target_fold = cleaned.casefold()
         if add:
             updated = existing if target_fold in seen else [*existing, cleaned]
             if sort_items:
                 updated = sorted(updated, key=str.casefold)
-            result = list(updated)
-            if raw == updated:
-                return False
-            data[key] = updated
-            return True
-        updated = [x for x in existing if x.casefold() != target_fold]
+        else:
+            updated = [x for x in existing if x.casefold() != target_fold]
         result = list(updated)
-        if updated:
-            if raw == updated:
-                return False
-            data[key] = updated
-            return True
-        if key in data:
-            del data[key]
-            return True
-        return False
+        if not add and not updated:
+            had_key = key in data
+            data.pop(key, None)
+            return had_key
+        if raw == updated:
+            return False
+        data[key] = updated
+        return True
 
     if not _write_local_json(path, _mutate):
         raise OSError(f"無法寫入使用者設定檔：{path}")
@@ -1488,10 +1490,5 @@ def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0006)."""
     return _update_user_plugin_list(
-        "approvedPluginExec",
-        prefix,
-        approved,
-        sort_items=False,
-        home=home,
-        validate=_require_valid_plugin_exec_key,
+        "approvedPluginExec", prefix, approved, sort_items=False, home=home, validate=_require_valid_plugin_exec_key,
     )

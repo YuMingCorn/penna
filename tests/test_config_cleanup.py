@@ -42,7 +42,7 @@ MOVED_MODEL_KEYS = (
     "effort",
 )
 
-EXISTING_HIDDEN_KEYS = ("model", "base_url", "api_key", "provider", "classifier_model")
+EXISTING_HIDDEN_KEYS = ("model", "base_url", "api_key", "provider")
 MOVED_COMPACT_KEYS = (
     "compact_swap_cap_tokens",
     "compact_shard_min_tokens",

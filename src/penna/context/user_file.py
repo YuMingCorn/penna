@@ -64,7 +64,7 @@ _BLOCK_ORDER = ("model", "config", "constants", "models", "permissions", "hooks"
 # placeholders for what stays project-level: written empty, never tracked
 _PLACEHOLDERS: Mapping[str, Any] = {"hooks": {}, "mcpServers": {}, "postEditChecks": [], "skillPaths": [],
                                     "autoMemoryDirectory": ""}
-_EMPTY_ROUTING: Mapping[str, str] = {"lead": "", "subagent": "", "classifier": "", "compact": ""}
+_EMPTY_ROUTING: Mapping[str, str] = {"lead": "", "subagent": "", "compact": "", "memory": ""}
 _MODELS_PARTS: Mapping[str, Any] = {"nodes": {}, "routing": _EMPTY_ROUTING, "sampling": {}, "fallback_order": []}
 _PERMISSION_PARTS = ("allow", "ask", "deny")
 

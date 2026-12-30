@@ -183,7 +183,7 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
         "n1": ModelNodeConfig("n1", "http://127.0.0.1:8001/v1", model="m1", tier="tier1"),
         "n2": ModelNodeConfig("n2", "http://127.0.0.1:8002/v1", model="m2", tier="tier2"),
     }
-    routes: dict[str, str] = {"lead": "n1", "subagent": "", "classifier": "", "compact": ""}
+    routes: dict[str, str] = {"lead": "n1", "subagent": "", "compact": "", "memory": ""}
 
     def snap() -> ModelsSnapshot:
         return ModelsSnapshot(

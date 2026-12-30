@@ -71,6 +71,12 @@ from penna.model.client import (
 from penna.model.pool import NoModelConfiguredError
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
+from penna.runtime.core.compaction_fork import (
+    defer_pre_compact_memory_wal,
+    evaluate_clear_cost,
+    fork_summary_sampling,
+    is_lead_kv_isolated,
+)
 from penna.runtime.core.compaction_sidecar import (
     apply_window_override,
     clear_reclamation_floor,
@@ -165,6 +171,7 @@ class Tokens:
         self.auto_compact_disabled = False
         self.refill_thrash_streak = 0
         self.last_summary_msg_count = 0
+        self.last_summary_progress: frozenset[str] = frozenset()
         self.compaction_thrash_stop: str | None = None
         self.sidecar_breaker = SidecarCircuitBreaker()
         self._messages = memo if memo is not None else MessageTokenMemo()
@@ -183,6 +190,7 @@ class Tokens:
         self.auto_compact_disabled = False
         self.refill_thrash_streak = 0
         self.last_summary_msg_count = 0
+        self.last_summary_progress = frozenset()
         self.compaction_thrash_stop = None
 
     def report(self, prompt_tokens: int, message_count: int) -> None:
@@ -680,24 +688,18 @@ def _shares_server(agent: Agent) -> bool:
 
 async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str, used: int, extra: str,
                                   first_kept: dict[str, Any] | None, kept: int, nine: bool = False,
-                                  *, shares_for_prefix: bool | None = None, window: int | None = None) -> str | None:
-    """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，
-    只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
-    （回了工具呼叫、空白、400/前綴不相容錯誤）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）；
-    若是端點連線/認證/限流/5xx 錯誤則直接拋出，避免對同一掛掉端點重複冷請求重試。"""
+                                  *, shares_for_prefix: bool | None = None, window: int | None = None,
+                                  retry_on_tool_call: bool = False) -> str | None:
+    """沿用主對話的請求（系統提示、訊息、工具清單）以保留前綴快取；不相容或無效時回傳 None。"""
     eff_window = agent.window_tokens() if window is None else window
     eff_shares = _shares_server(agent) if shares_for_prefix is None else shares_for_prefix
     if eff_window <= 0 or not eff_shares:
         return None
     messages, schemas = agent.main_request()
-    messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
+    messages[0] = {"role": "system", "content": system}
     instruction = _summary_request_text(agent, messages[1:], extra, first_kept, kept, nine=nine, tools_listed=True)
     eff_user_budget = clamp_summary_budget(agent.effective_compaction().user_messages_budget, eff_window)
-    reserve = clamp_summary_budget(
-        int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (eff_user_budget if nine else 0),
-        eff_window,
-    )
-    # used 是 Tokens.upper_bound：字元估計的部分已加餘量。伺服器回報的數字已含工具清單，這裡再算一次，偏保守。
+    reserve = clamp_summary_budget(int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (eff_user_budget if nine else 0), eff_window)
     needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + reserve
     if needed > eff_window:
         return None
@@ -705,7 +707,7 @@ async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str,
         with bind_auxiliary_retry():
             return await summarize_on_main_prefix(
                 model, messages, schemas, instruction, on_usage=agent.record_model_call,
-                sampling=_summary_sampling(model),
+                sampling=fork_summary_sampling(agent, model), retry_on_tool_call=retry_on_tool_call,
             )
     except asyncio.CancelledError:
         raise
@@ -904,12 +906,9 @@ class ToolOutputClearer:
             lazy_spill=_lazy_spill_for(agent),
         )
         single_slot = is_single_slot_llm_compaction_blocked(agent)
-        if not cleared:   # 沒有可清的舊輸出：sync 模式下高於 75% 水位則升級摘要；precompute 模式交給 Sidecar
-            if single_slot:
-                p.done = True
-                return
+        if not cleared:
             if is_precompute:
-                if before < cfg.precompute_at:
+                if before < (cfg.summarize_at if single_slot else cfg.precompute_at):
                     p.done = True
                 return
             if window > 0 and before >= high_watermark:
@@ -917,21 +916,29 @@ class ToolOutputClearer:
                 return
             p.done = True
             return
-        est_before_msgs = estimate_tokens(session.messages)
-        est_after_msgs = estimate_tokens(candidate)
-        reclaimed = max(0, est_before_msgs - est_after_msgs)
+        kv_isolated = is_lead_kv_isolated(agent)
+        cost = evaluate_clear_cost(session.messages, candidate, min_reclaim=min_reclaim, kv_isolated=kv_isolated, reason=reason)
+        reclaimed = cost.reclaimed_tokens
         est_post_clear = max(0, before - reclaimed)
-        if is_precompute:
-            if reclaimed < min_reclaim:
-                if single_slot or before < cfg.precompute_at:
+        if not cost.allow:
+            if cost.reason == "cost_aware_skip" and session.trace is not None:
+                session.trace.record(
+                    "clear_skipped_cost_aware", agent=name, first_changed_idx=cost.first_changed_idx,
+                    prefix_tokens_before=cost.prefix_tokens_before, invalidated_tokens=cost.invalidated_tokens,
+                    reclaimed_tokens=cost.reclaimed_tokens, total_tokens=cost.total_tokens,
+                )
+            if is_precompute:
+                if before < (cfg.summarize_at if single_slot else cfg.precompute_at):
                     p.done = True
-                return
-        elif reclaimed < min_reclaim or est_post_clear >= high_watermark:
-            # 省下的 token 不足或清除後仍高於 75%／summarize_at：不破壞前綴快取，同一輪立即升級為摘要（單槽除外）
-            if single_slot:
-                p.done = True
+            elif single_slot:
+                p.escalate = before >= high_watermark
+                p.done = not p.escalate
             else:
                 p.escalate = True
+            return
+        if not is_precompute and est_post_clear >= high_watermark:
+            p.escalate = not single_slot or before >= high_watermark
+            p.done = not p.escalate
             return
         modified_non_tool = any(
             candidate[i] is not session.messages[i] and candidate[i].get("role") != "tool"
@@ -959,12 +966,12 @@ class ToolOutputClearer:
                                 detail=f"清除 {len(cleared)} 筆工具輸出")
         tokens.low_yield_clears = 0
         if is_precompute:
-            if single_slot or after < cfg.precompute_at:
+            if after < (cfg.summarize_at if single_slot else cfg.precompute_at):
                 p.done = True
                 return
             p.before = after
             return
-        if single_slot or after < high_watermark:
+        if after < high_watermark:
             p.done = True
             return
         p.before = after
@@ -1097,14 +1104,18 @@ async def _invoke_summary(
     overflow: bool,
     nine: bool,
     instruction: str | None = None,
-) -> str:
+    fork_only: bool = False,
+) -> str | None:
     text = None
-    if not overflow and dispatched.shares_for_prefix:   # 優先沿用主前綴（含既有 <conversation-summary> + 新訊息）以保留 KV 快取；失敗再退回冷增量請求
-        upper = tokens.upper_bound(system, agent.scope.session.model_messages())   # 送的是清除之後的主對話：在這裡算才對得上
+    if not overflow and dispatched.shares_for_prefix:
+        upper = tokens.upper_bound(system, agent.scope.session.model_messages())
         text = await _summary_on_main_prefix(
             agent, dispatched.model, system, upper, extra, inputs.first_kept, inputs.kept,
-            nine=nine, shares_for_prefix=dispatched.shares_for_prefix, window=dispatched.worker_window,
+            nine=nine, shares_for_prefix=dispatched.shares_for_prefix,
+            window=dispatched.worker_window, retry_on_tool_call=fork_only,
         )
+    if text is None and fork_only:
+        return None
     if text is None:
         with bind_auxiliary_retry():
             text = await summarize(
@@ -1128,9 +1139,13 @@ async def _execute_summary_call(
     overflow: bool,
     nine: bool,
     effective_window: int = 0,
+    fork_only: bool = False,
 ) -> tuple[str | None, str]:
-    """Run the summary model call with tier1 overflow fallback, carry-forward, and reservation cleanup.
-    Returns (text, detail); text is None on a non-overflow failure and detail holds the user-facing error note."""
+    """Run the summary model call with tier1 overflow fallback, carry-forward, and reservation cleanup."""
+    if fork_only and not dispatched.shares_for_prefix:
+        if dispatched.reservation is not None:
+            dispatched.reservation.release()
+        return None, "單槽模式僅允許前綴相容的 Cache-Safe Fork 摘要，已跳過冷摘要"
     session, name = agent.scope.session, agent.scope.name
     reservation = dispatched.reservation
     to_summarize = inputs.to_summarize
@@ -1195,7 +1210,7 @@ async def _execute_summary_call(
                     text = await asyncio.wait_for(
                         _invoke_summary(
                             agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                            overflow=overflow, nine=nine, instruction=instruction,
+                            overflow=overflow, nine=nine, instruction=instruction, fork_only=fork_only,
                         ),
                         timeout=timeout_s,
                     )
@@ -1203,10 +1218,12 @@ async def _execute_summary_call(
                 text = await asyncio.wait_for(
                     _invoke_summary(
                         agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                        overflow=overflow, nine=nine, instruction=instruction,
+                        overflow=overflow, nine=nine, instruction=instruction, fork_only=fork_only,
                     ),
                     timeout=timeout_s,
                 )
+            if text is None:
+                return None, "單槽 Cache-Safe Fork 摘要未套用（視窗餘量不足或回覆無效），維持原對話"
             if nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
                 previous = parse_user_messages(inputs.originals)
                 text, rebuilt = carry_forward(text, previous, eff_user_budget, inputs.originals[:inputs.cut_idx])
@@ -1255,44 +1272,28 @@ class LLMSummarizer:
         session, usage, name = agent.scope.session, agent.scope.usage, agent.scope.name
         system, extra, prompt, reason = p.system, p.extra, env.prompt, p.reason
         before, shown_before = p.before, p.shown_before
-        if is_single_slot_llm_compaction_blocked(agent):
+        single_slot = is_single_slot_llm_compaction_blocked(agent)
+        if single_slot and reason == "overflow":
             for ev_item in handle_single_slot_summary_stage(
-                agent,
-                reason=reason,
-                before=before,
-                shown_before=shown_before,
-                summarize_at=cfg.summarize_at,
-                cooldown_fn=_cooldown,
-                set_next_compact_at=lambda nxt: setattr(tokens, "next_compact_at", nxt),
-                fallback_truncate_fn=lambda: _fallback_truncate_with_pointers(
-                    agent, session.model_messages(), cfg, before=before, overflow=True,
-                ),
+                agent, reason=reason, before=before, shown_before=shown_before, summarize_at=cfg.summarize_at,
+                cooldown_fn=_cooldown, set_next_compact_at=lambda nxt: setattr(tokens, "next_compact_at", nxt),
+                fallback_truncate_fn=lambda: _fallback_truncate_with_pointers(agent, session.model_messages(), cfg, before=before, overflow=True),
                 rebase_fn=lambda: _rebased(agent, tokens, refresh_prompt=False),
             ):
                 yield ev_item
             return
+        fork_only = single_slot and reason != "manual"
         yield ev.CompactionStarted(kind="summary", reason=reason, tokens_before=before)
         usage.compaction()
-        originals = session.model_messages()   # Skill 全文與 AskUser 回答要從原始訊息取（下面的清除與截短會動到副本）
+        originals = session.model_messages()
         msgs = [dict(m) for m in originals]
-        spill_dir = _input_spill_dir(agent)
-        session_path = _session_path_str(agent)
-        overflow = reason == "overflow"
-        # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
+        spill_dir, session_path, overflow = _input_spill_dir(agent), _session_path_str(agent), reason == "overflow"
         clear_old_tool_outputs(
-            msgs,
-            0 if overflow else cfg.keep_tool_results,
-            _output_path_for(agent),
-            protect=(),
-            spill_dir=spill_dir,
-            workdir=agent.scope.workdir,
-            session_path=session_path,
-            lazy_spill=_lazy_spill_for(agent),
+            msgs, 0 if overflow else cfg.keep_tool_results, _output_path_for(agent), protect=(),
+            spill_dir=spill_dir, workdir=agent.scope.workdir, session_path=session_path, lazy_spill=_lazy_spill_for(agent),
         )
         try:
-            dispatched = await _dispatch_summary(
-                agent, deferrable=False, background=False, effective_window=p.effective_window
-            )
+            dispatched = await _dispatch_summary(agent, deferrable=False, background=False, effective_window=p.effective_window)
             if dispatched is None:
                 raise RuntimeError("non-deferrable compaction dispatch returned None")
         except NoModelConfiguredError as e:
@@ -1305,37 +1306,33 @@ class LLMSummarizer:
         inputs: _SummaryInputs | None = None
         try:
             inputs = _prepare_summary_inputs(
-                agent, originals, msgs, prompt, system, extra, cfg,
-                overflow=overflow, nine=self.nine, spill_dir=spill_dir, session_path=session_path,
-                effective_window=p.effective_window,
+                agent, originals, msgs, prompt, system, extra, cfg, overflow=overflow, nine=self.nine,
+                spill_dir=spill_dir, session_path=session_path, effective_window=p.effective_window,
             )
             if inputs is None:
-                for evt in _record_summary_failure(
-                    agent, tokens, cfg, p=p, before=before, shown_before=shown_before,
-                    detail=_NOT_SHORTER["summary"],
-                ):
+                for evt in _record_summary_failure(agent, tokens, cfg, p=p, before=before, shown_before=shown_before, detail=_NOT_SHORTER["summary"]):
                     yield evt
                 return
         finally:
             if inputs is None and dispatched.reservation is not None:
                 dispatched.reservation.release()
         text, detail = await _execute_summary_call(
-            agent, tokens, dispatched, inputs, system, extra, cfg,
-            overflow=overflow, nine=self.nine, effective_window=p.effective_window,
+            agent, tokens, dispatched, inputs, system, extra, cfg, overflow=overflow, nine=self.nine,
+            effective_window=p.effective_window, fork_only=fork_only,
         )
         if text is None:
-            for ev_item in _record_summary_failure(
-                agent, tokens, cfg, p=p, before=before, shown_before=shown_before,
-                detail=detail,
-            ):
+            if fork_only:
+                done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
+                done.detail = detail
+                yield done
+                return
+            for ev_item in _record_summary_failure(agent, tokens, cfg, p=p, before=before, shown_before=shown_before, detail=detail):
                 yield ev_item
             return
         inflated = _check_base_inflation(
-            agent, text, originals, inputs.tail, inputs.cut_idx, prompt, cfg,
-            before=before, overflow=overflow, nine=self.nine,
+            agent, text, originals, inputs.tail, inputs.cut_idx, prompt, cfg, before=before, overflow=overflow, nine=self.nine,
         )
         shortened: list[dict[str, Any]] | None = None
-        trunc_note = ""
         if not inflated:
             cached_rehydration = await _compute_rehydration(
                 agent, originals, inputs.tail, cfg, overflow=overflow, window_override=p.effective_window,
@@ -1348,14 +1345,10 @@ class LLMSummarizer:
                 detail = f"{detail}；{trunc_note}" if detail else trunc_note
         if not inflated and shortened is not None:
             agent.refresh_system_prompt()
-            candidate_after = estimate_tokens([{"role": "system", "content": agent.system_prompt()}]) + estimate_tokens(shortened)
-            if not overflow and candidate_after >= before:
+            if not overflow and estimate_tokens([{"role": "system", "content": agent.system_prompt()}]) + estimate_tokens(shortened) >= before:
                 inflated = True
         if inflated or shortened is None:
-            # 摘要膨脹：中止換手（不寫入膨脹摘要），改退回截短 + Context Pointer 備援並計入失敗斷路器
-            fallback_msgs, fallback_note = _fallback_truncate_with_pointers(
-                agent, originals, cfg, before=before, overflow=overflow,
-            )
+            fallback_msgs, fallback_note = _fallback_truncate_with_pointers(agent, originals, cfg, before=before, overflow=overflow)
             if fallback_msgs is not None:
                 tokens.low_yield_clears = 0
                 notices: list[ev.Event] = []
@@ -1363,10 +1356,7 @@ class LLMSummarizer:
                     tokens.summary_failures += 1
                     if tokens.summary_failures >= MAX_CONSECUTIVE_SUMMARY_FAILURES:
                         tokens.auto_compact_disabled = True
-                        notices.append(ev.Notice(
-                            text=f"自動摘要壓縮連續失敗 {tokens.summary_failures} 次，本次請求已暫停自動壓縮；"
-                                 "可修復摘要模型或手動執行 /compact。"
-                        ))
+                        notices.append(ev.Notice(text=f"自動摘要壓縮連續失敗 {tokens.summary_failures} 次，本次請求已暫停自動壓縮；可修復摘要模型或手動執行 /compact。"))
                 session.replace(fallback_msgs)
                 agent.refresh_system_prompt()
                 tokens.reset()
@@ -1377,10 +1367,7 @@ class LLMSummarizer:
                     yield n
                 yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=fallback_note)
                 return
-            for ev_item in _record_summary_failure(
-                agent, tokens, cfg, p=p, before=before, shown_before=shown_before,
-                detail=_NOT_SHORTER["summary"],
-            ):
+            for ev_item in _record_summary_failure(agent, tokens, cfg, p=p, before=before, shown_before=shown_before, detail=_NOT_SHORTER["summary"]):
                 yield ev_item
             return
         session.replace(shortened)
@@ -1394,6 +1381,8 @@ class LLMSummarizer:
         update_refill_thrash(
             tokens, forced=p.forced, originals=originals, shortened=shortened,
             system=system, before=before, max_streak=MAX_IMMEDIATE_REFILL_THRASH,
+            after=after,
+            window=(p.effective_window if p.effective_window > 0 else agent.window_tokens()),
         )
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
@@ -1434,19 +1423,18 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
         yield e
         if isinstance(e, ev.CompactionStarted) and first_before is None:
             first_before = e.tokens_before
-            if (
-                agent.config.memory_extraction
-                and not agent.config.memory_read_only
-                and not is_single_slot_llm_compaction_blocked(agent)
-            ):
-                try:
-                    with bind_auxiliary_retry():
-                        await asyncio.wait_for(
-                            agent.run_memory_extraction("pre_compact"),
-                            timeout=float_constant("PRE_COMPACT_EXTRACTION_TIMEOUT_S"),
-                        )
-                except asyncio.TimeoutError:
-                    pass
+            if agent.config.memory_extraction and not agent.config.memory_read_only:
+                if is_single_slot_llm_compaction_blocked(agent):
+                    await defer_pre_compact_memory_wal(agent)
+                else:
+                    try:
+                        with bind_auxiliary_retry():
+                            await asyncio.wait_for(
+                                agent.run_memory_extraction("pre_compact"),
+                                timeout=float_constant("PRE_COMPACT_EXTRACTION_TIMEOUT_S"),
+                            )
+                    except asyncio.TimeoutError:
+                        pass
             for ran in await hooks.before_compact(origin, trigger=trigger):
                 yield ran
         elif isinstance(e, ev.CompactionDone):
@@ -1469,6 +1457,7 @@ async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
         tokens.summary_failures = 0
         tokens.auto_compact_disabled = False
         tokens.refill_thrash_streak = 0
+        tokens.last_summary_progress = frozenset()
         tokens.compaction_thrash_stop = None
         tokens.sidecar_breaker.reset()
         if extra and agent.sidecar is not None:

@@ -580,7 +580,6 @@ describe("SubagentsPanel filtering, empty state, and non-wrapping meta row", () 
       makeSubagentRow({ id: "rec1", name: "recall-1", kind: "recall" }),
       makeSubagentRow({ id: "mem1", name: "mem-1", kind: "memory" }),
       makeSubagentRow({ id: "sum1", name: "sum-1", kind: "summary" }),
-      makeSubagentRow({ id: "cls1", name: "cls-1", kind: "classifier" }),
       makeSubagentRow({ id: "hk1", name: "hk-1", kind: "hook" }),
       makeSubagentRow({ id: "sub1", name: "inspector", title: "Inspector", kind: "agent" }),
       makeSubagentRow({ id: "sub2", name: "explorer", title: "Explorer", kind: "subagent", longLived: false }),

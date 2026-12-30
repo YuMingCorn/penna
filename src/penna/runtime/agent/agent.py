@@ -313,7 +313,11 @@ class Agent:
                 if pool is None or not pool.is_configured:
                     return ""
                 try:
-                    return str(getattr(pool.for_role("classifier"), "name", "") or "")
+                    if hasattr(pool, "preview_auxiliary"):
+                        decision = pool.preview_auxiliary("hook", deferrable=False, background=False)
+                        if decision is not None:
+                            return str(getattr(decision.model, "name", "") or "")
+                    return str(getattr(pool.for_role("compact"), "name", "") or "")
                 except NoModelConfiguredError:
                     return ""
 
@@ -324,13 +328,13 @@ class Agent:
                 on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
                 pool = self.services.model_pool
                 if pool is not None and hasattr(pool, "dispatch_auxiliary") and pool.is_configured:
-                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    decision = await pool.dispatch_auxiliary("hook", deferrable=False, background=False)
                     if decision is None:
-                        raise RuntimeError("classifier auxiliary dispatch returned None")
+                        raise RuntimeError("hook auxiliary dispatch returned None")
                     res = decision.reservation
                     lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
                     shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
-                    model = pool.failover(decision.model, role="classifier")
+                    model = pool.failover(decision.model, role="hook")
                     try:
                         if res is not None:
                             async with res.hold(shared_with_lead=shared, background=False):
@@ -339,7 +343,7 @@ class Agent:
                     finally:
                         if res is not None:
                             res.release()
-                return await ask_model(pool.failover(pool.for_role("classifier"), role="classifier"), prompt, on_usage)
+                return await ask_model(pool.failover(pool.for_role("compact"), role="hook"), prompt, on_usage)
 
             hooks.prompt_runner = prompt_runner
 
@@ -422,7 +426,37 @@ class Agent:
         if not self._session_open:
             return []
         if self.scope.is_lead and self.config.memory_extraction:
-            await self.run_memory_extraction("session_end", messages=snapshot_messages)
+            pool = self.services.model_pool
+            lease = None
+            gated_by_scheduler = False
+            if pool is not None and hasattr(pool, "scheduler"):
+                mem_model: object = None
+                if hasattr(pool, "preview_auxiliary"):
+                    decision = pool.preview_auxiliary("memory", deferrable=True, background=True)
+                    if decision is not None:
+                        mem_model = decision.model
+                if mem_model is None:
+                    try:
+                        mem_model = pool.for_role("memory")
+                    except NoModelConfiguredError:
+                        mem_model = self.lead_model
+                if mem_model is not None:
+                    mem_key, mem_cap, mem_iso = pool.scheduler_target_for(mem_model)
+                    lead_key, _, _ = pool.scheduler_target_for(self.lead_model)
+                    isolated = mem_iso or (bool(lead_key) and bool(mem_key) and mem_key != lead_key)
+                    gated_by_scheduler = bool(mem_key) and not isolated
+                    lease = pool.scheduler.try_acquire_idle(
+                        mem_key,
+                        mem_cap,
+                        kv_isolated=isolated,
+                        session_boundary=True,
+                        task_id=f"{self.scope.name}:memory_wal_p3",
+                    )
+            if lease is not None:
+                async with lease:
+                    await self.run_memory_extraction("session_end", messages=snapshot_messages)
+            elif not gated_by_scheduler:
+                await self.run_memory_extraction("session_end", messages=snapshot_messages)
         self._session_open = False
         self.session_context = ""
         events = await self.services.hooks.session_end(

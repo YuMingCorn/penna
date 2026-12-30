@@ -103,6 +103,7 @@ class _DriveWithSlotFn(Protocol):
         is_background: bool,
         on_waiting: Callable[[], None] | None = None,
         on_acquired: Callable[[], None] | None = None,
+        on_queue_wait: Callable[[float], None] | None = None,
     ) -> ev.Done | None: ...
 
 
@@ -178,12 +179,13 @@ async def _drive(child: Agent, prompt: str, can_use_tool: CanUseTool, forward: F
     return done
 
 
-def _metrics(child: Agent, model: str, started: float) -> dict[str, Any]:
+def _metrics(child: Agent, model: str, started: float, *, queue_wait_ms: float = 0.0) -> dict[str, Any]:
     snap = child.scope.usage.totals()
     prompt_t, comp_t, cached_t = snap["prompt_tokens"], snap["completion_tokens"], snap["cached_tokens"]
+    elapsed = max(0.0, (time.perf_counter() - started) - max(0.0, queue_wait_ms / 1000.0))
     return {"tool_calls": snap["tool_calls"], "prompt_tokens": prompt_t, "completion_tokens": comp_t,
             "cached_tokens": cached_t, "cost_usd": estimate_cost_usd(model, prompt_t, comp_t, cached_t),
-            "duration_s": round(time.perf_counter() - started, 3), "model": model}
+            "duration_s": round(elapsed, 3), "model": model}
 
 
 def _resolved_model_name(child: Agent, child_model: ModelClient | None, fallback: str = "") -> str:
@@ -435,6 +437,7 @@ class _SubagentRun:
     release_reservation: Callable[[], None]
     release_task_on_exit: Callable[[], None]
     turns_seen: int = 0
+    queue_wait_ms: float = 0.0
 
 
 def _set_bg_queued(ctx: _SubagentRun, reason: str) -> None:
@@ -475,7 +478,7 @@ def _record_bg_killed(
     stopped_jobs: Sequence[str] = (),
 ) -> None:
     final_model = _resolved_model_name(ctx.child, ctx.child_model, ctx.model_name)
-    m_kill = _metrics(ctx.child, final_model, ctx.started)
+    m_kill = _metrics(ctx.child, final_model, ctx.started, queue_wait_ms=ctx.queue_wait_ms)
     if finish_registry is not None:
         finish_registry()
     ctx.emit_finished(
@@ -510,7 +513,7 @@ def _finalize_bg_job_resources(
     final_model = _resolved_model_name(ctx.child, ctx.child_model, ctx.model_name)
     if final_model:
         ctx.registry.set_model(ctx.name, final_model)
-    m = _metrics(ctx.child, final_model, ctx.started)
+    m = _metrics(ctx.child, final_model, ctx.started, queue_wait_ms=float(getattr(ctx, "queue_wait_ms", 0.0)))
     wal_stop = "killed" if state == "killed" else (done.stop_reason if done is not None else state)
     ctx.wal.log("subagent_finished", name=ctx.name, stop_reason=wal_stop, background=True, **m)
     handed = ctx.runner.reassign(ctx.child.scope.task_owner, rec_owner)
@@ -600,6 +603,9 @@ async def _execute_bg_job(
             await bg_slots.acquire()
             acquired_bg_slot = True
             await announce_start(ctx.parent, ctx.bg_tctx, ctx.agent_type, ctx.desc, ctx.prompt)
+            def _record_bg_wait(ms: float) -> None:
+                ctx.queue_wait_ms = max(ctx.queue_wait_ms, ms)
+
             done = await ctx.drive_with_endpoint_slot(
                 ctx.child,
                 ctx.effective_prompt,
@@ -611,6 +617,7 @@ async def _execute_bg_job(
                 on_acquired=lambda: ctx.registry.set_status(
                     ctx.name, RUNNING, activity="思考中", blocked_reason=""
                 ),
+                on_queue_wait=_record_bg_wait,
             )
             state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
         except asyncio.CancelledError:
@@ -790,6 +797,9 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
                     session=child.scope.session.id)
             entry = registry.start(name, title=title, description=desc, model=model_name, usage=child.scope.usage)
             await announce_start(parent, tctx, agent_type, desc, prompt)
+            def _record_fg_wait(ms: float) -> None:
+                ctx.queue_wait_ms = max(ctx.queue_wait_ms, ms)
+
             child_task = asyncio.create_task(
                 drive_with_endpoint_slot(
                     child, effective_prompt, fg_can_use_tool, tctx.forward, fg_on_event,
@@ -806,6 +816,7 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
                         activity="思考中",
                         blocked_reason="",
                     ),
+                    on_queue_wait=_record_fg_wait,
                 )
             )
 
@@ -849,7 +860,7 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
                 final_model = _resolved_model_name(child, child_model, model_name)
                 if final_model:
                     registry.set_model(name, final_model)
-                m = _metrics(child, final_model, started)
+                m = _metrics(child, final_model, started, queue_wait_ms=ctx.queue_wait_ms)
                 stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "killed")
                 wal.log("subagent_finished", name=name, stop_reason=stop_for_wal, background=False, **m)
                 handed = runner.reassign(child.scope.task_owner, scope.task_owner)
@@ -1137,7 +1148,7 @@ def _build_subagent_run(
     child_ep = unwrap_model_endpoint(child_model)
     shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
     endpoint_sem_busy, drive_with_endpoint_slot = make_endpoint_slot_helpers(
-        parent, child_ep, reservation, shared_with_lead=shared_with_lead, drive=_drive,
+        parent, child_ep, reservation, shared_with_lead=shared_with_lead, drive=_drive, child_model=child_model,
     )
     child = _spawn_child_agent(parent, name=name, child_model=child_model, plan=plan, wt=wt, max_turns=max_turns)
     is_read_only = (mode == "plan") or (adef is not None and adef.strict_read_only)

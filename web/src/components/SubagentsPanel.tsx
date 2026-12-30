@@ -21,7 +21,7 @@ interface SubagentsPanelProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-const SYSTEM_ACTIVITY_KINDS = new Set(["summary", "memory", "classifier", "recall", "hook"]);
+const SYSTEM_ACTIVITY_KINDS = new Set(["summary", "memory", "recall", "hook"]);
 
 export function isDisplaySubagentRow(row: SubagentRow): boolean {
   if (row.id === "main" || row.name === "main" || row.kind === "main") {

@@ -16,7 +16,7 @@
     messages/<sha12>.json     主對話送出的每則訊息（同一雜湊只寫一次）；model_call.message_shas 依序列出；
                               模型的完整回應也存在這裡（content、reasoning_content、tool_calls），model_call.response_sha 指向它
     requests/<seq>-<role>.json 輔助模型呼叫的完整請求與回應；role：compact（壓縮摘要）、memory_select（記憶挑選）、
-                              classifier（auto 模式的權限分類器）、hook_prompt（prompt 類型 hook）；
+                              memory_extract（記憶萃取）、memory_consolidate（記憶整合）、hook_prompt（prompt 類型 hook）；
                               對應的 model_call.request_file 是這個檔案相對於 trace 目錄的路徑（寫入失敗時是 ""）
 
 主對話某一輪送出的請求 = prompts/<prompt_sha> 當系統訊息 + 依 message_shas 讀出的訊息 + tools/<tools_sha>，
@@ -70,8 +70,8 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
   sha=$(jq -r 'select(.type=="model_call" and .role=="turn" and .agent=="lead") | .prompt_sha' events.jsonl | tail -n 1)
   cat prompts/$sha.txt
 
-  # 這次執行裡權限分類器與 hook 評審各被問了什麼、怎麼答的（完整請求與回應在 request_file）
-  jq -c 'select(.type=="model_call" and (.role=="classifier" or .role=="hook_prompt")) | {seq, agent, role, model, error, request_file}' events.jsonl
+  # 這次執行裡輔助記憶與 hook 評審各被問了什麼、怎麼答的（完整請求與回應在 request_file）
+  jq -c 'select(.type=="model_call" and (.role=="memory_select" or .role=="hook_prompt")) | {seq, agent, role, model, error, request_file}' events.jsonl
 
   # 誰在什麼時候改了設定、權限模式或規則
   jq -c 'select(.type=="setting_changed") | {seq, scope, key, old, new, source}' events.jsonl

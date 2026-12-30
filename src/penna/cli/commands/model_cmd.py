@@ -5,7 +5,6 @@ from __future__ import annotations
 from rich.text import Text
 
 from penna.cli.commands.model_ops import (
-    CLASSIFIER_FAIL_CLOSED_REMINDER,
     MODEL_ADD_USAGE,
     guided_model_add,
     model_setting_value,
@@ -118,8 +117,6 @@ async def _cmd_model_route(app: App, scope: str, args_parts: list[str]) -> Resul
     note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
     c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(str(getattr(new_model, 'base_url', '')))}）{note}",
                  style="green"))
-    if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
-        c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)
     await reprobe_node(app, new_model)
     return Result()
 
@@ -155,11 +152,8 @@ async def _cmd_model_switch(app: App, raw: str) -> Result:
         return Result(error=True)
     app.agent.discard_sidecar("/model")   # 換了模型：背景摘要的快取前綴與模型都不同了
     app.agent.scope.model = new_model
-    classifier = getattr(app.agent.services.permissions, "classifier", None)
-    if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
-        classifier.model = pool.for_role("classifier")
     record_setting(app, "session", "model", old_value, model_setting_value(node_name, new_model), "/model")
-    # 狀態全部改完才等網路：Esc 落在這裡時，lead 與分類器已經一致，只少了確認訊息
+    # 狀態全部改完才等網路：Esc 落在這裡時，lead 與設定已一致，只少了確認訊息
     resolve = getattr(new_model, "resolve_name", None)
     name = await resolve() if resolve else new_model.name
     c.print(f"已切換模型：{name}（節點 {node_name}）")

@@ -290,7 +290,7 @@ def test_extract_releases_reservation_on_snapshot_error_and_cancel(
     def _boom(_store: FileMemoryStore) -> tuple[dict[str, str], dict[str, str]]:
         raise RuntimeError("disk failure")
 
-    monkeypatch.setattr(extract_mod, "_snapshot_topic_files", _boom)
+    monkeypatch.setattr(extract_mod, "snapshot_topic_files", _boom)
     model = _RecordingModel('{"memories": []}')
     pool = _FakePool(model)
     extractor = MemoryExtractor(turn_batch_turns=1)
@@ -307,7 +307,7 @@ def test_extract_releases_reservation_on_snapshot_error_and_cancel(
     def _cancel(_store: FileMemoryStore) -> tuple[dict[str, str], dict[str, str]]:
         raise asyncio.CancelledError()
 
-    monkeypatch.setattr(extract_mod, "_snapshot_topic_files", _cancel)
+    monkeypatch.setattr(extract_mod, "snapshot_topic_files", _cancel)
     pool2 = _FakePool(model)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(
@@ -454,9 +454,19 @@ def test_merge_with_existing_bounds_large_body_for_small_context_window() -> Non
 def test_acquire_extraction_model_checks_lead_context_window() -> None:
     tiny_lead = _RecordingModel("{}", window_tokens=2048)
     pool_tiny = _FakePool(model=None, lead_model=tiny_lead, slots=1)
-    model, res, err = asyncio.run(
+    # Single-slot pre_compact defers off Lead KV slots; session_end enforces lead context window.
+    model_pc, res_pc, err_pc = asyncio.run(
         _acquire_extraction_model(
             pool_tiny, boundary="pre_compact", min_context_tokens=8192, model_override=None
+        )
+    )
+    assert model_pc is None
+    assert res_pc is None
+    assert err_pc == "single_slot_limited"
+
+    model, res, err = asyncio.run(
+        _acquire_extraction_model(
+            pool_tiny, boundary="session_end", min_context_tokens=8192, model_override=None
         )
     )
     assert model is None
@@ -467,7 +477,7 @@ def test_acquire_extraction_model_checks_lead_context_window() -> None:
     pool_big = _FakePool(model=None, lead_model=big_lead, slots=1)
     model2, res2, err2 = asyncio.run(
         _acquire_extraction_model(
-            pool_big, boundary="pre_compact", min_context_tokens=8192, model_override=None
+            pool_big, boundary="session_end", min_context_tokens=8192, model_override=None
         )
     )
     assert model2 is big_lead

@@ -431,3 +431,164 @@ def test_cli_subcommands_end_to_end(tmp_path: Path) -> None:
     help_text = _subcommand_help_text("trace")
     for cmd in ("inspect", "cache", "diff", "replay", "export"):
         assert cmd in help_text
+
+
+def test_analyze_cache_skips_aborted_zero_usage_turn_without_false_bust(tmp_path: Path) -> None:
+    tb = _TraceBuilder(tmp_path / "run_aborted_zero_usage")
+    p1 = tb.put_prompt("System v1")
+    t1 = tb.put_tools(_tool_schema("Read"))
+    m1 = tb.put_message({"role": "user", "content": "step 1"})
+    m2 = tb.put_message({"role": "assistant", "content": "step 1 done"})
+    m3 = tb.put_message({"role": "user", "content": "step 2"})
+    m4 = tb.put_message({"role": "assistant", "content": "step 2 done"})
+
+    # Turn 1: initial
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m",
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1],
+        usage={"prompt_tokens": 9000, "completion_tokens": 100, "cached_tokens": 0},
+    )
+    # Turn 2: healthy cache hit
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m",
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2],
+        usage={"prompt_tokens": 10000, "completion_tokens": 100, "cached_tokens": 9500},
+    )
+    # Turn 3: stream aborted before backend emitted usage
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m",
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2, m3],
+        usage={"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0},
+        error="Stream aborted",
+    )
+    # Turn 4: healthy turn must compare against Turn 2, not Turn 3
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m",
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2, m3, m4],
+        usage={"prompt_tokens": 10500, "completion_tokens": 100, "cached_tokens": 9900},
+    )
+
+    report = analyze_cache(tb.finish())
+    assert report.total_turns == 4
+    assert [c.kind for c in report.entries[0].causes] == ["initial"]
+    assert [c.kind for c in report.entries[1].causes] == ["none"]
+    assert [c.kind for c in report.entries[2].causes] == ["aborted_no_usage"]
+    assert [c.kind for c in report.entries[3].causes] == ["none"]
+    assert report.entries[3].prev_total_tokens == 10100
+    assert report.entries[3].retained_prefix_tokens == 9900
+    assert report.unexpected_busts == 0
+    assert report.busted_turns == 0
+    assert report.cause_counts == {"aborted_no_usage": 1}
+    assert report.steady_state_prompt_tokens == 20500
+    assert report.steady_state_cached_tokens == 19400
+    assert report.steady_state_prev_total_tokens == 19200
+    assert report.steady_state_retained_tokens == 19000
+
+
+def test_analyze_cache_attributes_consecutive_aux_eviction_with_residual_tokens(tmp_path: Path) -> None:
+    tb = _TraceBuilder(tmp_path / "run_residual_aux")
+    shared_url = "http://127.0.0.1:8080/v1"
+    p1 = tb.put_prompt("System v1")
+    t1 = tb.put_tools(_tool_schema("Read"))
+    m1 = tb.put_message({"role": "user", "content": "turn 1"})
+    m2 = tb.put_message({"role": "assistant", "content": "turn 2"})
+    m3 = tb.put_message({"role": "user", "content": "turn 3"})
+
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1],
+        usage={"prompt_tokens": 44000, "cached_tokens": 40000}, duration_s=1.0,
+    )
+    tb.add(
+        "model_call", agent="lead", role="classifier", model="m", base_url=shared_url,
+        usage={"prompt_tokens": 500, "cached_tokens": 0}, duration_s=0.3,
+    )
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2],
+        usage={"prompt_tokens": 45000, "cached_tokens": 30}, duration_s=1.0,
+    )
+    tb.add(
+        "model_call", agent="lead", role="classifier", model="m", base_url=shared_url,
+        usage={"prompt_tokens": 500, "cached_tokens": 0}, duration_s=0.3,
+    )
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2, m3],
+        usage={"prompt_tokens": 46000, "cached_tokens": 30}, duration_s=1.0,
+    )
+
+    report = analyze_cache(tb.finish())
+    assert [c.kind for c in report.entries[0].causes] == ["initial"]
+    assert [c.kind for c in report.entries[1].causes] == ["aux_slot_eviction"]
+    assert [c.kind for c in report.entries[2].causes] == ["aux_slot_eviction"]
+    assert report.entries[2].causes[0].event_type == "classifier"
+    assert report.cause_counts == {"aux_slot_eviction": 2}
+
+
+def test_analyze_cache_attributes_interleaved_subagent_turn_eviction(tmp_path: Path) -> None:
+    tb = _TraceBuilder(tmp_path / "run_subagent_eviction")
+    shared_url = "http://127.0.0.1:8080/v1"
+    other_url = "http://127.0.0.1:9090/v1"
+    p1 = tb.put_prompt("System v1")
+    t1 = tb.put_tools(_tool_schema("Read"))
+    m1 = tb.put_message({"role": "user", "content": "lead 1"})
+    m2 = tb.put_message({"role": "assistant", "content": "lead 2"})
+    m3 = tb.put_message({"role": "user", "content": "lead 3"})
+    m4 = tb.put_message({"role": "assistant", "content": "lead 4"})
+    sm1 = tb.put_message({"role": "user", "content": "sub task"})
+
+    # Lead Turn 1 -> Turn 2: healthy hit on shared_url
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1],
+        usage={"prompt_tokens": 6000, "cached_tokens": 5850}, duration_s=1.0,
+    )
+    # Interleaved subagent turn on same shared_url evicts lead's KV slot
+    tb.add(
+        "model_call", agent="sub_shared", parent_agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[sm1],
+        usage={"prompt_tokens": 1200, "cached_tokens": 0}, duration_s=0.5,
+    )
+    # Lead Turn 2: drops 5850 -> 12 -> subagent_slot_eviction
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2],
+        usage={"prompt_tokens": 6200, "cached_tokens": 12}, duration_s=1.0,
+    )
+    # Lead Turn 3: recovers cache hit
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2, m3],
+        usage={"prompt_tokens": 6400, "cached_tokens": 6000}, duration_s=1.0,
+    )
+    # Unrelated subagents (empty base_url and different base_url) must NOT be matched
+    tb.add(
+        "model_call", agent="sub_empty_url", parent_agent="lead", role="turn", model="m", base_url="",
+        prompt_sha=p1, tools_sha=t1, message_shas=[sm1],
+        usage={"prompt_tokens": 900, "cached_tokens": 0}, duration_s=0.4,
+    )
+    tb.add(
+        "model_call", agent="sub_other_url", parent_agent="lead", role="turn", model="m2", base_url=other_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[sm1],
+        usage={"prompt_tokens": 900, "cached_tokens": 0}, duration_s=0.4,
+    )
+    # Lead Turn 4: drops 6000 -> 20 with no matching shared-endpoint subagent -> unexpected_cache_drop
+    tb.add(
+        "model_call", agent="lead", role="turn", model="m", base_url=shared_url,
+        prompt_sha=p1, tools_sha=t1, message_shas=[m1, m2, m3, m4],
+        usage={"prompt_tokens": 6600, "cached_tokens": 20}, duration_s=1.0,
+    )
+
+    report = analyze_cache(tb.finish())
+    lead_entries = [e for e in report.entries if e.agent == "lead"]
+    assert [c.kind for c in lead_entries[0].causes] == ["initial"]
+    assert [c.kind for c in lead_entries[1].causes] == ["subagent_slot_eviction"]
+    assert lead_entries[1].causes[0].event_seq == 2
+    assert lead_entries[1].causes[0].event_type == "sub_shared"
+    assert "sub_shared" in lead_entries[1].causes[0].detail
+    assert [c.kind for c in lead_entries[2].causes] == ["none"]
+    assert [c.kind for c in lead_entries[3].causes] == ["unexpected_cache_drop"]
+    assert report.unexpected_busts == 2
+    assert report.cause_counts == {"subagent_slot_eviction": 1, "unexpected_cache_drop": 1}
+
