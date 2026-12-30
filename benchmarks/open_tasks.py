@@ -673,7 +673,11 @@ def load_tau_bench_tasks(
                         "1. Read `wiki.md` carefully to follow all domain policies.\n"
                         "2. List available domain tools and their JSON schemas with: `python tau_tool.py --list`\n"
                         "3. Invoke domain tools via: `python tau_tool.py <tool_name> '<json_args>'` "
-                        "(do NOT hand-edit `db/*.json` directly; always use `tau_tool.py`).\n\n"
+                        "(do NOT hand-edit `db/*.json` directly; always use `tau_tool.py`).\n"
+                        "4. In this single-turn evaluation mode, explicit user confirmation for policy-compliant "
+                        "requested actions is already pre-authorized; after completing required authentication "
+                        'and policy checks from `wiki.md`, execute the mutating domain tool directly instead '
+                        'of pausing to ask for "yes".\n\n'
                         f"Customer request (user_id={item['user_id']}):\n{item['instruction']}\n\n"
                         "Execute all required policy-compliant tool actions to leave `db/` in the exact requested state."
                     ),

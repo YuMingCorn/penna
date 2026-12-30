@@ -3,7 +3,8 @@
 The pieces here are mostly pure functions so they are easy to test:
 - Sidecar: one background attempt (a state machine: pending -> ready | failed | discarded; every move goes through
   Sidecar._move).
-- SidecarCircuitBreaker: per-prefix-span failure breaker (2 consecutive failures -> 5-turn cooldown).
+- SidecarCircuitBreaker: per-prefix-span + cross-span session failure breaker (2 span failures -> 5-turn cooldown;
+  3+ cross-span session failures -> exponential backoff 5..40 turns).
 - snapshot_boundary, prefix_hash, prefix_span_key: where the Summary stops and checks that covered messages held.
 - dynamic_sidecar_timeout_s: per-attempt timeout budget clamp(base + input_tokens / rate * 2.5, 60, 240).
 - run_shards: incremental Anchor + Masked Delta Sidecar (capped at 36k input tokens), with single-call Cache-Safe
@@ -45,7 +46,9 @@ from penna.context.compact import (
     shrink_for_summary,
     text_quarters,
 )
+from penna.context.compact_clearing import tool_call_list, without_images
 from penna.context.compact_incremental import (
+    SIDECAR_COLD_SYSTEM_PROMPT,
     incremental_summary_instruction,
     split_anchored_summary,
 )
@@ -91,10 +94,11 @@ def dynamic_sidecar_timeout_s(
 
 @dataclass
 class SidecarCircuitBreaker:
-    """Per-prefix-span circuit breaker for background Sidecar attempts.
+    """Per-prefix-span and cross-span session circuit breaker for background Sidecar attempts.
 
-    Two consecutive failures trip a 5-turn cooldown for the current prefix span;
-    advancing to a different prefix span or recording a success resets the breaker.
+    Two consecutive failures trip a 5-turn cooldown for the current prefix span. Three or more
+    consecutive failures across the session (even across prefix-span changes) trip exponential
+    session backoff (5 -> 10 -> 20 -> 40 turns) until a healthy Sidecar completion resets it.
     """
 
     failure_threshold: int = SIDECAR_BREAKER_FAILURE_THRESHOLD
@@ -103,49 +107,73 @@ class SidecarCircuitBreaker:
     consecutive_failures: int = 0
     cooldown_remaining: int = 0
     last_error: str = ""
+    session_failure_threshold: int = 3
+    session_backoff_base: int = SIDECAR_BREAKER_COOLDOWN_TURNS
+    session_backoff_max: int = 40
+    session_consecutive_failures: int = 0
+    session_cooldown_remaining: int = 0
 
     @property
     def is_open(self) -> bool:
-        return self.cooldown_remaining > 0
+        return self.cooldown_remaining > 0 or self.session_cooldown_remaining > 0
+
+    @property
+    def active_cooldown_remaining(self) -> int:
+        return max(self.cooldown_remaining, self.session_cooldown_remaining)
+
+    def _reset_span(self, prefix_span_key: str = "") -> None:
+        self.prefix_span_key = prefix_span_key
+        self.consecutive_failures = 0
+        self.cooldown_remaining = 0
 
     def allow(self, prefix_span_key: str) -> bool:
         """Return True if a background Sidecar may start for `prefix_span_key`."""
         if prefix_span_key != self.prefix_span_key:
-            self.reset(prefix_span_key)
-            return True
+            self._reset_span(prefix_span_key)
         return not self.is_open
 
     def record_failure(self, prefix_span_key: str, error: str = "") -> bool:
         """Record a Sidecar failure for `prefix_span_key`. Returns True when the breaker trips."""
         if prefix_span_key != self.prefix_span_key:
-            self.reset(prefix_span_key)
+            self._reset_span(prefix_span_key)
         self.last_error = error
         self.consecutive_failures += 1
+        self.session_consecutive_failures += 1
+        tripped = False
         if self.consecutive_failures >= self.failure_threshold:
             self.cooldown_remaining = self.cooldown_turns
-            return True
-        return False
+            tripped = True
+        if self.session_consecutive_failures >= self.session_failure_threshold:
+            exp = self.session_consecutive_failures - self.session_failure_threshold
+            self.session_cooldown_remaining = min(
+                self.session_backoff_max,
+                self.session_backoff_base * (1 << min(exp, 4)),
+            )
+            tripped = True
+        return tripped
 
     def record_success(self, prefix_span_key: str = "") -> None:
-        """Reset failure and cooldown state after a healthy Sidecar completion."""
-        if not prefix_span_key or prefix_span_key == self.prefix_span_key:
-            self.reset(prefix_span_key or self.prefix_span_key)
+        """Reset both span and session failure/cooldown state after a healthy Sidecar completion."""
+        self.reset(prefix_span_key or self.prefix_span_key, include_session=True)
 
     def advance_turn(self, prefix_span_key: str | None = None) -> None:
-        """Tick down one turn of cooldown while staying on the same prefix span."""
+        """Tick down one turn of span and session cooldowns."""
         if prefix_span_key is not None and prefix_span_key != self.prefix_span_key:
-            self.reset(prefix_span_key)
-            return
+            self._reset_span(prefix_span_key)
         if self.cooldown_remaining > 0:
             self.cooldown_remaining -= 1
             if self.cooldown_remaining == 0:
                 self.consecutive_failures = 0
+        if self.session_cooldown_remaining > 0:
+            self.session_cooldown_remaining -= 1
 
-    def reset(self, prefix_span_key: str = "") -> None:
-        self.prefix_span_key = prefix_span_key
-        self.consecutive_failures = 0
-        self.cooldown_remaining = 0
-        self.last_error = ""
+    def reset(self, prefix_span_key: str = "", *, include_session: bool | None = None) -> None:
+        clear_session = (prefix_span_key == "") if include_session is None else include_session
+        self._reset_span(prefix_span_key)
+        if clear_session:
+            self.session_consecutive_failures = 0
+            self.session_cooldown_remaining = 0
+            self.last_error = ""
 
 
 # ---- the Sidecar: one state machine, every transition in one place ---------------------------------------------------
@@ -601,6 +629,36 @@ def _mask_delta_messages(
     return masked
 
 
+def _flatten_delta_to_transcript(messages: Sequence[Mapping[str, object]]) -> str:
+    """Serialize delta messages into a plain-text transcript with no role='tool' or tool_calls fields."""
+    blocks: list[str] = []
+    for msg in messages:
+        role = msg.get("role")
+        text = extract_text_from_content(without_images(msg.get("content"))).strip()
+        if role == "user":
+            if text:
+                blocks.append(f"[User]\n{text}")
+        elif role == "assistant":
+            if text:
+                blocks.append(f"[Assistant]\n{text}")
+            for tc in tool_call_list(msg.get("tool_calls")):
+                raw_fn = tc.get("function")
+                fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, Mapping) else tc
+                name = str(fn.get("name") or "").strip() or "unknown"
+                raw_args = fn.get("arguments")
+                if raw_args is None:
+                    args_text = ""
+                elif isinstance(raw_args, str):
+                    args_text = raw_args
+                else:
+                    args_text = json.dumps(raw_args, ensure_ascii=False, sort_keys=True, default=str)
+                blocks.append(f"[Tool Call: {name}({args_text})]")
+        elif role == "tool":
+            if text:
+                blocks.append(f"[Tool Output]\n{text}")
+    return "\n\n".join(blocks)
+
+
 def _build_incremental_sidecar_request(
     main_messages: list[dict[str, Any]],
     snapshot: int,
@@ -620,7 +678,6 @@ def _build_incremental_sidecar_request(
     Returns (request_messages, estimated_input_tokens). Raises WindowTooSmallError when
     the target model window cannot hold even an indivisible unit.
     """
-    system_msg = dict(main_messages[0])
     conv = main_messages[1:snapshot + 1]
     prior_summary, delta_messages = split_anchored_summary(conv)
     masked_delta = _mask_delta_messages(
@@ -642,7 +699,7 @@ def _build_incremental_sidecar_request(
         int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + eff_user_budget,
         window,
     )
-    overhead = estimate_tokens([system_msg]) + estimate_text(instruction)
+    overhead = estimate_tokens([{"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT}]) + estimate_text(instruction)
     cap_total = max(256, input_cap_tokens)
     cap_delta = max(256, cap_total - overhead)
     target_budget = cap_delta if cold_budget <= 0 else min(cap_delta, max(256, cold_budget))
@@ -662,8 +719,20 @@ def _build_incremental_sidecar_request(
             else:
                 target_budget = min(target_budget, available)
         body = shrink_for_summary(masked_delta, target_budget)
-    request = [system_msg, *join_instruction(body, instruction)]
-    return request, estimate_tokens(request)
+    transcript = _flatten_delta_to_transcript(body)
+    user_content = (
+        f"<conversation-transcript>\n{transcript}\n</conversation-transcript>\n\n{instruction}"
+        if transcript
+        else instruction
+    )
+    total_tokens = estimate_tokens([
+        {"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ])
+    return [
+        {"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ], total_tokens
 
 
 def _is_non_retryable_client_error(exc: BaseException) -> bool:
@@ -676,6 +745,11 @@ def _is_non_retryable_client_error(exc: BaseException) -> bool:
     return isinstance(status, int) and not isinstance(status, bool) and status in (400, 401, 403, 404)
 
 
+def _is_non_retryable_summary_reason(why: str) -> bool:
+    """Return True when retrying the exact same summary request would repeat a deterministic failure."""
+    return is_cut_reason(why) or why == "the model called a tool"
+
+
 async def _single(
     model: SummaryModel,
     request: list[dict[str, Any]],
@@ -685,7 +759,7 @@ async def _single(
     sampling: object | None = None,
     timeout_for_tokens: TimeoutForTokensFn | None = None,
 ) -> str:
-    """Run one summary request with up to two attempts, each under its own dynamic timeout budget."""
+    """Run one summary request with up to two attempts for transient errors; fail fast on deterministic stops/timeouts."""
     why = ""
     req_tokens = estimate_tokens(request) + (estimate_text(json.dumps(tools, ensure_ascii=False)) if tools else 0)
     eff_timeout = (
@@ -693,7 +767,7 @@ async def _single(
         if timeout_for_tokens is not None
         else dynamic_sidecar_timeout_s(req_tokens)
     )
-    for attempt in range(2):
+    for _attempt in range(2):
         try:
             text, why = await asyncio.wait_for(
                 read_summary_reply(model, request, tools, on_usage, sampling=sampling),
@@ -702,10 +776,7 @@ async def _single(
         except asyncio.CancelledError:
             raise
         except TimeoutError as exc:
-            why = f"sidecar summary timed out after {eff_timeout:g}s"
-            if attempt == 1:
-                raise TimeoutError(why) from exc
-            continue
+            raise TimeoutError(f"sidecar summary timed out after {eff_timeout:g}s") from exc
         except Exception as exc:
             why = f"{type(exc).__name__}: {exc}"
             if _is_non_retryable_client_error(exc):
@@ -713,7 +784,7 @@ async def _single(
             continue
         if not why:
             return text
-        if is_cut_reason(why):   # the same request would be cut at the same place: do not send it again
+        if _is_non_retryable_summary_reason(why):
             break
     raise ShardFailed(why)
 

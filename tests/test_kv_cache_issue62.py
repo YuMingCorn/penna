@@ -123,7 +123,7 @@ def test_slot_memory_policy_restores_llm_recall_with_separate_aux_node_or_vllm()
                 max_concurrency=1, tier="tier1",
             ),
         },
-        RoleRouting(lead="lead", classifier="aux"),
+        RoleRouting(lead="lead", memory="aux"),
         instances={"lead": lead, "aux": tier2},  # type: ignore[dict-item]
     )
     split_policy = evaluate_slot_memory_policy(pool_split, memory_recall="auto", memory_extraction=True)
@@ -132,19 +132,20 @@ def test_slot_memory_policy_restores_llm_recall_with_separate_aux_node_or_vllm()
     assert split_policy.disabled_turn_batch_extraction is False
     assert split_policy.warning == ""
 
-    # Pinning only classifier (no tier2 node) restores LLM recall while keeping turn_batch paused on lead.
-    pool_classifier_only = ModelPool(
+    # Pinning the first-class memory role to an isolated endpoint restores both LLM recall and turn_batch extraction.
+    pool_memory_only = ModelPool(
         {
             "lead": ModelNodeConfig(name="lead", base_url=lead.base_url, model="m1", engine="llamacpp", max_concurrency=2),
             "aux": ModelNodeConfig(name="aux", base_url=tier2.base_url, model="m2", engine="llamacpp", max_concurrency=1),
         },
-        RoleRouting(lead="lead", classifier="aux"),
+        RoleRouting(lead="lead", memory="aux"),
         instances={"lead": lead, "aux": tier2},  # type: ignore[dict-item]
     )
-    cls_only_policy = evaluate_slot_memory_policy(pool_classifier_only, memory_recall="auto", memory_extraction=True)
-    assert cls_only_policy.resolved_recall == "llm"
-    assert cls_only_policy.disabled_turn_batch_extraction is True
-    assert cls_only_policy.shared_kv_protected is True
+    mem_only_policy = evaluate_slot_memory_policy(pool_memory_only, memory_recall="auto", memory_extraction=True)
+    assert mem_only_policy.resolved_recall == "llm"
+    assert mem_only_policy.disabled_turn_batch_extraction is False
+    assert mem_only_policy.shared_kv_protected is False
+    assert mem_only_policy.warning == ""
 
     vllm = _DialectFakeModel(engine="vllm", limit=2, base_url="http://127.0.0.1:18103/v1")
     pool_vllm = ModelPool(
@@ -467,9 +468,20 @@ def test_strata_owned_by_detects_as_llamacpp_with_shared_kv_protection() -> None
 
 @pytest.mark.asyncio
 async def test_single_slot_forbids_llm_compaction_summary_and_sidecar_across_modes(tmp_path: Path) -> None:
+    from penna.context.memory.store import PENDING_EXTRACT_WAL_NAME
     from penna.runtime.core.compaction import compact_context
 
-    fake = _DialectFakeModel(engine="llamacpp", limit=1, base_url="http://127.0.0.1:18140/v1", turns=[text("MUST NOT RUN")])
+    manual_summary = "\n\n".join([
+        "## 1. Primary Request and Intent\nAnalyze alpha.",
+        "## 6. All user messages\n<all-user-messages>\n<user-message>\nAnalyze alpha.\n</user-message>\n</all-user-messages>",
+        "## 8. Work Completed\nReviewed findings on beta.",
+    ])
+    fake = _DialectFakeModel(
+        engine="llamacpp",
+        limit=1,
+        base_url="http://127.0.0.1:18140/v1",
+        turns=[text(manual_summary), text(manual_summary)],
+    )
     pool = ModelPool(
         {"lead": ModelNodeConfig(name="lead", base_url=fake.base_url, model="m1", engine="llamacpp", max_concurrency=1)},
         RoleRouting(lead="lead"),
@@ -477,7 +489,7 @@ async def test_single_slot_forbids_llm_compaction_summary_and_sidecar_across_mod
     )
     assert evaluate_slot_memory_policy(pool).disabled_llm_compaction is True
 
-    cfg = CompactionConfig(clear_at=5000, precompute_at=200, summarize_at=300, keep_recent_turns=1, strategy="precompute")
+    cfg = CompactionConfig(clear_at=100, precompute_at=200, summarize_at=300, keep_recent_turns=1, strategy="precompute")
     agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool, compaction=cfg)
     agent.scope.session.messages = [
         {"role": "user", "content": "Analyze " + ("alpha " * 300)},
@@ -486,22 +498,41 @@ async def test_single_slot_forbids_llm_compaction_summary_and_sidecar_across_mod
     ]
     orig_msgs = list(agent.scope.session.messages)
 
-    # 1. Threshold compaction (precompute strategy) -> 0 LLM calls, no sidecar, messages preserved
+    # 1. Threshold compaction (precompute strategy) -> no sidecar; without a valid window, fork-only skips cold fallback (0 LLM calls)
     ev_thresh = [e async for e in compact_context(agent, Tokens(), "Continue")]
     assert fake.requests == []
     assert agent.sidecar is None
     assert agent.scope.session.messages == orig_msgs
     assert not any(isinstance(e, ev.SidecarStarted) for e in ev_thresh)
+    done_thresh = [e for e in ev_thresh if isinstance(e, ev.CompactionDone)]
+    assert len(done_thresh) == 1
+    assert "Cache-Safe Fork" in done_thresh[0].detail
 
-    # 2. Manual /compact -> 0 LLM calls, messages preserved, explicit single-slot notice
+    # 2. Manual /compact -> DOES invoke synchronous LLM summarization (1 LLM call, no sidecar)
     ev_manual = [e async for e in compact_context(agent, Tokens(), "Continue", force_reason="manual")]
-    assert fake.requests == []
-    assert agent.scope.session.messages == orig_msgs
-    assert any(isinstance(e, ev.CompactionDone) and "單槽模式" in e.detail for e in ev_manual)
+    assert len(fake.requests) == 1
+    assert agent.sidecar is None
+    assert not any(isinstance(e, ev.SidecarStarted) for e in ev_manual)
+    done_manual = [e for e in ev_manual if isinstance(e, ev.CompactionDone)]
+    assert len(done_manual) == 1
+    assert done_manual[0].tokens_after < done_manual[0].tokens_before
+    assert agent.scope.session.messages != orig_msgs
 
     # 3. Hard overflow -> 0 LLM calls, deterministic local truncation with Context Pointers
+    agent.scope.session.messages = list(orig_msgs)
     ev_overflow = [e async for e in compact_context(agent, Tokens(), "Continue", force_reason="overflow")]
-    assert fake.requests == []
+    assert len(fake.requests) == 1  # still only the 1 call from manual /compact
     done_ov = [e for e in ev_overflow if isinstance(e, ev.CompactionDone)]
     assert done_ov and done_ov[-1].tokens_after < done_ov[-1].tokens_before
     assert "單槽模式" in done_ov[-1].detail
+
+    # 4. 1-slot pre_compact memory extraction uses 0 LLM calls and defers to .pending_extract.jsonl WAL
+    mem_dir = tmp_path / ".penna" / "memories"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    agent.services.permissions.memory_stores = (FileMemoryStore(scope="project", root=mem_dir),)
+    agent.config = agent.config.__class__(**{**agent.config.__dict__, "memory_extraction": True, "memory_read_only": False})
+    agent.services.memory_extractor.reset(0)
+    agent.scope.session.messages = list(orig_msgs)
+    [e async for e in compact_context(agent, Tokens(), "Continue", force_reason="overflow")]
+    assert len(fake.requests) == 1  # still 0 extra LLM calls
+    assert (mem_dir / PENDING_EXTRACT_WAL_NAME).is_file()

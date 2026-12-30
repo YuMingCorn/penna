@@ -12,7 +12,6 @@ import pytest
 
 from penna.config.primitives import USER_CONFIG_DIR_ENV
 from penna.context.project import ProjectContext, Skill
-from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.agent.agent import Agent
 from penna.tools import default_tools
@@ -62,10 +61,8 @@ def _agent_with_project(
     allow: tuple[str, ...] = (),
     ask: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
-    classifier: Any = None,
 ) -> Agent:
     engine = PermissionEngine.from_strings(allow=allow, ask=ask, deny=deny)
-    engine.classifier = classifier
     agent = make_agent(workdir, FakeModel(), mode=mode, permissions=engine)
     agent.services.project = ProjectContext.load(
         workdir,
@@ -75,24 +72,6 @@ def _agent_with_project(
         memory_stores=(),
     )
     return agent
-
-
-@dataclass
-class _RecordingClassifier:
-    verdict: str = "allow"
-    reason: str = "classifier allowed"
-    calls: list[tuple[Tool, dict[str, Any]]] = field(default_factory=list)
-
-    async def classify(
-        self,
-        tool: Tool,
-        args: dict[str, Any],
-        context: list[dict[str, Any]],
-        facts: ClassifierFacts | None = None,
-    ) -> tuple[str, str]:
-        del context, facts
-        self.calls.append((tool, args))
-        return self.verdict, self.reason
 
 
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "auto", "plan", "dontAsk"])
@@ -111,7 +90,7 @@ def test_personal_skill_and_siblings_allow_read_glob_grep_in_all_modes(
     guide = refs / "guide.md"
     guide.write_text("# PDF Guide\nDetails here.\n", encoding="utf-8")
 
-    agent = _agent_with_project(workdir, home, mode=mode, classifier=None)
+    agent = _agent_with_project(workdir, home, mode=mode)
     agent.reconfigure(llm_judges_enabled=False)
     scope = agent.check_scope()
     engine = agent.services.permissions
@@ -379,7 +358,7 @@ def test_remote_check_scope_does_not_include_local_skill_roots(
 
 
 @pytest.mark.asyncio
-async def test_bash_running_user_skill_script_routes_to_classifier_in_auto_mode(
+async def test_bash_running_user_skill_script_asks_in_auto_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -391,21 +370,17 @@ async def test_bash_running_user_skill_script_routes_to_classifier_in_auto_mode(
     script.parent.mkdir()
     script.write_text("print('ok')\n", encoding="utf-8")
 
-    classifier = _RecordingClassifier(verdict="allow", reason="safe skill script")
     engine = PermissionEngine()
-    engine.classifier = classifier
     scope = CheckScope("auto", workdir)
 
     run_cmd = f'python "{script}" input.txt'
     decision = await engine.check_async(scope, BASH, {"command": run_cmd})
-    assert decision.verdict == "allow"
-    assert decision.source == "classifier"
-    assert len(classifier.calls) == 1
+    assert decision.verdict == "ask"
+    assert decision.source == "auto"
 
     copy_from_skill = f'cp "{skill_dir / "SKILL.md"}" out.md'
     decision_copy = await engine.check_async(scope, BASH, {"command": copy_from_skill})
-    assert decision_copy.verdict == "allow"
-    assert len(classifier.calls) == 2
+    assert decision_copy.verdict == "ask"
 
     assert engine.check(CheckScope("default", workdir), BASH, {"command": run_cmd}).verdict == "ask"
 
@@ -443,12 +418,9 @@ async def test_bash_mutations_and_other_config_paths_remain_guarded(
     skill_dir = _write_skill(penna_cfg / "skills", "tool-skill")
 
     cmd = template.format(skill=str(skill_dir), cfg=str(penna_cfg))
-    classifier = _RecordingClassifier(verdict="allow", reason="should not run")
     engine = PermissionEngine()
-    engine.classifier = classifier
     scope = CheckScope("auto", workdir)
 
     decision = await engine.check_async(scope, BASH, {"command": cmd})
     assert decision.verdict == "ask", cmd
-    assert classifier.calls == [], f"guarded command bypassed to classifier: {cmd}"
     assert engine.suggest_rules(scope, BASH, {"command": cmd}) == [], cmd

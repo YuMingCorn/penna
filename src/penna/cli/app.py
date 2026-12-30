@@ -82,15 +82,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "ev": ("penna.utils.events", None),
     "redact": ("penna.utils.redact", "redact"),
     "ALIASES": ("penna.cli.commands", "ALIASES"),
-    "CLASSIFIER_DISABLED_JUDGES_REASON": ("penna.permission.engine", "CLASSIFIER_DISABLED_JUDGES_REASON"),
-    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON": ("penna.permission.engine", "CLASSIFIER_UNAVAILABLE_ROUTE_REASON"),
     "HANDLERS": ("penna.cli.commands", "HANDLERS"),
     "App": ("penna.cli.commands", "App"),
     "dispatch": ("penna.cli.commands", "dispatch"),
     "expand_inline_skills": ("penna.cli.commands", "expand_inline_skills"),
     "mode_changes": ("penna.cli.commands", "mode_changes"),
     "repetition_config": ("penna.cli.commands", "repetition_config"),
-    "resolve_classifier_model": ("penna.cli.commands", "resolve_classifier_model"),
     "run_config_subcommand": ("penna.cli.commands", "run_config_subcommand"),
     "run_plugin_subcommand": ("penna.cli.commands", "run_plugin_subcommand"),
     "skill_command_prompt": ("penna.cli.commands", "skill_command_prompt"),
@@ -149,8 +146,6 @@ def _attr(name: Literal["ShutdownMode"]) -> type[ShutdownMode]: ...
 @overload
 def _attr(name: Literal["ev", "_session_runner"]) -> ModuleType: ...
 @overload
-def _attr(name: Literal["CLASSIFIER_DISABLED_JUDGES_REASON", "CLASSIFIER_UNAVAILABLE_ROUTE_REASON"]) -> str: ...
-@overload
 def _attr(name: Literal["load_env"]) -> Callable[[], LoadedEnv]: ...
 @overload
 def _attr(name: Literal["load_settings"]) -> Callable[..., Settings]: ...
@@ -164,7 +159,6 @@ def _attr(name: Literal["run_plugin_subcommand"]) -> Callable[..., int | None]: 
 def _attr(
     name: Literal[
         "repetition_config",
-        "resolve_classifier_model",
         "diagnostic_warning",
         "render_approval_preview",
         "evaluate_slot_memory_policy",
@@ -569,7 +563,6 @@ def build(
         traces_root,
     )
     from penna.context.session import Session
-    from penna.model.classifier import PermissionClassifier
     from penna.model.pool import ModelPool
     from penna.permission.checkpoint import CheckpointManager
     from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
@@ -600,24 +593,6 @@ def build(
     for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
         console.print(text_cls(warning, style="yellow"))
     lead_model = pool.for_role("lead") if pool.is_configured else None
-
-    classifier_model = _attr("resolve_classifier_model")(pool, cfg, rep_cfg=rep_cfg)
-    if not cfg.llm_judges_enabled:
-        perms.classifier = None
-        perms.classifier_disabled_reason = _attr("CLASSIFIER_DISABLED_JUDGES_REASON")
-    elif classifier_model is None:
-        perms.classifier = None
-        perms.classifier_disabled_reason = _attr("CLASSIFIER_UNAVAILABLE_ROUTE_REASON")
-    else:
-        perms.classifier = PermissionClassifier(
-            classifier_model,
-            timeout=cfg.classifier_timeout,
-            pool=pool,
-            two_stage=bool(cfg.classifier_two_stage),
-        )
-        perms.classifier_disabled_reason = ""
-    perms.classifier_fail_limit = cfg.classifier_fail_limit
-    perms.classifier_retry_after = cfg.classifier_retry_after
     if not is_remote:
         for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
             console.print(text_cls(line, style="yellow"), soft_wrap=True)
@@ -715,9 +690,6 @@ def build(
             remote_shell_label=(remote.shell_label if remote is not None else None),
         ),
     )
-    if isinstance(perms.classifier, PermissionClassifier):
-        perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
-        perms.classifier.activity_registry = agent.services.agent_registry
     _attach_workspace_features(
         agent,
         cfg,

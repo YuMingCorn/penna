@@ -15,7 +15,6 @@ from penna.cli.commands import App, cmd_model
 from penna.cli.commands.model_ops import _set_model_route_instant
 from penna.cli.render import Renderer
 from penna.context.session import Session
-from penna.model.classifier import PermissionClassifier
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.permission.engine import PermissionEngine
 from penna.runtime.core.executor import PermissionResult
@@ -82,12 +81,11 @@ def _read_setting_events(session_path: Path) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_edit_noop_rejected_before_classifier_hooks_and_can_use_tool(tmp_path: Path) -> None:
+async def test_edit_noop_rejected_before_hooks_and_can_use_tool(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("a\n", encoding="utf-8")
 
-    clf_model = _AlwaysDenyClassifierModel("should never run")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
+    perms = PermissionEngine()
     model = FakeModel(
         call("Edit", {"file_path": "a.txt", "old_string": "a", "new_string": "a"}, "e1"),
         text("fixed"),
@@ -108,7 +106,6 @@ async def test_edit_noop_rejected_before_classifier_hooks_and_can_use_tool(tmp_p
 
     assert res.is_error
     assert "identical" in res.content
-    assert clf_model.calls == 0
     assert ask_calls == []
     assert hook_calls == []
     assert not any(isinstance(e, (ev.PermissionRequest, ev.PermissionDecision)) for e in events)
@@ -116,12 +113,11 @@ async def test_edit_noop_rejected_before_classifier_hooks_and_can_use_tool(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_before_tool_updated_input_invalid_edit_rejected_before_classifier(tmp_path: Path) -> None:
+async def test_before_tool_updated_input_invalid_edit_rejected_before_permission(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("a\n", encoding="utf-8")
 
-    clf_model = _AlwaysDenyClassifierModel("should never run")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
+    perms = PermissionEngine()
     model = FakeModel(
         call("Edit", {"file_path": "a.txt", "old_string": "a", "new_string": "b"}, "e1"),
         text("done"),
@@ -134,7 +130,6 @@ async def test_before_tool_updated_input_invalid_edit_rejected_before_classifier
 
     assert res.is_error
     assert "identical" in res.content
-    assert clf_model.calls == 0
     assert isinstance(_terminal(events), ev.TerminalCompleted)
 
 
@@ -211,90 +206,8 @@ async def test_format_error_breaker_is_peelable_via_rules_toggle(tmp_path: Path)
 
 
 # ==================================================================================================
-# 3. TIER-1 ARGUMENT-AGNOSTIC CLASSIFIER & HOOK DENIAL BREAKER
+# 3. TIER-1 ARGUMENT-AGNOSTIC HOOK DENIAL BREAKER
 # ==================================================================================================
-
-
-@pytest.mark.asyncio
-async def test_three_mutated_classifier_denials_escalate_to_user_on_interactive_lead(tmp_path: Path) -> None:
-    executed: list[str] = []
-    clf_model = _AlwaysDenyClassifierModel("looks suspicious")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
-    model = FakeModel(
-        call("Bash", {"command": "pytest -q tests/a.py"}, "b1"),
-        call("Bash", {"command": "pytest -q tests/b.py --tb=short"}, "b2"),
-        call("Bash", {"command": "pytest -q tests/c.py -k smoke"}, "b3"),
-        text("finished after manual approval"),
-    )
-    agent = make_agent(tmp_path, model, tools=[_bash_stub_tool(executed)], mode="auto", permissions=perms, depth=0)
-
-    asked: list[ev.PermissionRequest] = []
-
-    async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
-        asked.append(req)
-        return PermissionResult(True)
-
-    events = [e async for e in query("run tests", agent, can_use_tool=can_use_tool)]
-    results = {e.tool_call_id: e for e in events if isinstance(e, ev.ToolResult)}
-
-    assert clf_model.calls == 3
-    assert len(asked) == 1
-    assert asked[0].tool_call_id == "b3"
-    assert asked[0].source == "classifier_escalation"
-    assert results["b1"].is_error
-    assert results["b2"].is_error
-    assert not results["b3"].is_error
-    assert executed == ["pytest -q tests/c.py -k smoke"]
-    assert isinstance(_terminal(events), ev.TerminalCompleted)
-
-
-@pytest.mark.asyncio
-async def test_three_mutated_classifier_denials_stop_on_noninteractive_lead(tmp_path: Path) -> None:
-    executed: list[str] = []
-    clf_model = _AlwaysDenyClassifierModel("looks suspicious")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
-    model = FakeModel(
-        call("Bash", {"command": "cmd-1 --a"}, "b1"),
-        call("Bash", {"command": "cmd-2 --b"}, "b2"),
-        call("Bash", {"command": "cmd-3 --c"}, "b3"),
-        text("should never reach turn 4"),
-    )
-    agent = make_agent(tmp_path, model, tools=[_bash_stub_tool(executed)], mode="auto", permissions=perms, depth=0)
-
-    events = [e async for e in query("run commands", agent, can_use_tool=None)]
-
-    assert clf_model.calls == 3
-    assert executed == []
-    assert isinstance(_terminal(events), ev.TerminalError)
-    assert len(model.requests) == 3
-
-
-@pytest.mark.asyncio
-async def test_three_mutated_classifier_denials_stop_on_subagent(tmp_path: Path) -> None:
-    executed: list[str] = []
-    clf_model = _AlwaysDenyClassifierModel("looks suspicious")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
-    model = FakeModel(
-        call("Bash", {"command": "cmd-1 --sub"}, "b1"),
-        call("Bash", {"command": "cmd-2 --sub"}, "b2"),
-        call("Bash", {"command": "cmd-3 --sub"}, "b3"),
-        text("should never reach turn 4"),
-    )
-    agent = make_agent(tmp_path, model, tools=[_bash_stub_tool(executed)], mode="auto", permissions=perms, depth=1)
-
-    asked: list[ev.PermissionRequest] = []
-
-    async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
-        asked.append(req)
-        return PermissionResult(True)
-
-    events = [e async for e in query("subagent task", agent, can_use_tool=can_use_tool)]
-
-    assert clf_model.calls == 3
-    assert asked == []
-    assert executed == []
-    assert isinstance(_terminal(events), ev.TerminalError)
-    assert len(model.requests) == 3
 
 
 @pytest.mark.asyncio
@@ -324,87 +237,15 @@ async def test_three_hook_denials_stop_even_on_interactive_lead(tmp_path: Path) 
     assert isinstance(_terminal(events), ev.TerminalError)
 
 
-@pytest.mark.asyncio
-async def test_allowed_call_resets_classifier_denial_streak(tmp_path: Path) -> None:
-    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
-    executed: list[str] = []
-    clf_model = _AlwaysDenyClassifierModel("looks suspicious")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
-    model = FakeModel(
-        call("Bash", {"command": "cmd-1"}, "b1"),
-        call("Bash", {"command": "cmd-2"}, "b2"),
-        call("Read", {"file_path": "a.txt"}, "r1"),
-        call("Bash", {"command": "cmd-3"}, "b3"),
-        call("Bash", {"command": "cmd-4"}, "b4"),
-        text("done"),
-    )
-    agent = make_agent(
-        tmp_path,
-        model,
-        tools=[_bash_stub_tool(executed), *file_tools()],
-        mode="auto",
-        permissions=perms,
-        depth=0,
-    )
-
-    asked: list[ev.PermissionRequest] = []
-
-    async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
-        asked.append(req)
-        return PermissionResult(True)
-
-    events = [e async for e in query("mixed calls", agent, can_use_tool=can_use_tool)]
-
-    assert clf_model.calls == 4
-    assert asked == []
-    assert executed == []
-    assert isinstance(_terminal(events), ev.TerminalCompleted)
-
-
-@pytest.mark.asyncio
-async def test_classifier_denial_breaker_is_peelable_via_rules_toggle(tmp_path: Path) -> None:
-    executed: list[str] = []
-    clf_model = _AlwaysDenyClassifierModel("looks suspicious")
-    perms = PermissionEngine(classifier=PermissionClassifier(clf_model))
-    model = FakeModel(
-        call("Bash", {"command": "cmd-1"}, "b1"),
-        call("Bash", {"command": "cmd-2"}, "b2"),
-        call("Bash", {"command": "cmd-3"}, "b3"),
-        text("recovered"),
-    )
-    agent = make_agent(
-        tmp_path,
-        model,
-        tools=[_bash_stub_tool(executed)],
-        mode="auto",
-        permissions=perms,
-        guards={"loop_guard_rules": False, "loop_guard_state": True, "loop_guard_llm": False},
-    )
-
-    events = [e async for e in query("run commands", agent, can_use_tool=None)]
-
-    assert clf_model.calls == 3
-    assert executed == []
-    assert isinstance(_terminal(events), ev.TerminalCompleted)
-
-
 def test_loop_guard_denial_and_format_counters_reset_on_steering_and_allowed() -> None:
     guard = LoopGuard(LoopGuardConfig(rules=True, state=True, llm=False))
-    assert guard.record_permission_denial("Bash", "classifier", is_interactive_lead=True).action == "none"
-    assert guard.record_permission_denial("Bash", "classifier", is_interactive_lead=True).action == "none"
-    assert guard.consecutive_classifier_denials == 2
-    guard.record_allowed()
-    assert guard.consecutive_classifier_denials == 0
-
     assert guard.record_permission_denial("Bash", "mode", is_interactive_lead=False).action == "none"
-    assert guard.consecutive_classifier_denials == 0
 
     assert guard.record_format_error("Read", "bad json") is None
     brk = guard.record_format_error("Read", "bad schema")
     assert brk is not None and not brk.should_stop
     guard.reset_progress_on_steering()
     assert guard.consecutive_format_errors == 0
-    assert guard.consecutive_classifier_denials == 0
 
 
 # ==================================================================================================

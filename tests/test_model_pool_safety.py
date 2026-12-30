@@ -341,7 +341,7 @@ def test_dispatch_auxiliary_reserves_slots_and_preview_does_not_consume() -> Non
         model.endpoint.record_latency(0.05 * idx)
         models[name] = model
 
-    decision = asyncio.run(pool.dispatch_auxiliary("classifier", deferrable=True, background=True, probe_slots=False))
+    decision = asyncio.run(pool.dispatch_auxiliary("memory", deferrable=True, background=True, probe_slots=False))
     assert decision is not None
     assert decision.node_name == "t1_a"
     assert decision.reservation is not None

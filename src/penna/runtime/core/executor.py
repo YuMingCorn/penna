@@ -18,10 +18,13 @@ from typing import (
 
 from penna.config.defaults import int_constant
 from penna.model.json_repair import repair_tool_json
+from penna.model.scheduler import bind_tool_timeout
 from penna.permission.engine import CheckScope, Decision
+from penna.runtime.core.compaction_fork import effective_tool_output_limit
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.runtime.core.hooks import HookDispatcher, ToolGate
 from penna.runtime.core.loop_guard import LoopBreak, LoopGuard
+from penna.runtime.core.turn_lease import enter_fanout_group, pause_for_human_wait
 from penna.runtime.limits import bounded_gather, settle
 from penna.tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from penna.tools.schema import format_example_hint, validate_args
@@ -698,10 +701,31 @@ class StreamingToolExecutor:
         positions = {id(c): pos for pos, c in enumerate(calls)}
         for batch in batches:
             runs = [partial(self._run_call, c, claimed.get(positions[id(c)])) for c in batch]
+            fg_agent_calls = 0
+            for c in batch:
+                if c.name != "Agent":
+                    continue
+                args = c.args or {}
+                action = str(args.get("action") or "spawn").strip().lower()
+                if action != "spawn":
+                    continue
+                raw_bg = args.get("background")
+                is_bg = (
+                    bool(self.agent.config.default_subagent_background)
+                    if raw_bg is None
+                    else (
+                        raw_bg.strip().lower() in ("1", "true", "yes", "on")
+                        if isinstance(raw_bg, str)
+                        else bool(raw_bg)
+                    )
+                )
+                if not is_bg:
+                    fg_agent_calls += 1
             try:
-                async for item in self._drain_while(bounded_gather(self.max_parallel, runs)):
-                    if isinstance(item, Forwarded):
-                        yield item
+                async with enter_fanout_group(self.agent, fg_agent_calls):
+                    async for item in self._drain_while(bounded_gather(self.max_parallel, runs)):
+                        if isinstance(item, Forwarded):
+                            yield item
             except (asyncio.CancelledError, GeneratorExit):
                 # 已完成的呼叫，結果在完成時就寫在呼叫上：上層把它們寫進對話，不會只剩「被中斷」的佔位訊息
                 raise
@@ -763,7 +787,8 @@ class StreamingToolExecutor:
             ans = PermissionResult(False, msg)
             decided_source = "non_interactive"
         else:
-            ans = await self.can_use_tool(req)
+            async with pause_for_human_wait(self.agent):
+                ans = await self.can_use_tool(req)
             decided_source = ans.source or "user"
         rules: list[str] = []
         if ans.allow and ans.remember and req.suggestion:
@@ -809,21 +834,12 @@ class StreamingToolExecutor:
             async for event in self._ask_user_permission(c, tool, args, key, reason=d.reason, source=d.source, scope=at):
                 yield event
         elif d.verdict == "deny":
-            if self.loop_guard is not None and d.source in ("classifier", "hook"):
+            if self.loop_guard is not None and d.source == "hook":
                 action = self.loop_guard.record_permission_denial(
                     c.name,
                     d.source,
                     is_interactive_lead=bool(self.is_lead and self.can_use_tool is not None),
                 )
-                if action.action == "escalate_ask":
-                    escalate_reason = (
-                        f"{action.notice}\n原分類器拒絕理由：{d.reason}" if d.reason else action.notice
-                    )
-                    async for event in self._ask_user_permission(
-                        c, tool, args, key, reason=escalate_reason, source="classifier_escalation", scope=at
-                    ):
-                        yield event
-                    return
                 if action.action == "stop":
                     c.decision = CallDecision("deny", d.source, d.reason)
                     c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
@@ -934,16 +950,17 @@ class StreamingToolExecutor:
         output_path = c.result.output_path
         if fb.updated_output is not None:
             if tool is not None and tool.is_mcp:
+                out_limit = effective_tool_output_limit(self.agent, tool.output_limit())
                 updated_path = ""
                 trace = getattr(self.session, "trace", None)
                 if trace is not None:
                     full = trace.tool_output(c.id, tool.name, fb.updated_output, agent=self.agent_name)
                     updated_path = _workdir_relative_path(full, self.agent.scope.workdir)
-                elif len(fb.updated_output) > tool.output_limit():
+                elif len(fb.updated_output) > out_limit:
                     spilled = spill_ephemeral_output(self.session, c.id, tool.name, fb.updated_output, agent=self.agent_name)
                     updated_path = spilled.as_posix() if spilled is not None else ""
                 output_path = updated_path
-                content = limit_output(fb.updated_output, tool.output_limit(), updated_path)
+                content = limit_output(fb.updated_output, out_limit, updated_path)
             elif warning := self.hooks.warn_ignored_output(c.name):
                 yield ev.Notice(text=warning)
         if c.hook_context:
@@ -977,23 +994,29 @@ class StreamingToolExecutor:
                 # 不用 asyncio.wait_for：3.11 的 wait_for 把工具包成另一個 task，外層被取消時等它做完卻丟掉結果，
                 # 吞掉取消、做完才回傳的工具（git merge）的實際結果就進不了對話。asyncio.timeout 在 3.11 到 3.14
                 # 都把取消直接丟進工具的協程，工具回傳的結果照樣拿得到。
-                async with asyncio.timeout(limit):
-                    res = await _call_tool(tool, args, tctx, on_thread=on_thread)
+                async with asyncio.timeout(limit) as to_ctx:
+                    with bind_tool_timeout(to_ctx):
+                        if tool.needs_user:
+                            async with pause_for_human_wait(self.agent):
+                                res = await _call_tool(tool, args, tctx, on_thread=on_thread)
+                        else:
+                            res = await _call_tool(tool, args, tctx, on_thread=on_thread)
             except TimeoutError:
                 res = ToolOutput(f"Error: {tool.name} did not finish within its time limit of {limit:g}s and was "
                                  "cancelled. Break the work into smaller steps, or run long commands in the background.",
                                  True)
+        out_limit = effective_tool_output_limit(self.agent, tool.output_limit())
         shown = ""
         trace = getattr(tctx.session, "trace", None)
         raw = res.content if res.untruncated is None else res.untruncated
         if trace is not None:
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _workdir_relative_path(full, tctx.workdir)
-        elif tctx.session is not None and len(raw) > tool.output_limit():
+        elif tctx.session is not None and len(raw) > out_limit:
             spilled = spill_ephemeral_output(tctx.session, tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             if spilled is not None:
                 shown = spilled.as_posix()
-        return replace(res, content=limit_output(res.content, tool.output_limit(), shown), output_path=shown,
+        return replace(res, content=limit_output(res.content, out_limit, shown), output_path=shown,
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 

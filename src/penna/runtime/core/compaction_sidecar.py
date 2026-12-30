@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -21,6 +23,8 @@ from penna.context.compact import (
     precompute_instruction,
     split_anchored_summary,
 )
+from penna.context.compact_clearing import tool_call_list
+from penna.context.compact_incremental import SIDECAR_COLD_SYSTEM_PROMPT
 from penna.context.precompute import (
     SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS,
     Sidecar,
@@ -251,6 +255,31 @@ def clear_reclamation_floor(cfg: CompactionConfig, window: int) -> int:
     return min(base_floor, max(1, cfg.clear_at // 3))
 
 
+def _progress_signature(messages: Sequence[Mapping[str, object]], start_idx: int) -> frozenset[str]:
+    """Extract `(tool_name, args_digest)` signatures for assistant tool calls in `messages[start_idx:]`."""
+    sigs: set[str] = set()
+    for msg in messages[max(0, start_idx):]:
+        if msg.get("role") != "assistant":
+            continue
+        for tc in tool_call_list(msg.get("tool_calls")):
+            raw_fn = tc.get("function")
+            fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, Mapping) else tc
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments", "")
+            if isinstance(raw_args, str):
+                args_text = raw_args
+            else:
+                try:
+                    args_text = json.dumps(raw_args, sort_keys=True, ensure_ascii=False)
+                except TypeError:
+                    args_text = str(raw_args)
+            digest = hashlib.sha256(args_text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+            sigs.add(f"{name}:{digest}")
+    return frozenset(sigs)
+
+
 def update_refill_thrash(
     tokens: object,
     *,
@@ -260,17 +289,46 @@ def update_refill_thrash(
     system: str,
     before: int,
     max_streak: int,
+    after: int | None = None,
+    window: int = 0,
 ) -> None:
-    """Track consecutive immediate post-summary context refills and set compaction_thrash_stop when tripped."""
+    """Track consecutive ineffective or zero-progress post-summary refills and set compaction_thrash_stop."""
     last_count = int(getattr(tokens, "last_summary_msg_count", 0))
     streak = int(getattr(tokens, "refill_thrash_streak", 0))
+    raw_prev: object = getattr(tokens, "last_summary_progress", ())
+    prev_sigs: frozenset[str] = (
+        frozenset(str(x) for x in raw_prev)
+        if isinstance(raw_prev, (frozenset, set, tuple, list))
+        else frozenset()
+    )
     if not forced:
-        if last_count > 0 and (len(originals) - last_count) <= 4:
+        ineffective = False
+        if after is not None and before > 0:
+            reduction_ratio = (before - after) / before
+            if reduction_ratio < 0.20 or (window > 0 and after >= int(window * 0.80)):
+                ineffective = True
+
+        zero_progress = False
+        if last_count > 0:
+            new_sigs = _progress_signature(originals, last_count)
+            if new_sigs:
+                zero_progress = new_sigs.issubset(prev_sigs)
+            elif after is None:
+                zero_progress = (len(originals) - last_count) <= 4
+            else:
+                zero_progress = len(originals) <= last_count
+            current_sigs = new_sigs
+        else:
+            current_sigs = _progress_signature(originals, 0)
+
+        if ineffective or zero_progress:
             streak += 1
         else:
             streak = 0
         setattr(tokens, "refill_thrash_streak", streak)
         setattr(tokens, "last_summary_msg_count", len(shortened))
+        if current_sigs:
+            setattr(tokens, "last_summary_progress", current_sigs)
         if streak >= max_streak:
             sys_tok = estimate_tokens([{"role": "system", "content": system}])
             tool_tok = estimate_tokens([dict(m) for m in originals if m.get("role") == "tool"])
@@ -279,15 +337,24 @@ def update_refill_thrash(
                 (("system_prompt", sys_tok), ("tool_results", tool_tok), ("messages", msg_tok)),
                 key=lambda kv: kv[1],
             )
+            if ineffective and zero_progress:
+                cause = "壓縮縮減幅度不足且無新進展（insufficient reduction & progress stalled）"
+            elif ineffective:
+                cause = "壓縮縮減幅度不足（insufficient reduction）"
+            else:
+                cause = "連續無新進展（progress stalled）"
             setattr(
                 tokens,
                 "compaction_thrash_stop",
-                f"連續 {streak} 次摘要壓縮後立即再次填滿上下文（refill thrash），"
+                f"連續 {streak} 次摘要壓縮觸發空轉保護（{cause}），"
                 f"最大佔用來源為 {biggest[0]}（約 {biggest[1]} tokens）；已停止以避免空轉。",
             )
     else:
         setattr(tokens, "refill_thrash_streak", 0)
         setattr(tokens, "last_summary_msg_count", len(shortened))
+        current_sigs = _progress_signature(originals, last_count if 0 < last_count < len(originals) else 0)
+        if current_sigs:
+            setattr(tokens, "last_summary_progress", current_sigs)
 
 
 def is_single_slot_llm_compaction_blocked(agent: Agent) -> bool:
@@ -432,17 +499,20 @@ def drain_sidecar_news(
                 view = session.model_messages()
             span_key = prefix_span_key(view, sys_hash)
             if breaker.record_failure(span_key, e.error):
+                cooldown = breaker.active_cooldown_remaining
+                failures = max(breaker.consecutive_failures, breaker.session_consecutive_failures)
                 session.log(
                     "sidecar_breaker_open",
                     agent=agent.scope.name,
-                    cooldown_turns=breaker.cooldown_turns,
+                    cooldown_turns=cooldown,
+                    consecutive_failures=failures,
                     error=redact(e.error),
                 )
                 out.append(
                     ev.Notice(
                         text=(
-                            f"背景摘要連續失敗 {breaker.consecutive_failures} 次，"
-                            f"暫停 {breaker.cooldown_turns} 回合並改由同步增量壓縮備援。"
+                            f"背景摘要連續失敗 {failures} 次，"
+                            f"暫停 {cooldown} 回合並改由同步增量壓縮備援。"
                         )
                     )
                 )
@@ -520,7 +590,7 @@ async def start_sidecar(
                 int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + eff_user_budget,
                 worker_window,
             )
-            overhead = estimate_tokens([main[0]]) + estimate_text(instruction)
+            overhead = estimate_tokens([{"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT}]) + estimate_text(instruction)
             available = min(
                 max(256, SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS - overhead),
                 worker_window - overhead - output_reserve,

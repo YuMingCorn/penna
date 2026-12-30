@@ -17,7 +17,6 @@ from rich.console import Console
 
 from penna.cli.banner import welcome
 from penna.context.session import Session
-from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.core.hooks import HookDispatcher, HookOrigin, HookSpec
 from penna.config.specs import CONFIG_SPECS
@@ -521,39 +520,33 @@ def test_auto_mode_accelerates_in_workspace_bash_only_under_hard_sandbox(tmp_pat
     assert "unsandboxed" in bash_tool.parameters["properties"]
     assert bash_tool.parameters["properties"]["unsandboxed"]["type"] == "boolean"
 
-    clf = _RecordingClassifier("deny", "should not run under hard sandbox")
     hard_status = SandboxStatus(
         tier=IsolationTier.HARD,
         backend=SandboxBackend.BWRAP,
         reason="bwrap active",
         network_isolated=True,
     )
-    engine = PermissionEngine(classifier=clf, sandbox_status=hard_status)
+    engine = PermissionEngine(sandbox_status=hard_status)
     scope = CheckScope("auto", ws)
 
-    # Ordinary in-workspace Bash bypasses PermissionClassifier under HARD isolation
+    # Ordinary in-workspace Bash is auto-allowed under HARD isolation
     d_fast = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "pytest tests/"}))
     assert d_fast.verdict == "allow"
     assert d_fast.source == "sandbox"
-    assert clf.calls == []
 
-    # Protected path (.env) still asks user directly and bypasses classifier
+    # Protected path (.env) still asks user directly
     d_env = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "cat .env"}))
     assert d_env.verdict == "ask"
     assert d_env.source == "default"
-    assert clf.calls == []
 
-    # Out-of-workspace path still escalates to classifier
+    # Out-of-workspace path asks deterministically
     outside = (tmp_path / "outside.txt").resolve()
     d_out = asyncio.run(engine.decide_async(scope, bash_tool, {"command": f'cat "{outside}"'}))
-    assert d_out.verdict == "deny"
-    assert d_out.source == "classifier"
-    assert len(clf.calls) == 1
+    assert d_out.verdict == "ask"
+    assert d_out.source == "auto"
 
-    # unsandboxed=True ALWAYS escalates explicitly as guard (never auto-accelerated or classified)
-    clf.calls.clear()
+    # unsandboxed=True ALWAYS escalates explicitly as guard (never auto-accelerated)
     allow_engine = PermissionEngine.from_strings(allow=["Bash(pytest:*)"])
-    allow_engine.classifier = clf
     allow_engine.sandbox_status = hard_status
     d_unsandboxed = asyncio.run(
         allow_engine.decide_async(scope, bash_tool, {"command": "pytest tests/", "unsandboxed": True})
@@ -561,21 +554,18 @@ def test_auto_mode_accelerates_in_workspace_bash_only_under_hard_sandbox(tmp_pat
     assert d_unsandboxed.verdict == "ask"
     assert d_unsandboxed.source == "guard"
     assert allow_engine.mode_default_ask(scope, bash_tool, {"command": "pytest tests/", "unsandboxed": True}, d_unsandboxed) is False
-    assert clf.calls == []
 
     # SOFT isolation (Windows native) NEVER relaxes permission checks
-    clf_soft = _RecordingClassifier("ask", "soft requires classifier")
     soft_status = SandboxStatus(
         tier=IsolationTier.SOFT,
         backend=SandboxBackend.WINDOWS_JOB,
         reason="soft only",
         network_isolated=False,
     )
-    soft_engine = PermissionEngine(classifier=clf_soft, sandbox_status=soft_status)
+    soft_engine = PermissionEngine(sandbox_status=soft_status)
     d_soft = asyncio.run(soft_engine.decide_async(scope, bash_tool, {"command": "pytest tests/"}))
     assert d_soft.verdict == "ask"
-    assert d_soft.source == "classifier"
-    assert len(clf_soft.calls) == 1
+    assert d_soft.source == "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -1355,14 +1345,12 @@ def test_mxc_detection_policy_argv_wrap_and_auto_mode(tmp_path: Path) -> None:
 
     # PermissionEngine auto-mode recognizes MXC as hard sandbox
     bash_tool = default_tools().get("Bash")
-    clf = _RecordingClassifier("deny", "should not run under mxc")
-    engine = PermissionEngine(classifier=clf, sandbox_status=mxc_explicit)
+    engine = PermissionEngine(sandbox_status=mxc_explicit)
     assert engine.is_hard_sandbox() is True
     scope = CheckScope("auto", ws)
     d_fast = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "pytest tests/"}))
     assert d_fast.verdict == "allow"
     assert d_fast.source == "sandbox"
-    assert clf.calls == []
     d_env = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "cat .env"}))
     assert d_env.verdict == "ask"
     d_unsandboxed = asyncio.run(

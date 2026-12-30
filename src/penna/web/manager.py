@@ -109,7 +109,6 @@ from penna.web.turns import (
     SessionTurnMixin,
     launch_turn,
     serialize_queued_turn,
-    sync_session_classifier,
 )
 
 __all__ = [
@@ -470,9 +469,6 @@ class SessionManager(SessionTurnMixin):
                     except (NoModelConfiguredError, KeyError):
                         pass
                     managed.cfg.llm_judges_enabled = cfg.llm_judges_enabled
-                    managed.cfg.classifier_timeout = cfg.classifier_timeout
-                    managed.cfg.classifier_two_stage = cfg.classifier_two_stage
-                    sync_session_classifier(managed.agent, pool, cfg)
             self.hub.broadcast("models_updated", {"nodes": pool.node_names()}, droppable=False)
             return pool
 
@@ -653,7 +649,6 @@ class SessionManager(SessionTurnMixin):
         attach_tasks(agent, TaskStore.for_workdir(workdir, session.id))
         attach_worktrees(agent, WorktreeManager(workdir))
         attach_plan_mode(agent)
-        sync_session_classifier(agent, pool, cfg)
 
         sid = session.id
         managed = ManagedSession(

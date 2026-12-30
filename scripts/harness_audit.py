@@ -2212,7 +2212,7 @@ def check_h10_startup_preload_serialization(root: Path) -> CheckResult:
 
 
 def check_h11_kv_and_single_slot_invariants(root: Path) -> CheckResult:
-    """H11: Enforce >=90% KV gate floor, local shared-KV dialect flags, and 1-slot zero-LLM compaction."""
+    """H11: Enforce >=90% KV gate floor, local shared-KV dialect flags, and 1-slot Cache-Safe Fork compaction (blocks Sidecar, sync pre_compact LLM, and cold auto summary)."""
     t0 = time.perf_counter()
     findings: list[AuditFinding] = []
 
@@ -2324,6 +2324,19 @@ def check_h11_kv_and_single_slot_invariants(root: Path) -> CheckResult:
                             f"{cls_name} must enforce is_single_slot_llm_compaction_blocked() so 1-slot never runs LLM compaction/summary.",
                         )
                     )
+            llm_node = class_nodes.get("LLMSummarizer")
+            if llm_node is None or not any(
+                isinstance(sub, ast.Name) and sub.id == "fork_only"
+                for sub in ast.walk(llm_node)
+            ):
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "src/penna/runtime/core/compaction.py",
+                        "LLMSummarizer must enforce fork_only=True for 1-slot auto compaction so cold non-prefix summary fallback is blocked.",
+                    )
+                )
             cc_node = fn_nodes.get("compact_context")
             if cc_node is None or not _calls_single_slot_guard(cc_node):
                 findings.append(
@@ -2342,7 +2355,7 @@ def check_h11_kv_and_single_slot_invariants(root: Path) -> CheckResult:
         "kv-and-single-slot-invariants",
         ok,
         dt,
-        "OK (KV>=90% gate, strata/local shared-KV dialects, and 1-slot zero-LLM compaction enforced)"
+        "OK (KV>=90% gate, strata/local shared-KV dialects, and 1-slot Cache-Safe Fork-only auto compaction enforced)"
         if ok
         else findings[0].message,
         tuple(findings),

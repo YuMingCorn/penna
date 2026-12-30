@@ -30,6 +30,7 @@ from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
     INDEX_LOCK_NAME,
     INDEX_NAME,
+    PENDING_EXTRACT_WAL_NAME,
     RESERVED_MEMORY_FILES,
     ConsolidationState,
     FileMemoryStore,
@@ -146,6 +147,7 @@ def test_reserved_memory_files_blocks_writes_deletes_and_excludes_from_topics(tm
         HASH_MANIFEST_NAME,
         CONSOLIDATION_LOCK_NAME,
         CONSOLIDATION_STATE_NAME,
+        PENDING_EXTRACT_WAL_NAME,
     })
 
     _write_topic(store, "real_topic.md", "Durable project decision.")

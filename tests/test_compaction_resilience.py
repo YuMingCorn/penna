@@ -29,9 +29,17 @@ from penna.context.precompute import (
 from penna.context.session import Session
 from penna.model.client import ModelHTTPError
 from penna.model.dialect import WindowFact
-from penna.model.pool import DispatchDecision
+from penna.model.endpoint import Endpoint
+from penna.model.pool import (
+    DispatchDecision,
+    ModelNodeConfig,
+    ModelPool,
+    RoleRouting,
+    evaluate_slot_memory_policy,
+)
 from penna.runtime.agent.agent import Agent
 from penna.runtime.core.compaction import (
+    MAX_IMMEDIATE_REFILL_THRASH,
     Tokens,
     _dispatch_summary,
     _execute_summary_call,
@@ -39,16 +47,16 @@ from penna.runtime.core.compaction import (
     _SummaryDispatch,
     _unchanged,
     compact_context,
+    compact_now,
 )
-from penna.runtime.core.compaction_sidecar import start_sidecar
+from penna.runtime.core.compaction_sidecar import start_sidecar, update_refill_thrash
 from penna.runtime.core.loop import (
     TurnRunner,
     _render_memories,
     _select_memories,
 )
 from penna.utils import events as ev
-
-from .agent_factory import make_agent
+from tests.agent_factory import make_agent
 
 _NINE_SECTION_REPLY = "\n\n".join([
     "## 1. Primary Request and Intent\nFix compaction bugs.",
@@ -698,3 +706,157 @@ def test_render_memories_all_path_only_never_falls_back_to_readable(
     assert block
     assert '<memory scope="project"' not in block
     assert rendered == []
+
+
+# --------------------------------------------------------------------------------------------------
+# 8. Issue #74: Single-slot manual /compact via compact_now()
+# --------------------------------------------------------------------------------------------------
+
+
+def test_single_slot_compact_now_succeeds_while_threshold_stays_zero_llm(tmp_path: Path) -> None:
+    class _SingleSlotModel(_ScriptedModel):
+        def __init__(self, replies: list[str | BaseException], *, window_tokens: int = 8192) -> None:
+            super().__init__(replies, window_tokens=window_tokens)
+            self.endpoint = Endpoint()
+            self.endpoint.detected_dialect = "llamacpp"
+            self.endpoint.semaphore.set_limit(1)
+            self.endpoint.subagent_semaphore.set_limit(1)
+            self.endpoint.background_subagent_semaphore.set_limit(1)
+
+        def derived_concurrency(self) -> int:
+            return 1
+
+    model = _SingleSlotModel(["Concise single-slot summary."], window_tokens=8192)
+    pool = ModelPool(
+        {"lead": ModelNodeConfig(name="lead", base_url=model.base_url, model="m1", engine="llamacpp", max_concurrency=1)},
+        RoleRouting(lead="lead"),
+        instances={"lead": model},
+    )
+    assert evaluate_slot_memory_policy(pool).disabled_llm_compaction is True
+
+    cfg = CompactionConfig.for_window(8192, strategy="sync")
+    session = _make_session_with_turns(tmp_path / "s1", 8, "context payload " * 120)
+    agent = make_agent(tmp_path / "s1", model=pool.for_role("lead"), model_pool=pool, session=session, compaction=cfg)
+    orig_msgs = list(session.messages)
+
+    # Threshold auto-compaction on 1-slot uses Cache-Safe Fork only (0 cold fallback LLM calls when fork is skipped)
+    auto_events = _collect_events(compact_context(agent, Tokens(), "continue"))
+    assert model.calls == 0
+    assert agent.scope.session.messages == orig_msgs
+    assert all("Cache-Safe Fork" in e.detail for e in auto_events if isinstance(e, ev.CompactionDone))
+
+    # Explicit user-initiated compact_now(agent) runs synchronous LLM summary and shrinks context
+    manual_events = _collect_events(compact_now(agent))
+    assert model.calls == 1
+    assert agent.sidecar is None
+    done = [e for e in manual_events if isinstance(e, ev.CompactionDone)]
+    assert len(done) == 1
+    assert done[0].tokens_after < done[0].tokens_before
+    assert agent.scope.session.messages != orig_msgs
+
+
+# --------------------------------------------------------------------------------------------------
+# 9. Issue #77 part 1: Small-window update_refill_thrash
+# --------------------------------------------------------------------------------------------------
+
+
+def _assistant_tool_call(call_id: str, name: str, args_json: str) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": args_json}},
+        ],
+    }
+
+
+def test_update_refill_thrash_productive_small_window_never_false_aborts() -> None:
+    tokens = Tokens()
+    shortened: list[dict[str, object]] = [
+        {"role": "user", "content": "<conversation-summary>\nstate\n</conversation-summary>"},
+        {"role": "user", "content": "recent"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    for turn in range(5):
+        # Simulate 2-3 novel tool calls per cycle (4-6 messages added on top of prior shortened list)
+        new_msgs: list[dict[str, object]] = []
+        for step in range(2):
+            cid = f"c_{turn}_{step}"
+            new_msgs.append(_assistant_tool_call(cid, "Read", f'{{"file_path": "mod_{turn}_{step}.py"}}'))
+            new_msgs.append({"role": "tool", "tool_call_id": cid, "content": f"contents {turn}-{step}"})
+        originals = [*shortened, *new_msgs]
+        update_refill_thrash(
+            tokens,
+            forced=False,
+            originals=originals,
+            shortened=shortened,
+            system="You are Penna.",
+            before=12500,
+            max_streak=MAX_IMMEDIATE_REFILL_THRASH,
+            after=4200,
+            window=12000,
+        )
+        assert tokens.refill_thrash_streak == 0
+        assert tokens.compaction_thrash_stop is None
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "window"),
+    [
+        (12000, 10500, 12000),  # <20% reduction (12.5%)
+        (13000, 9800, 12000),   # >=80% of 12k window (9800 >= 9600) even though >20% reduction
+    ],
+)
+def test_update_refill_thrash_trips_on_ineffective_reduction(before: int, after: int, window: int) -> None:
+    tokens = Tokens()
+    shortened: list[dict[str, object]] = [
+        {"role": "user", "content": "<conversation-summary>\nstate\n</conversation-summary>"},
+    ]
+    for turn in range(3):
+        cid = f"c_{turn}"
+        originals = [
+            *shortened,
+            _assistant_tool_call(cid, "Read", f'{{"file_path": "file_{turn}.py"}}'),
+            {"role": "tool", "tool_call_id": cid, "content": "big output"},
+        ]
+        update_refill_thrash(
+            tokens,
+            forced=False,
+            originals=originals,
+            shortened=shortened,
+            system="You are Penna.",
+            before=before,
+            max_streak=MAX_IMMEDIATE_REFILL_THRASH,
+            after=after,
+            window=window,
+        )
+    assert tokens.refill_thrash_streak == 3
+    assert tokens.compaction_thrash_stop is not None
+    assert "insufficient reduction" in tokens.compaction_thrash_stop
+
+
+def test_update_refill_thrash_trips_on_zero_progress_even_with_large_shrink() -> None:
+    tokens = Tokens()
+    shortened: list[dict[str, object]] = [
+        {"role": "user", "content": "<conversation-summary>\nstate\n</conversation-summary>"},
+    ]
+    repeated_call = _assistant_tool_call("c_loop", "Read", '{"file_path": "same.py"}')
+    repeated_res: dict[str, object] = {"role": "tool", "tool_call_id": "c_loop", "content": "same contents"}
+
+    # Initial baseline compaction + 3 consecutive zero-progress cycles repeating the exact same call
+    for _ in range(4):
+        originals = [*shortened, repeated_call, repeated_res]
+        update_refill_thrash(
+            tokens,
+            forced=False,
+            originals=originals,
+            shortened=shortened,
+            system="You are Penna.",
+            before=12500,
+            max_streak=MAX_IMMEDIATE_REFILL_THRASH,
+            after=4200,
+            window=12000,
+        )
+    assert tokens.refill_thrash_streak == 3
+    assert tokens.compaction_thrash_stop is not None
+    assert "progress stalled" in tokens.compaction_thrash_stop

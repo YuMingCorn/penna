@@ -21,8 +21,9 @@ from penna.model.tiers import normalize_tier, parse_tier_hint
 WORKLOAD_ROLES: dict[str, str] = {
     "subagent": "subagent",
     "summary": "compact",
-    "classifier": "classifier",
-    "memory": "",
+    "memory": "memory",
+    "hook": "",
+    "loop_judge": "",
     "btw": "",
 }
 
@@ -36,7 +37,8 @@ SINGLE_SLOT_MEMORY_WARNING = (
 SHARED_KV_MEMORY_WARNING = (
     "共用本機槽位端點（llamacpp/ollama/lmstudio）：auto 召回改用零槽位 keyword 比對，"
     "並暫停回合中批次萃取（turn_batch）以保護主對話 KV Cache；"
-    "壓縮前（pre_compact）與正常離開（/exit）萃取仍維持啟用。新增獨立 tier2 或輔助節點即可恢復完整 LLM 召回。"
+    "壓縮前（pre_compact）萃取會改為寫入磁碟 WAL 延後至正常離開（/exit）處理，不會同步呼叫主模型。"
+    "新增獨立 tier2 或輔助節點（memory 角色）即可恢復完整即時 LLM 召回與萃取。"
 )
 
 
@@ -95,7 +97,7 @@ def _has_auxiliary_recall_route(pool: object) -> bool:
         return False
     preview = getattr(pool, "preview_auxiliary", None)
     if callable(preview):
-        return preview("classifier", deferrable=True, background=True) is not None
+        return preview("memory", deferrable=True, background=True) is not None
     return True
 
 
@@ -134,9 +136,9 @@ def evaluate_slot_memory_policy(
     """Evaluate single-slot and shared-KV local endpoint safeguards from `pool.total_slots()` (0 means unconfigured)."""
     total = int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
     limited = 0 < total <= 1
-    shared_kv_recall = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "classifier")
-    shared_kv_extract = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "memory")
-    shared_kv_protected = (not limited) and (shared_kv_recall or shared_kv_extract)
+    shared_kv_recall = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "memory")
+    shared_kv_extract = shared_kv_recall
+    shared_kv_protected = shared_kv_recall
     raw_recall = memory_recall if memory_recall is not None else ("auto" if memory_select else "index_only")
     resolved_recall: Literal["index_only", "keyword", "llm"]
     if raw_recall == "index_only":

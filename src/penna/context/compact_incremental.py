@@ -65,6 +65,11 @@ _SYNC_HEADER_BOILERPLATE_STARTS = (
 
 
 _NO_TOOL_NOTE = "This request lists the same tools as the conversation only so the server can reuse its cache; call no tool."
+SIDECAR_COLD_SYSTEM_PROMPT = (
+    "You are a read-only conversation summarizer producing structured handoff notes from the provided transcript. "
+    "You have zero tools available: never emit tool calls, function calls, or XML tool markup. "
+    "Output only the requested structured summary."
+)
 
 
 def summary_instruction(extra_instructions: str = "", kept_note: str = "") -> str:
@@ -201,12 +206,42 @@ def parse_overflow_context_limit(exc: BaseException) -> int | None:
     return None
 
 
+_INLINE_CODE_SPAN_RX = re.compile(r"(?<!`)`(?!`)[^`\n]*`(?!`)")
+_RAW_TOOL_CALL_PAIR_RX = re.compile(r"<tool_call\b[^>]*>.*?</tool_call\s*>", re.S | re.I)
+_RAW_TOOL_CALL_FUNC_RX = re.compile(r"<tool_call\b[^>]*>\s*<function\s*=", re.I)
+_RAW_FUNCTION_TAG_RX = re.compile(r"<function\s*=\s*[A-Za-z_][A-Za-z0-9_.-]*\s*>", re.I)
+NO_TOOL_RETRY_REMINDER = (
+    "\n\nIMPORTANT: Do NOT call any tools and do NOT emit raw <tool_call>, "
+    "<function=...>, or [TOOL_CALLS] markup. Output ONLY the plain-text summary."
+)
+
+
+def contains_raw_tool_call_markup(text: str) -> bool:
+    """Return True when plain assistant text leaks unquoted raw tool-call markup."""
+    if not text:
+        return False
+    cleaned = _INLINE_CODE_SPAN_RX.sub("", text)
+    stripped = cleaned.lstrip()
+    if stripped.startswith(("<tool_call", "<|tool_call", "[TOOL_CALLS]")):
+        return True
+    if "<|tool_call|>" in cleaned or "[TOOL_CALLS]" in cleaned:
+        return True
+    return bool(
+        _RAW_TOOL_CALL_PAIR_RX.search(cleaned)
+        or _RAW_TOOL_CALL_FUNC_RX.search(cleaned)
+        or _RAW_FUNCTION_TAG_RX.search(cleaned)
+    )
+
+
 __all__ = [
     "FOCUS_HINT_SLOT",
     "INCREMENTAL_SUMMARY_PROMPT",
+    "NO_TOOL_RETRY_REMINDER",
     "OVERFLOW_MARKERS",
+    "SIDECAR_COLD_SYSTEM_PROMPT",
     "SUMMARY_PROMPT",
     "clamp_summary_budget",
+    "contains_raw_tool_call_markup",
     "incremental_summary_instruction",
     "is_context_overflow",
     "kept_tail_note",

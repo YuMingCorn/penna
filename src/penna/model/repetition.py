@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from penna.utils.events import CHANNELS, Channel, RepetitionAlert
 from penna.utils.stream_flags import NO_RUNAWAY_CAP
+
+DEFAULT_MAX_CHANNEL_CHARS = 32_000
+DEFAULT_THINKING_EFFORT_MAX_CHARS = 96_000
+THINKING_EFFORT_MAX_CHARS: dict[str, int] = {
+    "none": 32_000,
+    "minimal": 32_000,
+    "low": 48_000,
+    "medium": 96_000,
+    "high": 160_000,
+    "xhigh": 256_000,
+    "max": 256_000,
+}
 
 _MIN_DISTINCT_CHARS = 5
 _MIN_LINE_CHARS = 8
@@ -21,7 +33,35 @@ class RepetitionConfig:
     min_pattern_chars: int = 24
     max_repeats: int = 4
     max_line_repeats: int = 6
-    max_channel_chars: int = 32000
+    max_channel_chars: int = DEFAULT_MAX_CHANNEL_CHARS
+    thinking_max_chars: int | None = None
+
+    def limit_for_channel(self, channel: str) -> int:
+        if channel == "thinking" and self.thinking_max_chars is not None:
+            return self.thinking_max_chars
+        return self.max_channel_chars
+
+    def for_request(
+        self,
+        *,
+        effort: str | None = None,
+        max_tokens: int | None = None,
+        window_tokens: int | None = None,
+    ) -> RepetitionConfig:
+        """Return a per-request config with thinking runaway cap scaled by reasoning effort."""
+        if (
+            self.max_channel_chars <= 0
+            or self.thinking_max_chars is not None
+            or self.max_channel_chars != DEFAULT_MAX_CHANNEL_CHARS
+        ):
+            return self
+        key = (effort or "").strip().lower()
+        cap = THINKING_EFFORT_MAX_CHARS.get(key, DEFAULT_THINKING_EFFORT_MAX_CHARS)
+        if max_tokens is not None and max_tokens > 0:
+            cap = min(cap, max(self.max_channel_chars, max_tokens * 4))
+        if window_tokens is not None and window_tokens > 0:
+            cap = min(cap, max(self.max_channel_chars, window_tokens * 4))
+        return replace(self, thinking_max_chars=cap)
 
 
 @dataclass
@@ -72,22 +112,14 @@ class RepetitionDetector:
                 alert = self._check_phrase(channel, state)
                 if alert is not None:
                     return alert
-            limit = self.config.max_channel_chars
-            if not self._no_runaway_cap and limit > 0 and state.total_chars > limit:
-                return RepetitionAlert(
-                    channel=channel,
-                    pattern=state.tail[-_RUNAWAY_SAMPLE_CHARS:],
-                    repeat_count=0,
-                    reason=f"runaway: {state.total_chars} chars > {limit}",
-                )
-            return None
+            return self._check_runaway(channel, state)
 
         return (self._check_lines(channel, state, delta)
                 or self._check_phrase(channel, state)
                 or self._check_runaway(channel, state))
 
     def _check_runaway(self, channel: Channel, state: _ChannelState) -> RepetitionAlert | None:
-        limit = self.config.max_channel_chars
+        limit = self.config.limit_for_channel(channel)
         if (not self._no_runaway_cap and channel not in _CHANNELS_EXEMPT_FROM_RUNAWAY_CAP and limit > 0 and state.total_chars > limit):
             return RepetitionAlert(channel=channel, pattern=state.tail[-_RUNAWAY_SAMPLE_CHARS:],
                                    repeat_count=0,

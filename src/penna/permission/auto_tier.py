@@ -6,7 +6,6 @@ import fnmatch
 import itertools
 import posixpath
 import re
-import sys
 from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -36,15 +35,11 @@ from penna.permission.bash_views import (
     file_deny_views_tuple,
     fragment_tokenizations,
 )
-from penna.permission.read_filters import canonical_target, relative_posix_str
+from penna.permission.read_filters import relative_posix_str
 from penna.permission.rule_match import (
     GLOB_CHARS,
-    READ_PROBE,
     CheckScope,
     has_write_target,
-    inside_scope,
-    read_source,
-    tool_expects_path,
 )
 from penna.permission.trust import TRUST_FILE_NAME
 from penna.tools.base import Tool
@@ -580,50 +575,3 @@ def bypass_still_asks(
             ):
                 return f"Bash 指令刪改關鍵路徑 {path}"
     return None
-
-
-def classifier_facts_fields(
-    at: CheckScope,
-    tool: Tool,
-    args: Mapping[str, object],
-    workspace_root: Path | None,
-) -> tuple[str, str, str, bool | None, str]:
-    """Compute (os_name, cwd, workspace_root, inside_workspace, tool_kind) for ClassifierFacts."""
-    if at.remote_workdir is not None:
-        cwd_str = normalize_remote_posix("/", at.remote_workdir)
-        ws_root = (
-            normalize_remote_posix("/", at.remote_repo_root)
-            if at.remote_repo_root is not None
-            else cwd_str
-        )
-        remote_inside: bool | None
-        if tool.kind == "read" or has_write_target(at, tool, args):
-            remote_target = at.remote_target(tool, args)
-            if remote_target is None:
-                remote_inside = False if tool_expects_path(tool, args) else None
-            else:
-                remote_inside = remote_is_relative_to(remote_target, cwd_str)
-                if tool.kind == "edit" and (source := read_source(tool, args)) is not None:
-                    remote_inside = remote_inside and inside_scope(at, READ_PROBE, source)
-        elif tool.kind == "bash":
-            remote_inside = not bool(at.bash_outside(str(args.get("command", ""))))
-        else:
-            remote_inside = None
-        return (at.remote_platform or "linux", cwd_str, ws_root, remote_inside, tool.kind)
-
-    cwd = at.resolved(at.workdir)
-    ws_path = cwd if workspace_root is None else workspace_root
-    inside_workspace: bool | None
-    if tool.kind == "read" or has_write_target(at, tool, args):
-        target = at.target(tool, args)
-        if target is None:
-            inside_workspace = None
-        else:
-            inside_workspace = target.is_relative_to(canonical_target(cwd))
-            if tool.kind == "edit" and (source := read_source(tool, args)) is not None:
-                inside_workspace = inside_workspace and inside_scope(at, READ_PROBE, source)
-    elif tool.kind == "bash":
-        inside_workspace = not bool(at.bash_outside(str(args.get("command", ""))))
-    else:
-        inside_workspace = None
-    return (sys.platform, str(cwd), str(ws_path), inside_workspace, tool.kind)

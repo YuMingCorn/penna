@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -35,8 +36,9 @@ if TYPE_CHECKING:
     from penna.context.config import Config
     from penna.context.settings import Settings
 
-VALID_ROLES = ("lead", "subagent", "classifier", "compact")
+VALID_ROLES = ("lead", "subagent", "compact", "memory")
 _ENDPOINT_FIELDS = ("base_url", "model", "api_key")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -93,18 +95,18 @@ class RoleRouting:
 
     lead: str = ""
     subagent: str = ""
-    classifier: str = ""
     compact: str = ""
+    memory: str = ""
 
     def get(self, role: str) -> str:
         if role == "lead":
             return self.lead
         if role == "subagent":
             return self.subagent
-        if role == "classifier":
-            return self.classifier
         if role == "compact":
             return self.compact
+        if role == "memory":
+            return self.memory
         return ""
 
     def set(self, role: str, node_name: str) -> None:
@@ -113,12 +115,26 @@ class RoleRouting:
             self.lead = value
         elif role == "subagent":
             self.subagent = value
-        elif role == "classifier":
-            self.classifier = value
         elif role == "compact":
             self.compact = value
+        elif role == "memory":
+            self.memory = value
         else:
             raise ValueError(f"Unknown role {role!r}; valid: {', '.join(VALID_ROLES)}")
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object] | None) -> RoleRouting:
+        """Build a RoleRouting from a settings mapping, ignoring deprecated `classifier` with a warning."""
+        if not isinstance(raw, Mapping):
+            return cls()
+        if "classifier" in raw and str(raw.get("classifier") or "").strip():
+            logger.warning("models.routing.classifier 已廢棄，已忽略")
+        return cls(
+            lead=str(raw.get("lead") or "").strip(),
+            subagent=str(raw.get("subagent") or "").strip(),
+            compact=str(raw.get("compact") or "").strip(),
+            memory=str(raw.get("memory") or "").strip(),
+        )
 
     def to_dict(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -577,13 +593,8 @@ def compute_reload_routing(
 ) -> tuple[RoleRouting, list[str]]:
     """Compute normalized `(routing, fallback_order)` for a candidate node mapping."""
     raw_routing_obj = getattr(settings, "routing", None)
-    raw_routing: Mapping[str, object] = raw_routing_obj if isinstance(raw_routing_obj, Mapping) else {}
-    new_routing = RoleRouting(
-        lead=str(raw_routing.get("lead") or "").strip(),
-        subagent=str(raw_routing.get("subagent") or "").strip(),
-        classifier=str(raw_routing.get("classifier") or "").strip(),
-        compact=str(raw_routing.get("compact") or "").strip(),
-    )
+    raw_routing: Mapping[str, object] | None = raw_routing_obj if isinstance(raw_routing_obj, Mapping) else None
+    new_routing = RoleRouting.from_mapping(raw_routing)
     if target_nodes and new_routing.lead not in target_nodes:
         new_routing.lead = next(iter(target_nodes))
     elif not target_nodes:

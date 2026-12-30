@@ -53,9 +53,11 @@ from penna.context.compact_clearing import (
 from penna.context.compact_incremental import (
     FOCUS_HINT_SLOT,
     INCREMENTAL_SUMMARY_PROMPT,
+    NO_TOOL_RETRY_REMINDER,
     OVERFLOW_MARKERS,
     SUMMARY_PROMPT,
     clamp_summary_budget,
+    contains_raw_tool_call_markup,
     incremental_summary_instruction,
     is_context_overflow,
     kept_tail_note,
@@ -112,54 +114,38 @@ class SummarySection:
 
 SUMMARY_SECTIONS: tuple[SummarySection, ...] = (
     SummarySection(1, "Primary Request and Intent",
-                   "The user's explicit requests and intent, in their own words where the wording matters. "
-                   "Include the constraints and preferences they stated."),
-    SummarySection(2, "Key Technical Concepts",
-                   "The technologies, frameworks, APIs and design decisions that matter for continuing."),
+                   "The user's explicit requests and intent, in their own words where the wording matters. Include the constraints and preferences they stated."),
+    SummarySection(2, "Key Technical Concepts", "The technologies, frameworks, APIs and design decisions that matter for continuing."),
     SummarySection(3, "Files and Code Sections",
-                   "Every file read, created or changed: full path, why it matters, and its **current final state** "
-                   "(key behavior, interfaces, invariants). Do NOT list superseded intermediate edit-by-edit history. "
-                   "Keep file paths, function signatures and the short code excerpts that are needed to continue."),
+                   "Every file read, created or changed: full path, why it matters, and its **current final state** (key behavior, interfaces, invariants). "
+                   "Do NOT list superseded intermediate edit-by-edit history. Keep file paths, function signatures and the short code excerpts that are needed to continue."),
     SummarySection(4, "Errors and fixes",
-                   "Each error met (exact message) and how it was fixed or why it is still open, including any "
-                   "feedback the user gave about a fix."),
+                   "Each error met (exact message) and how it was fixed or why it is still open, including any feedback the user gave about a fix."),
     SummarySection(5, "Problem Solving",
-                   "Problems solved and troubleshooting still in progress. List the commands and searches run with "
-                   "their important results. DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED."),
+                   "Problems solved and troubleshooting still in progress. List the commands and searches run with their important results. DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED."),
     SummarySection(6, "All user messages",
-                   "Every user message, word for word, in order. Write each one inside its own "
-                   f"<{USER_MESSAGE_TAG}> ... </{USER_MESSAGE_TAG}> element. Copy every message in full, including "
-                   "safety rules and operating limits, and add no comment, ranking or paraphrase."),
-    SummarySection(7, "Pending Tasks",
-                   "The tasks the user asked for that are not finished yet."),
-    SummarySection(8, "Work Completed",
-                   "What is finished, with the evidence (tests that passed, commands that succeeded)."),
-    SummarySection(9, "Context for Continuing Work",
-                   "The exact next step, taken from the latest user request, and anything else needed to continue "
-                   "from where the work stopped."),
+                   f"Every user message, word for word, in order. Write each one inside its own <{USER_MESSAGE_TAG}> ... </{USER_MESSAGE_TAG}> element. "
+                   "Copy every message in full, including safety rules and operating limits, and add no comment, ranking or paraphrase."),
+    SummarySection(7, "Pending Tasks", "The tasks the user asked for that are not finished yet."),
+    SummarySection(8, "Work Completed", "What is finished, with the evidence (tests that passed, commands that succeeded)."),
+    SummarySection(9, "Context for Continuing Work", "The exact next step, taken from the latest user request, and anything else needed to continue from where the work stopped."),
 )
 
 # Which sections each parallel request writes (Q8). "full" is the single request used below the shard threshold
 # and by the synchronous fallback of the precompute strategy.
 SHARD_SECTIONS: dict[str, tuple[int, ...]] = {"A": (1, 2, 7, 8, 9), "B": (3, 4, 5), "C": (6,), "full": tuple(range(1, 10))}
 
-NOT_A_USER_MESSAGE_RULE = (
-    "This compaction instruction was issued by the system. It is not a user message, not a pending task and not a next "
-    "step: do not quote it, list it or act on it.")
+NOT_A_USER_MESSAGE_RULE = "This compaction instruction was issued by the system. It is not a user message, not a pending task and not a next step: do not quote it, list it or act on it."
 
 # Q20: what Shard C (and section 6 of the single request) must not copy as a "user message".
 USER_MESSAGE_EXCLUSIONS = (
-    "These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts "
-    f"with <conversation-summary>, up to and including the line {RECOVERY_HEADER_END}; text after that line in the "
-    "same message is the user's own), system reminders (<system-reminder>), hook feedback (<stop-hook-feedback>, "
-    "<completion-gate-feedback>), background notices (<background-job-done>, <background-task-done>, <monitor-event>, "
-    "<session-recovered>), loop warnings (<loop-guard-warning>, <repetition-warning>), <selected-memories> and "
-    "<rehydrated-files> blocks, skill bodies loaded by the /skill command (<skill name=...>), and tool results. Keep "
-    "the user's typed text and the text inside <user-steering>.")
+    "These are not user messages; leave them out: the Recovery Header of an earlier compaction (a message that starts with <conversation-summary>, up to and including the line "
+    f"{RECOVERY_HEADER_END}; text after that line in the same message is the user's own), system reminders (<system-reminder>), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), "
+    "background notices (<background-job-done>, <background-task-done>, <monitor-event>, <session-recovered>), loop warnings (<loop-guard-warning>, <repetition-warning>), <selected-memories> and "
+    "<rehydrated-files> blocks, skill bodies loaded by the /skill command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>."
+)
 
-_CARRY_FORWARD_RULE = (
-    "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 "
-    "forward. In section 6, write only the user messages that come after that header.")
+_CARRY_FORWARD_RULE = "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 forward. In section 6, write only the user messages that come after that header."
 
 
 def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, local: bool = False,
@@ -549,7 +535,10 @@ async def _read_stream(stream: AsyncIterator[ev.Event], on_usage: Callable[[int,
                 cut = _cut_reason(e.finish_reason)
             elif isinstance(e, ev.Usage) and on_usage is not None:
                 on_usage(e.prompt_tokens, e.completion_tokens, e.cached_tokens)
-    return StreamReply("".join(parts).strip(), called, cut)
+    text = "".join(parts).strip()
+    if not called and contains_raw_tool_call_markup(text):
+        called = True
+    return StreamReply(text, called, cut)
 
 
 def _open_summary_stream(
@@ -573,6 +562,8 @@ async def summarize(model: "ModelClient", system_prompt: str, messages: list[dic
     reply = await _read_stream(_open_summary_stream(model, req, [], sampling), record)
     if reply.cut:
         raise SummaryCut(f"摘要被截斷：{reply.cut}")
+    if reply.called:
+        raise RuntimeError("模型在摘要回覆中誤輸出工具呼叫")
     if not reply.text:
         raise RuntimeError("模型回傳空白摘要")
     return reply.text
@@ -580,11 +571,19 @@ async def summarize(model: "ModelClient", system_prompt: str, messages: list[dic
 
 async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                                    instruction: str, on_usage: Callable[[int, int, int], None] | None = None,
-                                   *, sampling: object | None = None) -> str | None:
+                                   *, sampling: object | None = None,
+                                   retry_on_tool_call: bool = False) -> str | None:
     """摘要請求 = 主對話下一次會送的請求（含系統提示）加一段摘要指示，工具清單也一樣：伺服器的前綴快取整段都吃得到。
     最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫、空白，或回覆被截斷
     （重複迴圈保護中止、長度上限）就回傳 None，由呼叫端退回冷請求。"""
     reply = await _read_stream(_open_summary_stream(model, _with_instruction(main_messages, instruction), tools, sampling), on_usage)
+    if reply.cut:
+        return None
+    if reply.called and retry_on_tool_call:
+        retry_inst = instruction + NO_TOOL_RETRY_REMINDER
+        reply = await _read_stream(
+            _open_summary_stream(model, _with_instruction(main_messages, retry_inst), tools, sampling), on_usage,
+        )
     return None if reply.called or reply.cut or not reply.text else reply.text
 
 

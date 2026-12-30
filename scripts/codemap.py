@@ -230,7 +230,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Turn Execution Loop, Streaming Tools & Budgets",
         "TurnRunner state machine, query() SDK stream, prefix-gated read early-launch, serialized writes, RunLimits & UsageTracker",
-        ("runtime/core/loop.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
+        ("runtime/core/loop.py", "runtime/core/turn_lease.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
     ),
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",
@@ -274,6 +274,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Tool-output clearing with Context Pointers, background sharded Sidecar summary, LLM summarizer, read-only /recap",
         (
             "runtime/core/compaction.py",
+            "runtime/core/compaction_fork.py",
             "runtime/core/compaction_sidecar.py",
             "context/compact.py",
             "context/compact_clearing.py",
@@ -294,6 +295,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "context/memory/manifest.py",
             "context/memory/recall.py",
             "context/memory/extract.py",
+            "context/memory/wal.py",
             "context/memory/budgets.py",
             "context/plugins/discovery.py",
             "context/plugins/loader.py",
@@ -317,7 +319,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     ),
     Capability(
         "Multi-Node ModelPool, Failover & Dialect Negotiation",
-        "Role routing (lead/subagent/classifier/compact), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities",
+        "Role routing (lead/subagent/compact/memory), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities",
         (
             "model/pool.py",
             "model/breaker.py",
@@ -325,6 +327,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/dispatch.py",
             "model/tiers.py",
             "model/endpoint.py",
+            "model/scheduler.py",
             "model/dialect.py",
             "model/capabilities.py",
             "model/pricing.py",
@@ -334,7 +337,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     ),
     Capability(
         "LLM Clients, Cloud Providers & Output Guardrails",
-        "OpenAI SSE client, native Anthropic/Gemini/Codex providers, OutputSchema structured JSON, RepetitionDetector, ThinkSplitter, PermissionClassifier",
+        "OpenAI SSE client, native Anthropic/Gemini/Codex providers, OutputSchema structured JSON, RepetitionDetector, ThinkSplitter",
         (
             "model/client.py",
             "model/providers/__init__.py",
@@ -346,7 +349,6 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/json_repair.py",
             "model/repetition.py",
             "model/thinking.py",
-            "model/classifier.py",
         ),
     ),
     Capability(
@@ -370,6 +372,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "permission/rule_match.py",
             "permission/auto_tier.py",
             "permission/read_filters.py",
+            "permission/bash_ast.py",
             "permission/bash_lex.py",
             "permission/bash_policy.py",
             "permission/trust.py",

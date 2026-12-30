@@ -17,7 +17,7 @@ from penna.cli.render.tools import (
     tool_style,
 )
 from penna.config.defaults import int_constant
-from penna.context.memory.extract import (
+from penna.context.memory.wal import (
     EXTERNAL_TAINT_TOOLS,
     has_external_context_taint,
 )

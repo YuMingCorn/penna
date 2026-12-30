@@ -272,5 +272,4 @@ def test_prove_loop_guard_compaction_thrashing_exhaustive() -> None:
         guard.reset_progress_on_steering()
         assert guard._consecutive_compactions_without_progress == 0
         assert guard._consecutive_intercepts == 0
-        assert guard.consecutive_classifier_denials == 0
         assert guard.consecutive_format_errors == 0

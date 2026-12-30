@@ -18,13 +18,8 @@ from penna.cli.commands.registry import App
 from penna.cli.render import Renderer
 from penna.context.config import Config
 from penna.context.session import Session
-from penna.model.classifier import PermissionClassifier
 from penna.model.client import ModelHTTPError
-from penna.permission.engine import (
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-    MODE_LABELS,
-)
+from penna.permission.engine import MODE_LABELS
 from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
 from penna.utils import events as ev
 from tests.fake import FakeModel
@@ -199,74 +194,26 @@ def _drain(buf: StringIO) -> str:
     return text
 
 
-def test_cmd_mode_auto_and_permissions_surface_disabled_judges_reason(tmp_path: Path) -> None:
+def test_cmd_mode_auto_and_permissions_deterministic_no_classifier_warning(tmp_path: Path) -> None:
     app, buf = _make_mode_app(tmp_path, mode="default", llm_judges_enabled=False)
-    perms = app.agent.services.permissions
-    perms.classifier = None
-    perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
 
     asyncio.run(workspace_cmd.cmd_mode(app, "auto"))
     out_switch = _drain(buf)
     assert "權限模式：auto" in out_switch
-    assert CLASSIFIER_DISABLED_JUDGES_REASON in out_switch
-    assert "⚠" in out_switch
+    assert "⚠" not in out_switch
 
-    # Read-only /mode status while already in auto also surfaces the fallback notice.
     asyncio.run(workspace_cmd.cmd_mode(app, ""))
     out_status = _drain(buf)
     assert "目前權限模式：auto" in out_status
-    assert CLASSIFIER_DISABLED_JUDGES_REASON in out_status
+    assert "⚠" not in out_status
 
     workspace_cmd.cmd_permissions(app, "")
     out_perm = _drain(buf)
     assert MODE_LABELS["auto"] in out_perm
-    assert CLASSIFIER_DISABLED_JUDGES_REASON in out_perm
+    assert "⚠" not in out_perm
 
-    # Even if sync_agent_models has not populated classifier_disabled_reason yet, /mode auto and /permissions still warn.
-    perms.classifier_disabled_reason = ""
-    asyncio.run(workspace_cmd.cmd_mode(app, "auto"))
-    assert CLASSIFIER_DISABLED_JUDGES_REASON in _drain(buf)
-    workspace_cmd.cmd_permissions(app, "")
-    assert CLASSIFIER_DISABLED_JUDGES_REASON in _drain(buf)
-
-
-def test_cmd_mode_auto_and_permissions_route_unavailable_active_and_non_auto(tmp_path: Path) -> None:
-    app, buf = _make_mode_app(tmp_path, mode="default", llm_judges_enabled=True)
-    perms = app.agent.services.permissions
-    perms.classifier = None
-    perms.classifier_disabled_reason = ""
-
-    asyncio.run(workspace_cmd.cmd_mode(app, "auto"))
-    assert CLASSIFIER_UNAVAILABLE_ROUTE_REASON in _drain(buf)
-    workspace_cmd.cmd_permissions(app, "")
-    assert CLASSIFIER_UNAVAILABLE_ROUTE_REASON in _drain(buf)
-
-    perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
-    workspace_cmd.cmd_permissions(app, "")
-    assert CLASSIFIER_UNAVAILABLE_ROUTE_REASON in _drain(buf)
-
-    # Active classifier suppresses fallback warnings even if a stale reason string remains.
-    perms.classifier = PermissionClassifier(FakeModel(fake_text('{"verdict":"ALLOW","reason":"ok"}')))
-    asyncio.run(workspace_cmd.cmd_mode(app, "auto"))
-    out_active_mode = _drain(buf)
-    assert "權限模式：auto" in out_active_mode
-    assert CLASSIFIER_DISABLED_JUDGES_REASON not in out_active_mode
-    assert CLASSIFIER_UNAVAILABLE_ROUTE_REASON not in out_active_mode
-    assert "⚠" not in out_active_mode
-
-    workspace_cmd.cmd_permissions(app, "")
-    out_active_perm = _drain(buf)
-    assert MODE_LABELS["auto"] in out_active_perm
-    assert "⚠" not in out_active_perm
-
-    # Non-auto mode never shows auto-classifier fallback notices.
     app_off, buf_off = _make_mode_app(tmp_path, mode="auto", llm_judges_enabled=False)
-    app_off.agent.services.permissions.classifier = None
-    app_off.agent.services.permissions.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
     asyncio.run(workspace_cmd.cmd_mode(app_off, "default"))
     out_default = _drain(buf_off)
     assert "權限模式：default" in out_default
-    assert CLASSIFIER_DISABLED_JUDGES_REASON not in out_default
     assert "⚠" not in out_default
-    workspace_cmd.cmd_permissions(app_off, "")
-    assert CLASSIFIER_DISABLED_JUDGES_REASON not in _drain(buf_off)

@@ -385,7 +385,7 @@ def test_q5_tier1_10x_speed_skew() -> list[str]:
         ep_fast.record_latency(1.0)
 
     async def _check() -> None:
-        decision = await pool.dispatch_auxiliary("classifier", deferrable=False)
+        decision = await pool.dispatch_auxiliary("memory", deferrable=False)
         chosen = decision.node_name if decision else None
         if decision and decision.reservation:
             decision.reservation.release()

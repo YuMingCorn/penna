@@ -10,17 +10,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 import difflib
 import html as html_lib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NamedTuple
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,24 +29,24 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 import pyte
-from pyte import graphics as pyte_graphics
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.utils import get_cwidth
+from pyte import graphics as pyte_graphics
 from rich.text import Text
 
 from penna import __version__ as PENNA_VERSION
-from penna.cli.panels.activity import ActivityItem, ActivityPanel
-from penna.cli.panels.agent import FooterHysteresis
 from penna.cli.banner import print_welcome
 from penna.cli.input_layer import Choice
+from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels.agent import FooterHysteresis
 from penna.cli.render import Renderer as EventRenderer
 from penna.cli.render import render_approval_preview, status_line
 from penna.cli.screen import FullScreen
-from penna.utils import events as ev
 from penna.runtime.subagent.registry import DONE, MAIN, RUNNING, AgentRow
+from penna.utils import events as ev
 
 # ---------------------------------------------------------------------------
 # Constants & Dark Terminal Palette
@@ -630,7 +630,7 @@ async def _scene_footer_panel_idle(ctx: StoryContext) -> None:
         agents=1,
         activities=2,
         panel_rows=3,
-        activity_tags=("classifier", "memory"),
+        activity_tags=("hook", "memory"),
     )
     footer_rows = [
         AgentRow(
@@ -657,12 +657,12 @@ async def _scene_footer_panel_idle(ctx: StoryContext) -> None:
             stoppable=True, kind="memory", long_lived=False,
         ),
         AgentRow(
-            id="act_cls_1", name="act_cls_1", title="classifier",
-            description="安全分類器檢查中", model="qwen3-8b",
-            background=True, status=RUNNING, activity="評估 Bash 權限安全性",
+            id="act_cls_1", name="act_cls_1", title="hook",
+            description="Hook 檢查中", model="qwen3-8b",
+            background=True, status=RUNNING, activity="評估 Bash 工具執行前檢查",
             since_wall=FIXED_WALL_SINCE + 183.0, elapsed_s=2.0,
             prompt_tokens=0, completion_tokens=0,
-            stoppable=True, kind="classifier", long_lived=False,
+            stoppable=True, kind="hook", long_lived=False,
         ),
     ]
     _wire_footer(ctx, lambda: footer_rows)
@@ -749,7 +749,7 @@ async def _scene_activity_modal(ctx: StoryContext) -> None:
         shells=1,
         activities=2,
         panel_rows=4,
-        activity_tags=("classifier", "memory"),
+        activity_tags=("hook", "memory"),
     )
 
     items = [
@@ -798,12 +798,12 @@ async def _scene_activity_modal(ctx: StoryContext) -> None:
         ),
         ActivityItem(
             id="act_cls_1",
-            kind="classifier",
-            title="classifier",
-            description="安全分類器檢查中",
+            kind="hook",
+            title="hook",
+            description="Hook 檢查中",
             model="qwen3-8b",
             status=RUNNING,
-            activity="評估 Bash 權限安全性",
+            activity="評估 Bash 工具執行前檢查",
             elapsed_s=2.0,
             stoppable=True,
             long_lived=False,
@@ -940,7 +940,7 @@ SCENES: tuple[SceneSpec, ...] = (
     SceneSpec(
         name="footer_panel_idle",
         title="Item #7: Calm Long-Lived Subagent Footer & Inline Transient Status",
-        description="Idle lead with running explore subagent in calm footer (main + agent only) while transient classifier/memory stay inline in the 1-row status bar.",
+        description="Idle lead with running explore subagent in calm footer (main + agent only) while transient hook/memory stay inline in the 1-row status bar.",
         setup=_scene_footer_panel_idle,
     ),
     SceneSpec(
@@ -1004,7 +1004,7 @@ async def capture_scene(spec: SceneSpec, width: int) -> CapturedFrame:
 
             rendered_event = asyncio.Event()
 
-            def _on_after_render(_app: Any) -> None:
+            def _on_after_render(_app: object) -> None:
                 rendered_event.set()
 
             screen.app.after_render += _on_after_render

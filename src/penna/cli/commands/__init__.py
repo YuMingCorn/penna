@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     from penna.cli.commands.context_cmd import cmd_btw, cmd_context
     from penna.cli.commands.memory_cmd import cmd_memory
     from penna.cli.commands.model_cmd import cmd_model
-    from penna.cli.commands.model_ops import resolve_classifier_model
     from penna.cli.commands.plugins_cmd import cmd_plugins, run_plugin_subcommand
     from penna.cli.commands.registry import (
         ALIASES,
@@ -77,7 +76,6 @@ _EXPORT_MAP: dict[str, str] = {
     "cmd_artifact": "artifact_cmd",
     "cmd_memory": "memory_cmd",
     "cmd_model": "model_cmd",
-    "resolve_classifier_model": "model_ops",
     "cmd_plugins": "plugins_cmd",
     "run_plugin_subcommand": "plugins_cmd",
     "ALIASES": "registry",
@@ -184,7 +182,6 @@ __all__ = [
     "refresh_project",
     "refresh_project_async",
     "repetition_config",
-    "resolve_classifier_model",
     "run_config_subcommand",
     "run_plugin_subcommand",
     "skill_command_prompt",

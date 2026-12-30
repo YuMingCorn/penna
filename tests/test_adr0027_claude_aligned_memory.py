@@ -25,11 +25,11 @@ from penna.context.config import Config
 from penna.context.memory.extract import (
     CONSOLIDATION_SYSTEM_PROMPT,
     MemoryExtractor,
-    _lead_wrote_memory,
     build_extraction_messages,
     consolidate_project_store,
     should_consolidate,
 )
+from penna.context.memory.wal import lead_wrote_memory
 from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     CONSOLIDATION_STATE_NAME,
@@ -700,13 +700,16 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
             "body": "Tags use `vX.Y.Z`.",
         }],
     })
-    # 3 chat turns + 0 compact/pre_compact calls (1-slot keeps main conversation) + 1 chat turn + 1 clean session_end
+    # 3 chat turns + 1 Cache-Safe Fork summary (pre_compact defers to WAL with 0 LLM calls)
+    # + 1 chat turn + 2 clean session_end calls (1 WAL drain + 1 post-compact slice)
     lead_model = _ScriptedFakeModel(
         fake_text("r1"),
         fake_text("r2"),
         fake_text("r3"),
+        fake_text("Concise summary of turn 1."),  # Cache-Safe Fork manual compaction on 1-slot (#68/#74)
         fake_text("r4"),
-        fake_text(exit_reply),     # clean /exit session_end extraction on 1-slot via lead fallback
+        fake_text(extract_reply),  # clean /exit drains deferred pre_compact WAL -> ci_rule.md
+        fake_text(exit_reply),     # clean /exit session_end extraction on 1-slot -> release_note.md
         slots=1,
         name="lead-1slot",
     )
@@ -741,15 +744,19 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
     assert len(lead_model.recorded_calls) == 3
     assert not (store.root / "ci_rule.md").exists()
 
-    # 1-slot maintains lead conversation directly: compact_now makes ZERO LLM calls (no summary, no pre_compact)
+    # 1-slot manual compact_now uses Cache-Safe Fork (1 LLM call) and defers pre_compact to WAL (0 extraction LLM calls)
     before_msgs = list(agent.scope.session.messages)
     compact_events = [e async for e in compact_now(agent)]
-    assert len(lead_model.recorded_calls) == 3
-    assert agent.scope.session.messages == before_msgs
+    assert len(lead_model.recorded_calls) == 4
+    assert len(agent.scope.session.messages) < len(before_msgs)
+    assert (store.root / ".pending_extract.jsonl").is_file()
     assert not (store.root / "ci_rule.md").exists()
-    assert any(type(e).__name__ == "CompactionDone" and "單槽模式" in getattr(e, "detail", "") for e in compact_events)
+    assert any(
+        type(e).__name__ == "CompactionDone" and getattr(e, "tokens_after", 0) < getattr(e, "tokens_before", 0)
+        for e in compact_events
+    )
 
-    # Another turn then clean /exit teardown -> session_end DOES fire on 1-slot via lead fallback
+    # Another turn then clean /exit teardown -> drains WAL and runs session_end on 1-slot via lead fallback
     async for _ in query("tags use vX.Y.Z", agent):
         pass
     state = ShutdownState()
@@ -761,8 +768,10 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         asyncio.get_running_loop(), None, None, [],
         print_mode=False, interactive_tty=False, startup_notices=None,
     )
-    assert len(lead_model.recorded_calls) == 5
+    assert len(lead_model.recorded_calls) == 7
+    assert (store.root / "ci_rule.md").is_file()
     assert (store.root / "release_note.md").is_file()
+    assert not (store.root / ".pending_extract.jsonl").exists()
 
     # Forced Ctrl+C teardown skips session_end extraction completely
     store2 = _make_store(tmp_path / "mem2")
@@ -868,7 +877,7 @@ async def test_lead_wrote_memory_skips_extraction_for_json_dict_relative_and_abs
             }],
         },
     ]
-    assert _lead_wrote_memory(msgs_abs_json, store, workdir=workdir) is True
+    assert lead_wrote_memory(msgs_abs_json, store, workdir=workdir) is True
 
     # 2. Dict arguments, relative path inside store, Edit -> skip
     msgs_rel_dict = [
@@ -882,7 +891,7 @@ async def test_lead_wrote_memory_skips_extraction_for_json_dict_relative_and_abs
             }],
         },
     ]
-    assert _lead_wrote_memory(msgs_rel_dict, store, workdir=workdir) is True
+    assert lead_wrote_memory(msgs_rel_dict, store, workdir=workdir) is True
 
     # 3. Workspace file outside memory store -> MUST NOT skip
     msgs_workspace = [
@@ -896,7 +905,7 @@ async def test_lead_wrote_memory_skips_extraction_for_json_dict_relative_and_abs
             }],
         },
     ]
-    assert _lead_wrote_memory(msgs_workspace, store, workdir=workdir) is False
+    assert lead_wrote_memory(msgs_workspace, store, workdir=workdir) is False
 
     # End-to-end MemoryExtractor behavior: skips and advances watermark without calling model
     aux_model = _ScriptedFakeModel(

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-import penna.context.memory.extract as extract_mod
+import penna.context.memory.wal as wal_mod
 import penna.runtime.core.compaction as compaction_mod
 from penna.config.defaults import (
     CONSTANTS,
@@ -20,7 +20,8 @@ from penna.config.defaults import (
     without_overrides,
 )
 from penna.context.compact import CompactionConfig
-from penna.context.memory.extract import _resolve_memory_timeout_s, consolidate_project_store
+from penna.context.memory.extract import consolidate_project_store
+from penna.context.memory.wal import resolve_memory_timeout_s
 from penna.context.memory.store import FileMemoryStore, write_memory_checked
 from penna.context.precompute import SidecarState
 from penna.context.session import Session
@@ -143,15 +144,15 @@ def test_timeout_helpers_honor_overrides_and_larger_node_timeout() -> None:
             "MEMORY_EXTRACTION_TIMEOUT_S": 150.0,
             "COMPACT_SUMMARY_TIMEOUT_S": 180.0,
         })
-        assert _resolve_memory_timeout_s(_SlowModel("", timeout_s=None)) == 150.0
-        assert _resolve_memory_timeout_s(_SlowModel("", timeout_s=60.0)) == 150.0
-        assert _resolve_memory_timeout_s(_SlowModel("", timeout_s=240.0)) == 240.0
-        assert _resolve_memory_timeout_s(_SlowModel("", timeout_s=240.0), explicit_timeout_s=12.0) == 12.0
+        assert resolve_memory_timeout_s(_SlowModel("", timeout_s=None)) == 150.0
+        assert resolve_memory_timeout_s(_SlowModel("", timeout_s=60.0)) == 150.0
+        assert resolve_memory_timeout_s(_SlowModel("", timeout_s=240.0)) == 240.0
+        assert resolve_memory_timeout_s(_SlowModel("", timeout_s=240.0), explicit_timeout_s=12.0) == 12.0
 
         class _BoolTimeout:
             timeout_s = True
 
-        assert _resolve_memory_timeout_s(_BoolTimeout()) == 150.0
+        assert resolve_memory_timeout_s(_BoolTimeout()) == 150.0
         assert _effective_summary_timeout_s(_BoolTimeout()) == 180.0
         assert _effective_summary_timeout_s(_SlowModel("", timeout_s=None)) == 180.0
         assert _effective_summary_timeout_s(_SlowModel("", timeout_s=60.0)) == 180.0
@@ -165,7 +166,7 @@ def test_consolidate_project_store_honors_memory_constant_and_larger_model_timeo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _make_project_store(tmp_path / "mem")
-    monkeypatch.setattr(extract_mod, "float_constant", lambda name: 0.05 if name == "MEMORY_EXTRACTION_TIMEOUT_S" else 1.0)
+    monkeypatch.setattr(wal_mod, "float_constant", lambda name: 0.05 if name == "MEMORY_EXTRACTION_TIMEOUT_S" else 1.0)
     empty_json = json.dumps({"updates": [], "deletes": []})
 
     # Without a larger model.timeout_s, MEMORY_EXTRACTION_TIMEOUT_S (0.05s here) times out cleanly.

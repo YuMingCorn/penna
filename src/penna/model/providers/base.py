@@ -31,7 +31,7 @@ from penna.model.client import (
     probe_http_error,
 )
 from penna.model.dialect import EngineProbe
-from penna.model.repetition import RepetitionDetector
+from penna.model.repetition import RepetitionConfig, RepetitionDetector
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema
 from penna.utils.events import Event, RepetitionAlert
@@ -183,9 +183,16 @@ class ProviderModel(OpenAIModel):
                     self.apply_output_schema(body, output_schema)
                 else:
                     self._inject_fallback_instruction(body, fallback_instruction)
+            provider_window = self.window_for(self.name)
+            window_tokens = min(self.window.tokens, provider_window) if provider_window > 0 else self.window.tokens
+            req_rep_cfg = self.repetition_config.for_request(
+                effort=effective.effort,
+                max_tokens=effective.max_tokens,
+                window_tokens=window_tokens,
+            )
             resp = await self._open_stream(body, self.request_path(), fallback_instruction=fallback_instruction)
             try:
-                async for event in self._guarded(self.parse_stream(resp)):
+                async for event in self._guarded(self.parse_stream(resp), repetition_config=req_rep_cfg):
                     yield event
             finally:
                 try:
@@ -193,9 +200,10 @@ class ProviderModel(OpenAIModel):
                 except (httpx.HTTPError, OSError, RuntimeError):
                     pass
 
-    async def _guarded(self, events: AsyncIterator[Event]) -> AsyncIterator[Event]:
+    async def _guarded(self, events: AsyncIterator[Event], *,
+                       repetition_config: RepetitionConfig | None = None) -> AsyncIterator[Event]:
         """和 OpenAIModel._read 同一套重複迴圈與長度上限保護。"""
-        detector = RepetitionDetector(self.repetition_config)
+        detector = RepetitionDetector(repetition_config if repetition_config is not None else self.repetition_config)
         alert: RepetitionAlert | None = None
         async for event in events:
             alert = guard_event(detector, event)

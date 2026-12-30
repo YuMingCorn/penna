@@ -30,11 +30,6 @@ from penna.model import (
     validate_json_schema,
 )
 from penna.model.capabilities import capabilities_for_node
-from penna.model.classifier import (
-    CLASSIFIER_OUTPUT_SCHEMA,
-    PermissionClassifier,
-    parse_verdict,
-)
 from penna.model.client import OpenAIModel
 from penna.model.dialect import EngineProbe
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
@@ -453,27 +448,8 @@ def test_gemini_degrades_on_rejected_response_schema_and_caches():
 
 
 # ---------------------------------------------------------------------------
-# 4. Auxiliary roles: classifier, memory_select, hook_prompt
+# 4. Auxiliary roles: memory_select, hook_prompt
 # ---------------------------------------------------------------------------
-
-
-def test_classifier_passes_schema_and_parses_json_or_legacy():
-    model = _SchemaRecordingModel('{"verdict": "DENY", "reason": "destructive command"}')
-    clf = PermissionClassifier(model=model)  # type: ignore[arg-type]
-    verdict, reason = asyncio.run(clf.classify(_dummy_tool(), {"file_path": "a.py"}, []))
-    assert (verdict, reason) == ("deny", "destructive command")
-    assert len(model.calls) == 1
-    assert model.calls[0][1] == CLASSIFIER_OUTPUT_SCHEMA
-
-    # Legacy plain-text fallback still works.
-    assert parse_verdict("ALLOW safe workspace edit") == ("allow", "safe workspace edit")
-    # Fenced / trailing-comma JSON fallback works.
-    assert parse_verdict('```json\n{"verdict": "ASK", "reason": "ambiguous",}\n```') == ("ask", "ambiguous")
-
-    legacy_model = _LegacyTwoArgModel("ALLOW legacy model")
-    legacy_clf = PermissionClassifier(model=legacy_model)  # type: ignore[arg-type]
-    assert asyncio.run(legacy_clf.classify(_dummy_tool(), {}, [])) == ("allow", "legacy model")
-    assert legacy_model.calls == 1
 
 
 def test_memory_select_passes_schema_and_parses_object_or_list():

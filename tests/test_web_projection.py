@@ -478,14 +478,13 @@ def test_web_foreground_subagent_events_do_not_leak_and_system_rows_filtered(tmp
         broadcast_runtime_event(hub, managed, ev.TextDelta(agent="lead", text="lead answer"))
         assert any(kind == "text_delta" and p.get("text") == "lead answer" for kind, p in hub.events)
 
-        # 2. main & transient system rows (recall/memory/summary/classifier/hook) are excluded from Web subagent payloads.
+        # 2. main & transient system rows (recall/memory/summary/hook) are excluded from Web subagent payloads.
         hub.events.clear()
         reg = agent.services.agent_registry
         reg.start("main", title="Lead", kind="main", background=False)
         reg.start("recall_1", title="Recall", kind="recall", background=True)
         reg.start("mem_1", title="Memory", kind="memory", background=True)
         reg.start("sum_1", title="Summary", kind="summary", background=True)
-        reg.start("cls_1", title="Classifier", kind="classifier", background=True)
         reg.start("hook_1", title="Hook", kind="hook", background=True)
         reg.start("worker_real", title="Real Worker", kind="agent", background=True)
 

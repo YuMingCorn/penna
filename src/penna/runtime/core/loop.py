@@ -10,12 +10,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    TypeVar,
-    assert_never,
-)
+from typing import TYPE_CHECKING, Any, TypeVar, assert_never
 
 import httpx
 
@@ -42,7 +37,7 @@ from penna.model.client import (
     explain_model_error,
     unwrap_model_endpoint,
 )
-from penna.model.dialect import WindowFact
+from penna.model.dialect import WindowFact, dialect_kv_isolated
 from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
 from penna.runtime.core.compaction import (
@@ -66,6 +61,7 @@ from penna.runtime.core.loop_guard import (
     LoopJudgeVerdict,
     parse_llm_judge_verdict,
 )
+from penna.runtime.core.turn_lease import bind_turn_lease, maybe_yield_turn_lease
 from penna.runtime.subagent.policy import spill_subagent_output
 from penna.trace.recorder import (
     engine_label,
@@ -274,12 +270,12 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
         if pool is not None and pool.is_configured:
             try:
                 if hasattr(pool, "dispatch_auxiliary"):
-                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=True)
+                    decision = await pool.dispatch_auxiliary("memory", deferrable=False, background=True)
                     if decision is not None:
                         reservation = decision.reservation
                         wrapped_ok = False
                         try:
-                            model = pool.failover(decision.model, role="classifier")
+                            model = pool.failover(decision.model, role="memory")
                             lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
                             shared_ep = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
                             wrapped_ok = True
@@ -288,7 +284,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
                                 reservation.release()
                                 reservation = None
                 else:
-                    model = pool.failover(pool.for_role("classifier"), role="classifier")
+                    model = pool.failover(pool.for_role("memory"), role="memory")
             except NoModelConfiguredError:
                 model = None
     try:
@@ -777,15 +773,30 @@ class TurnRunner:
         return self._within_limits(NextTurn())
 
     async def _maybe_run_llm_loop_judge(self) -> LoopJudgeVerdict | None:
-        """Dispatch Tier 3 semantic loop judge without ever acquiring subagent_semaphore; fail-open on error."""
+        """Dispatch Tier 3 semantic loop judge without hitting shared-KV local Lead endpoints (W1-D2 Option A)."""
         pool = self.agent.services.model_pool
         if pool is None or not getattr(pool, "is_configured", False):
             return None
 
         own_model = self.agent.scope.model or self.agent.lead_model
         own_ep = unwrap_model_endpoint(own_model)
+        lead_node = pool.lead_node_name() if hasattr(pool, "lead_node_name") else ""
+        pool_models = getattr(pool, "models", {})
+        lead_model = pool_models.get(lead_node) if isinstance(pool_models, dict) and lead_node else own_model
+        lead_ep = (pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None) or unwrap_model_endpoint(lead_model)
+        ref_lead = lead_model or own_model
+
+        def _hits_unsafe_lead_kv(cand: ModelClient, reservation: object = None) -> bool:
+            cand_ep = getattr(reservation, "endpoint", None) or unwrap_model_endpoint(cand)
+            shares_lead = (lead_ep is not None and cand_ep is lead_ep) or (
+                ref_lead is not None
+                and hasattr(pool, "shares_server")
+                and pool.shares_server(cand, ref_lead)
+            )
+            return bool(shares_lead and not dialect_kv_isolated(ref_lead, lead_ep))
+
         preview = (
-            pool.preview_auxiliary("classifier", deferrable=True, background=True)
+            pool.preview_auxiliary("loop_judge", deferrable=True, background=True)
             if hasattr(pool, "preview_auxiliary")
             else None
         )
@@ -796,8 +807,12 @@ class TurnRunner:
             cand_ep = unwrap_model_endpoint(preview.model)
             if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
                 return None
+            if _hits_unsafe_lead_kv(preview.model):
+                return None
             single_slot = False
         else:
+            if preview is not None and _hits_unsafe_lead_kv(preview.model):
+                return None
             single_slot = preview is None
 
         if not self.loop_guard.should_run_llm_judge(single_slot=single_slot):
@@ -808,32 +823,37 @@ class TurnRunner:
             if hasattr(pool, "dispatch_auxiliary"):
                 if not self.agent.scope.is_lead:
                     decision = await pool.dispatch_auxiliary(
-                        "classifier", deferrable=True, background=True, probe_slots=False
+                        "loop_judge", deferrable=True, background=True, probe_slots=False
                     )
                     if decision is None:
                         return None
                     cand_ep = unwrap_model_endpoint(decision.model)
                     if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
                         return None
-                    model = pool.failover(decision.model, role="classifier")
+                    if _hits_unsafe_lead_kv(decision.model, decision.reservation):
+                        return None
+                    model = pool.failover(decision.model, role="loop_judge")
                 elif not single_slot:
-                    decision = await pool.dispatch_auxiliary("classifier", deferrable=True, background=True)
+                    decision = await pool.dispatch_auxiliary("loop_judge", deferrable=True, background=True)
                     if decision is None:
                         if not self.loop_guard.should_run_llm_judge(single_slot=True):
                             return None
-                        decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
-                    if decision is None:
+                        decision = await pool.dispatch_auxiliary("loop_judge", deferrable=False, background=False)
+                    if decision is None or _hits_unsafe_lead_kv(decision.model, decision.reservation):
                         return None
-                    model = pool.failover(decision.model, role="classifier")
+                    model = pool.failover(decision.model, role="loop_judge")
                 else:
-                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
-                    if decision is None:
+                    decision = await pool.dispatch_auxiliary("loop_judge", deferrable=False, background=False)
+                    if decision is None or _hits_unsafe_lead_kv(decision.model, decision.reservation):
                         return None
-                    model = pool.failover(decision.model, role="classifier")
+                    model = pool.failover(decision.model, role="loop_judge")
             else:
                 if not self.agent.scope.is_lead:
                     return None
-                model = pool.failover(pool.for_role("classifier"), role="classifier")
+                fallback_model = pool.for_role("compact")
+                if _hits_unsafe_lead_kv(fallback_model):
+                    return None
+                model = pool.failover(fallback_model, role="loop_judge")
 
             self.loop_guard.record_llm_judge_run()
             messages = self.loop_guard.build_llm_judge_prompt(self.prompt)
@@ -1438,27 +1458,29 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         yield run.finalize(run.blocked)
         return
     try:
-        decision = await run.evaluate_termination(FirstTurn())
-        while isinstance(decision, NextTurn):
+        async with bind_turn_lease(agent) as turn_lease:
+            decision = await run.evaluate_termination(FirstTurn())
+            while isinstance(decision, NextTurn):
+                await maybe_yield_turn_lease(turn_lease, agent)
+                for e in decision.events:
+                    yield run.out(e)
+                async for e in run.prepare_turn(decision):
+                    yield e
+                if run.compaction_break_stop is not None:
+                    decision = Stop(ev.TerminalError(message=run.compaction_break_stop))
+                    break
+                turn = run.begin_turn()
+                async for e in run.stream_model_turn(turn):
+                    yield e
+                async for e in run.execute_tool_batch(turn):
+                    yield e
+                decision = await run.evaluate_termination(turn.outcome)
+            run.return_steers()
             for e in decision.events:
                 yield run.out(e)
-            async for e in run.prepare_turn(decision):
-                yield e
-            if run.compaction_break_stop is not None:
-                decision = Stop(ev.TerminalError(message=run.compaction_break_stop))
-                break
-            turn = run.begin_turn()
-            async for e in run.stream_model_turn(turn):
-                yield e
-            async for e in run.execute_tool_batch(turn):
-                yield e
-            decision = await run.evaluate_termination(turn.outcome)
-        run.return_steers()
-        for e in decision.events:
-            yield run.out(e)
-        if isinstance(decision.terminal, ev.TerminalMaxTurns) and not agent.scope.is_lead:
-            async for e in run.run_wrapup_turn():
-                yield e
+            if isinstance(decision.terminal, ev.TerminalMaxTurns) and not agent.scope.is_lead:
+                async for e in run.run_wrapup_turn():
+                    yield e
     except (asyncio.CancelledError, GeneratorExit):
         run.return_steers()
         run.interrupt()

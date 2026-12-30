@@ -24,14 +24,18 @@ import pytest
 
 from penna.config.defaults import CONSTANTS, float_constant, int_constant
 from penna.context.compact import CompactionConfig, estimate_tokens
+from penna.context.compact_incremental import SIDECAR_COLD_SYSTEM_PROMPT
 from penna.context.precompute import (
     SIDECAR_BREAKER_COOLDOWN_TURNS,
     SIDECAR_BREAKER_FAILURE_THRESHOLD,
     SIDECAR_INCREMENTAL_INPUT_CAP_TOKENS,
+    ShardFailed,
     Sidecar,
     SidecarCircuitBreaker,
     SidecarState,
     WindowTooSmallError,
+    _build_incremental_sidecar_request,
+    _single,
     dynamic_sidecar_timeout_s,
     prefix_hash,
     prefix_span_key,
@@ -39,6 +43,7 @@ from penna.context.precompute import (
     text_hash,
 )
 from penna.context.session import Session
+from penna.model.client import ModelHTTPError
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import Endpoint
 from penna.runtime.core.compaction import (
@@ -50,8 +55,7 @@ from penna.runtime.core.compaction_sidecar import (
     has_bg_slot,
 )
 from penna.utils import events as ev
-
-from .agent_factory import make_agent
+from tests.agent_factory import make_agent
 
 _NINE_SECTION_REPLY = (
     "## 1. Primary Request and Intent\nFix the compaction pipeline.\n\n"
@@ -88,7 +92,7 @@ class _ScriptedModel:
 
     def __init__(
         self,
-        replies: list[str | BaseException],
+        replies: list[str | BaseException | list[ev.Event]],
         *,
         window_tokens: int = 128_000,
         delays: list[float] | None = None,
@@ -117,6 +121,10 @@ class _ScriptedModel:
         item = self._replies[idx] if idx < len(self._replies) else _NINE_SECTION_REPLY
         if isinstance(item, BaseException):
             raise item
+        if isinstance(item, list):
+            for event in item:
+                yield event
+            return
         yield ev.TextDelta(text=item)
         yield ev.StreamDone(finish_reason="stop")
 
@@ -371,35 +379,14 @@ def test_dynamic_sidecar_timeout_budget_and_per_attempt_isolation() -> None:
     ]
 
     async def _run() -> None:
-        # Attempt 1 times out, attempt 2 succeeds with a fresh timeout budget
-        m_recover = _ScriptedModel(
-            ["late", _NINE_SECTION_REPLY],
-            window_tokens=128_000,
-            delays=[0.4, 0.0],
-        )
+        # TimeoutError fails fast in 1 attempt without a blind 2x retry; timeout_for_tokens receives input tokens
         seen_tokens: list[int] = []
 
         def _timeout(input_tokens: int) -> float:
             seen_tokens.append(input_tokens)
             return 0.15
 
-        out = await run_shards(
-            m_recover,
-            main_msgs,
-            [],
-            snapshot=2,
-            cfg=cfg,
-            shares_server=True,
-            window=128_000,
-            cold_budget=64_000,
-            timeout_for_tokens=_timeout,
-        )
-        assert out == _NINE_SECTION_REPLY
-        assert m_recover.calls == 2
-        assert len(seen_tokens) == 1 and seen_tokens[0] > 0
-
-        # Both attempts timing out raises TimeoutError
-        m_fail = _ScriptedModel(["late1", "late2"], window_tokens=128_000, delays=[0.4, 0.4])
+        m_fail = _ScriptedModel(["late1", _NINE_SECTION_REPLY], window_tokens=128_000, delays=[0.4, 0.0])
         with pytest.raises(TimeoutError, match="timed out"):
             await run_shards(
                 m_fail,
@@ -410,9 +397,10 @@ def test_dynamic_sidecar_timeout_budget_and_per_attempt_isolation() -> None:
                 shares_server=True,
                 window=128_000,
                 cold_budget=64_000,
-                timeout_for_tokens=lambda _n: 0.15,
+                timeout_for_tokens=_timeout,
             )
-        assert m_fail.calls == 2
+        assert m_fail.calls == 1
+        assert len(seen_tokens) == 1 and seen_tokens[0] > 0
 
     asyncio.run(_run())
 
@@ -454,7 +442,8 @@ def test_sidecar_circuit_breaker_state_and_prefix_span_key() -> None:
     assert breaker.allow(k1) is True
     assert breaker.consecutive_failures == 0
 
-    # Changing prefix span resets immediately
+    # Changing prefix span resets span state immediately (2 failures < session_failure_threshold=3)
+    breaker = SidecarCircuitBreaker()
     assert breaker.record_failure(k1, "e1") is False
     assert breaker.record_failure(k1, "e2") is True
     assert breaker.allow(k2_anchor) is True
@@ -462,6 +451,7 @@ def test_sidecar_circuit_breaker_state_and_prefix_span_key() -> None:
     assert breaker.consecutive_failures == 0
 
     # Success resets immediately
+    breaker = SidecarCircuitBreaker()
     assert breaker.record_failure(k2_anchor, "e1") is False
     breaker.record_success(k2_anchor)
     assert breaker.consecutive_failures == 0
@@ -661,3 +651,214 @@ def test_sync_inflation_guard_aborts_swap_and_falls_back_to_pointers(tmp_path: P
     assert "MASSIVE INFLATED SUMMARY" not in joined
     assert tail_marker in joined
     assert tokens.summary_failures == 1
+
+
+# --------------------------------------------------------------------------------------------------
+# 7. Cold-path conditioning, deterministic no-retry, and cross-span session circuit breaker
+# --------------------------------------------------------------------------------------------------
+
+
+def test_cold_path_conditioning_uses_cold_system_prompt_and_flattens_tools_while_hot_path_unchanged() -> None:
+    cfg = CompactionConfig.for_window(128_000, strategy="precompute")
+    lead_system = "LEAD_SYSTEM_PROMPT_WITH_TOOLS"
+    sample_tools: list[dict[str, object]] = [
+        {"type": "function", "function": {"name": "Bash", "description": "Run shell", "parameters": {"type": "object"}}}
+    ]
+    anchored_main: list[dict[str, object]] = [
+        {"role": "system", "content": lead_system},
+        {
+            "role": "user",
+            "content": "<conversation-summary>\n1. Prior verified note.\n</conversation-summary>",
+        },
+        {"role": "user", "content": "Run the test suite."},
+        {
+            "role": "assistant",
+            "content": "Running pytest now.",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "Bash", "arguments": '{"command":"pytest -q"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "5 passed in 0.2s"},
+        {"role": "user", "content": "Next task."},
+    ]
+    snapshot_before = json.dumps(anchored_main, sort_keys=True)
+
+    async def _run() -> None:
+        m_cold = _ScriptedModel([_NINE_SECTION_REPLY], window_tokens=128_000)
+        await run_shards(
+            m_cold,
+            anchored_main,
+            sample_tools,
+            snapshot=len(anchored_main) - 1,
+            cfg=cfg,
+            shares_server=True,
+            window=128_000,
+            cold_budget=100_000,
+        )
+        assert m_cold.calls == 1
+        req_msgs, req_tools = m_cold.requests[0]
+        assert req_tools == []
+        assert len(req_msgs) == 2
+        assert req_msgs[0] == {"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT}
+        assert lead_system not in str(req_msgs[0]["content"])
+        assert req_msgs[1]["role"] == "user"
+        assert all(m.get("role") != "tool" for m in req_msgs)
+        assert all("tool_calls" not in m for m in req_msgs)
+        user_body = str(req_msgs[1]["content"])
+        assert "<conversation-transcript>" in user_body
+        assert "</conversation-transcript>" in user_body
+        assert "[User]\nRun the test suite." in user_body
+        assert "[Assistant]\nRunning pytest now." in user_body
+        assert '[Tool Call: Bash({"command":"pytest -q"})]' in user_body
+        assert "[Tool Output]\n5 passed in 0.2s" in user_body
+        assert "<prior-summary>" in user_body
+        assert json.dumps(anchored_main, sort_keys=True) == snapshot_before
+
+        # Empty delta body passes [system_msg, {"role": "user", "content": instruction}] cleanly
+        empty_body_main: list[dict[str, object]] = [
+            {"role": "system", "content": lead_system},
+            {
+                "role": "user",
+                "content": "<conversation-summary>\n1. Prior only.\n</conversation-summary>",
+            },
+            {"role": "assistant", "content": "Pending"},
+        ]
+        empty_req, _tok = _build_incremental_sidecar_request(
+            empty_body_main,
+            snapshot=1,
+            cfg=cfg,
+            fits=True,
+            window=128_000,
+            cold_budget=64_000,
+            local=False,
+            carries_previous=True,
+            extra="",
+            input_cap_tokens=36_000,
+        )
+        assert len(empty_req) == 2
+        assert empty_req[0] == {"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT}
+        assert "<conversation-transcript>" not in str(empty_req[1]["content"])
+
+        # Hot-path small first-pass keeps original main_messages[0] and tools
+        small_first: list[dict[str, object]] = [
+            {"role": "system", "content": lead_system},
+            {"role": "user", "content": "Fix typo."},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Check."},
+        ]
+        m_hot = _ScriptedModel([_NINE_SECTION_REPLY], window_tokens=128_000)
+        await run_shards(
+            m_hot,
+            small_first,
+            sample_tools,
+            snapshot=3,
+            cfg=cfg,
+            shares_server=True,
+            window=128_000,
+            cold_budget=100_000,
+        )
+        assert m_hot.calls == 1
+        hot_msgs, hot_tools = m_hot.requests[0]
+        assert hot_msgs[0]["content"] == lead_system
+        assert hot_tools == sample_tools
+
+    asyncio.run(_run())
+
+
+def test_single_skips_retry_on_tool_call_and_timeout_but_retries_transient_errors() -> None:
+    req: list[dict[str, object]] = [
+        {"role": "system", "content": SIDECAR_COLD_SYSTEM_PROMPT},
+        {"role": "user", "content": "Summarize."},
+    ]
+
+    async def _run() -> None:
+        # ToolCallStart ("the model called a tool") is deterministic -> 1 attempt only
+        m_tool = _ScriptedModel(
+            [
+                [ev.ToolCallStart(index=0, id="tc1", name="Read"), ev.StreamDone(finish_reason="tool_calls")],
+                _NINE_SECTION_REPLY,
+            ],
+            window_tokens=64_000,
+        )
+        with pytest.raises(ShardFailed, match="the model called a tool"):
+            await _single(m_tool, req, [], None)
+        assert m_tool.calls == 1
+
+        # TimeoutError fails fast -> 1 attempt only
+        m_timeout = _ScriptedModel([_NINE_SECTION_REPLY, _NINE_SECTION_REPLY], window_tokens=64_000, delays=[0.3, 0.0])
+        with pytest.raises(TimeoutError, match="timed out"):
+            await _single(m_timeout, req, [], None, timeout_for_tokens=lambda _n: 0.05)
+        assert m_timeout.calls == 1
+
+        # Transient empty reply still gets 1 retry
+        m_empty = _ScriptedModel(["", _NINE_SECTION_REPLY], window_tokens=64_000)
+        out_empty = await _single(m_empty, req, [], None)
+        assert out_empty == _NINE_SECTION_REPLY
+        assert m_empty.calls == 2
+
+        # Transient 5xx error still gets 1 retry
+        m_5xx = _ScriptedModel([ModelHTTPError(503, "unavailable"), _NINE_SECTION_REPLY], window_tokens=64_000)
+        out_5xx = await _single(m_5xx, req, [], None)
+        assert out_5xx == _NINE_SECTION_REPLY
+        assert m_5xx.calls == 2
+
+    asyncio.run(_run())
+
+
+def test_cross_span_session_circuit_breaker_backoff_and_reset() -> None:
+    breaker = SidecarCircuitBreaker()
+    k1 = prefix_span_key([{"role": "user", "content": "span 1"}], "sys")
+    k2 = prefix_span_key([{"role": "user", "content": "span 2"}], "sys")
+    k3 = prefix_span_key([{"role": "user", "content": "span 3"}], "sys")
+
+    # 2 failures on k1, then span changes to k2 -> 3rd failure trips session breaker (5 turns)
+    assert breaker.record_failure(k1, "err1") is False
+    assert breaker.record_failure(k1, "err2") is True
+    assert breaker.allow(k2) is True  # span changed, session_failure_threshold (3) not yet hit
+    assert breaker.record_failure(k2, "err3") is True
+    assert breaker.session_consecutive_failures == 3
+    assert breaker.session_cooldown_remaining == 5
+    assert breaker.active_cooldown_remaining == 5
+    assert breaker.is_open is True
+
+    # Stays open across further span changes
+    assert breaker.allow(k3) is False
+    assert breaker.is_open is True
+
+    # Exponential backoff across subsequent failures: 10 -> 20 -> 40 (capped)
+    assert breaker.record_failure(k3, "err4") is True
+    assert breaker.session_cooldown_remaining == 10
+    assert breaker.record_failure(k3, "err5") is True
+    assert breaker.session_cooldown_remaining == 20
+    assert breaker.record_failure(k3, "err6") is True
+    assert breaker.session_cooldown_remaining == 40
+    assert breaker.record_failure(k3, "err7") is True
+    assert breaker.session_cooldown_remaining == 40
+
+    # advance_turn(new_span) ticks down session_cooldown_remaining without clearing session_consecutive_failures
+    breaker.advance_turn(k1)
+    assert breaker.session_cooldown_remaining == 39
+    assert breaker.session_consecutive_failures == 7
+
+    # Healthy completion clears both span and session counters
+    breaker.record_success(k1)
+    assert breaker.is_open is False
+    assert breaker.consecutive_failures == 0
+    assert breaker.cooldown_remaining == 0
+    assert breaker.session_consecutive_failures == 0
+    assert breaker.session_cooldown_remaining == 0
+    assert breaker.active_cooldown_remaining == 0
+
+    # Full reset() also clears session state
+    breaker.record_failure(k1, "e1")
+    breaker.record_failure(k1, "e2")
+    breaker.record_failure(k2, "e3")
+    assert breaker.is_open is True
+    breaker.reset()
+    assert breaker.is_open is False
+    assert breaker.session_consecutive_failures == 0
+    assert breaker.session_cooldown_remaining == 0
