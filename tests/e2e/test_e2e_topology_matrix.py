@@ -441,10 +441,17 @@ def test_e2e_topology_1n_1s_shared_kv_and_clean_teardown(tmp_path: Path) -> None
         bg: Agent | None = None
         try:
             sched_events: list[SchedulerEvent] = []
-            pool.scheduler.add_listener(sched_events.append)
+            lead_enqueued = asyncio.Event()
             reg = _make_echo_registry()
             lead = _make_lead(tmp_path, pool, name="lead_1n1s", tools=reg)
             bg = lead.spawn_child("bg_1n1s", tools=reg, max_turns=4)
+
+            def _on_sched(event: SchedulerEvent) -> None:
+                sched_events.append(event)
+                if event.kind == "queue_enqueued" and event.task_id == lead.scope.name:
+                    lead_enqueued.set()
+
+            pool.scheduler.add_listener(_on_sched)
 
             _, drive_with_slot = make_endpoint_slot_helpers(
                 lead,
@@ -458,9 +465,9 @@ def test_e2e_topology_1n_1s_shared_kv_and_clean_teardown(tmp_path: Path) -> None
             bg_task = asyncio.create_task(
                 drive_with_slot(bg, "TAG:BG work", _allow_all, None, None, is_background=True)
             )
-            await bg_started.wait()
+            await asyncio.wait_for(bg_started.wait(), timeout=2.0)
             lead_task = asyncio.create_task(_collect_text("TAG:LEAD turn1", lead))
-            await asyncio.sleep(0)
+            await asyncio.wait_for(lead_enqueued.wait(), timeout=2.0)
             lead_queued.set()
             release_bg.set()
             lead_res, bg_done = await asyncio.gather(lead_task, bg_task)
@@ -490,22 +497,40 @@ def test_e2e_topology_1n_1s_shared_kv_and_clean_teardown(tmp_path: Path) -> None
 
 def test_e2e_topology_1n_ms_llamacpp_vs_vllm_isolation(tmp_path: Path) -> None:
     async def _run() -> None:
-        two_in = asyncio.Event()
-        release_all = asyncio.Event()
+        release_bg = asyncio.Event()
+        two_bg_entered = asyncio.Event()
+        third_bg_enqueued = asyncio.Event()
+        release_llama_sibs = asyncio.Event()
+        release_vllm = asyncio.Event()
+        two_vllm_in = asyncio.Event()
+        llama_sib_started = asyncio.Event()
 
-        async def _handler(rec: _ReqRecord) -> HandlerResult:
-            if srv.in_flight >= 2:
-                two_in.set()
-            await release_all.wait()
+        async def _handler_llama_cap(rec: _ReqRecord) -> HandlerResult:
             return _text_chunks(rec, f"{rec.tag}-ok")
 
-        srv = _TopologyLoopbackServer(_handler, kv_slots=3)
-        await srv.start()
+        async def _handler_llama_sib(rec: _ReqRecord) -> HandlerResult:
+            if not llama_sib_started.is_set():
+                llama_sib_started.set()
+                await release_llama_sibs.wait()
+            return _text_chunks(rec, f"{rec.tag}-ok")
+
+        async def _handler_vllm(rec: _ReqRecord) -> HandlerResult:
+            if srv_vllm.in_flight >= 2:
+                two_vllm_in.set()
+            await release_vllm.wait()
+            return _text_chunks(rec, f"{rec.tag}-ok")
+
+        srv_llama = _TopologyLoopbackServer(_handler_llama_cap, kv_slots=3)
+        srv_llama_sib = _TopologyLoopbackServer(_handler_llama_sib, kv_slots=2)
+        srv_vllm = _TopologyLoopbackServer(_handler_vllm, kv_slots=3)
+        await srv_llama.start()
+        await srv_llama_sib.start()
+        await srv_vllm.start()
         pool_llama = _make_pool(
             {
                 "llama3": ModelNodeConfig(
                     name="llama3",
-                    base_url=srv.base_url,
+                    base_url=srv_llama.base_url,
                     model="topo-test-model",
                     api_key="local",
                     engine="llamacpp",
@@ -514,11 +539,24 @@ def test_e2e_topology_1n_ms_llamacpp_vs_vllm_isolation(tmp_path: Path) -> None:
             },
             lead="llama3",
         )
+        pool_llama_sib = _make_pool(
+            {
+                "llama2": ModelNodeConfig(
+                    name="llama2",
+                    base_url=srv_llama_sib.base_url,
+                    model="topo-test-model",
+                    api_key="local",
+                    engine="llamacpp",
+                    max_concurrency=2,
+                )
+            },
+            lead="llama2",
+        )
         pool_vllm = _make_pool(
             {
                 "vllm3": ModelNodeConfig(
                     name="vllm3",
-                    base_url=srv.base_url,
+                    base_url=srv_vllm.base_url,
                     model="topo-test-model",
                     api_key="local",
                     engine="vllm",
@@ -527,6 +565,9 @@ def test_e2e_topology_1n_ms_llamacpp_vs_vllm_isolation(tmp_path: Path) -> None:
             },
             lead="vllm3",
         )
+        lead_llama: Agent | None = None
+        sib_a: Agent | None = None
+        sib_b: Agent | None = None
         lead_vllm: Agent | None = None
         bg_vllm: Agent | None = None
         try:
@@ -536,20 +577,29 @@ def test_e2e_topology_1n_ms_llamacpp_vs_vllm_isolation(tmp_path: Path) -> None:
             _, vllm_cap, vllm_iso = pool_vllm.scheduler_target_for(pool_vllm.models["vllm3"])
             assert vllm_iso is True and vllm_cap == 3
 
-            # Part A: llamacpp reserves 1 Lead slot (bg capped at capacity - 1 = 2) and FanoutGroup cap.
+            # Part A1: llamacpp reserves 1 Lead slot (bg capped at capacity - 1 = 2) and FanoutGroup cap.
             bg_entered: list[str] = []
+
+            def _on_llama_sched(event: SchedulerEvent) -> None:
+                if event.kind == "queue_enqueued" and event.task_id in ("b1", "b2", "b3"):
+                    third_bg_enqueued.set()
+
+            pool_llama.scheduler.add_listener(_on_llama_sched)
 
             async def _bg(name: str) -> None:
                 async with pool_llama.scheduler.acquire(
                     llama_key, capacity=3, priority=Priority.P2, task_id=name
                 ):
                     bg_entered.append(name)
-                    await release_all.wait()
+                    if len(bg_entered) == 2:
+                        two_bg_entered.set()
+                    await release_bg.wait()
 
             b1 = asyncio.create_task(_bg("b1"))
             b2 = asyncio.create_task(_bg("b2"))
             b3 = asyncio.create_task(_bg("b3"))
-            await asyncio.sleep(0)
+            await asyncio.wait_for(two_bg_entered.wait(), timeout=2.0)
+            await asyncio.wait_for(third_bg_enqueued.wait(), timeout=2.0)
             assert len(bg_entered) == 2
 
             async with pool_llama.scheduler.acquire(
@@ -559,52 +609,69 @@ def test_e2e_topology_1n_ms_llamacpp_vs_vllm_isolation(tmp_path: Path) -> None:
                 async with pool_llama.scheduler.fanout_group(parent_lease, expected_count=3) as group:
                     assert group.max_parallel == 2
 
-            release_all.set()
+            release_bg.set()
             await asyncio.gather(b1, b2, b3)
 
-            async with pool_llama.scheduler.acquire(
-                llama_key, capacity=1, priority=Priority.P0, task_id="lead_1slot"
+            # Part A2: llamacpp 2-slot FanoutGroup serializes two concurrent siblings over real loopback HTTP.
+            llama2_key, _, _ = pool_llama_sib.scheduler_target_for(pool_llama_sib.models["llama2"])
+            lead_llama = _make_lead(tmp_path, pool_llama_sib, name="lead_llama_sib")
+            sib_a = lead_llama.spawn_child("llama_sib_a", max_turns=2)
+            sib_b = lead_llama.spawn_child("llama_sib_b", max_turns=2)
+
+            async with pool_llama_sib.scheduler.acquire(
+                llama2_key, capacity=2, priority=Priority.P0, task_id="lead_llama_fan"
             ) as single_lease:
-                async with pool_llama.scheduler.fanout_group(single_lease, expected_count=2) as group1:
+                async with pool_llama_sib.scheduler.fanout_group(single_lease, expected_count=2) as group1:
                     assert group1.max_parallel == 1
 
-            # Part B: vllm bypasses shared-KV queue and runs parallel requests up to capacity.
-            two_in.clear()
-            release_all.clear()
+                    async def _run_llama_sib(child: Agent, tag: str) -> str:
+                        async with group1.acquire_sibling(prefix_hash="px", task_id=child.scope.name):
+                            return await _collect_text(f"TAG:{tag} hi", child)
+
+                    sa_task = asyncio.create_task(_run_llama_sib(sib_a, "LS1"))
+                    sb_task = asyncio.create_task(_run_llama_sib(sib_b, "LS2"))
+                    await asyncio.wait_for(llama_sib_started.wait(), timeout=2.0)
+                    release_llama_sibs.set()
+                    out_a, out_b = await asyncio.gather(sa_task, sb_task)
+
+            assert out_a == "LS1-ok" and out_b == "LS2-ok"
+            assert srv_llama_sib.max_in_flight == 1
+
+            # Part B: vllm bypasses shared-KV queue and runs two concurrent siblings in parallel over HTTP.
             lead_vllm = _make_lead(tmp_path, pool_vllm, name="lead_vllm")
             bg_vllm = lead_vllm.spawn_child("bg_vllm", max_turns=2)
             t1 = asyncio.create_task(_collect_text("TAG:V1 hi", lead_vllm))
             t2 = asyncio.create_task(_collect_text("TAG:V2 hi", bg_vllm))
-            await two_in.wait()
-            release_all.set()
+            await asyncio.wait_for(two_vllm_in.wait(), timeout=2.0)
+            release_vllm.set()
             out1, out2 = await asyncio.gather(t1, t2)
             assert out1 == "V1-ok" and out2 == "V2-ok"
-            assert srv.max_in_flight >= 2
+            assert srv_vllm.max_in_flight == 2
 
             _assert_clean_pool(pool_llama)
+            _assert_clean_pool(pool_llama_sib)
             _assert_clean_pool(pool_vllm)
         finally:
-            if bg_vllm is not None:
-                bg_vllm.scope.session.close()
-            if lead_vllm is not None:
-                lead_vllm.scope.session.close()
+            for ag in (sib_a, sib_b, lead_llama, bg_vllm, lead_vllm):
+                if ag is not None:
+                    ag.scope.session.close()
             await pool_llama.aclose()
+            await pool_llama_sib.aclose()
             await pool_vllm.aclose()
-            await srv.close()
+            await srv_llama.close()
+            await srv_llama_sib.close()
+            await srv_vllm.close()
 
     asyncio.run(_run())
 
 
 def test_e2e_topology_mn_1s_ewma_failover_and_mid_turn_reload(tmp_path: Path) -> None:
     async def _run() -> None:
-        fail_node_a = True
         held_old_gen = asyncio.Event()
         release_old_gen = asyncio.Event()
 
-        async def _handler_a(rec: _ReqRecord) -> HandlerResult:
-            if fail_node_a:
-                return (503, "node_a overloaded")
-            return _text_chunks(rec, f"a-{rec.tag}")
+        async def _handler_a(_rec: _ReqRecord) -> HandlerResult:
+            return (503, "node_a overloaded")
 
         async def _handler_b(rec: _ReqRecord) -> HandlerResult:
             if rec.tag == "DRAIN":
@@ -716,12 +783,8 @@ def test_e2e_topology_mn_1s_ewma_failover_and_mid_turn_reload(tmp_path: Path) ->
 
 def test_e2e_topology_mn_ms_fanout_barrier_partial_502_and_kv(tmp_path: Path) -> None:
     async def _run() -> None:
-        fail_a = True
-
-        async def _handler_a(rec: _ReqRecord) -> HandlerResult:
-            if fail_a:
-                return (502, "bad gateway on node_a")
-            return _text_chunks(rec, f"a-{rec.tag}")
+        async def _handler_a(_rec: _ReqRecord) -> HandlerResult:
+            return (502, "bad gateway on node_a")
 
         async def _handler_b(rec: _ReqRecord) -> HandlerResult:
             return _text_chunks(rec, f"b-{rec.tag}")
@@ -764,38 +827,56 @@ def test_e2e_topology_mn_ms_fanout_barrier_partial_502_and_kv(tmp_path: Path) ->
             child1 = lead.spawn_child("sib1", max_turns=2)
             child2 = lead.spawn_child("sib2", max_turns=2)
 
-            # Register JoinBarrier across two concurrent background subagents.
+            # Register JoinBarrier across two concurrent background subagents sharing a FanoutGroup
+            # on node_b (2 slots -> max_parallel = 1), proving serialization and rigorous settlement.
             runner = BackgroundTaskRunner()
             resolved_barriers: list[tuple[JoinBarrier, str]] = []
             failover_notices: list[str] = []
-
-            async def _sub_work(child: Agent, tag: str) -> str:
-                return await _collect_text(f"TAG:{tag} go", child, notices=failover_notices)
-
-            t1_rec = runner.submit_nowait("sib1", lambda: _sub_work(child1, "SIB1"), owner="lead", agent_name="sib1")
-            t2_rec = runner.submit_nowait("sib2", lambda: _sub_work(child2, "SIB2"), owner="lead", agent_name="sib2")
-            barrier = runner.register_barrier(
-                "lead",
-                [t1_rec.id, t2_rec.id],
-                on_resolved=lambda b, summary: resolved_barriers.append((b, summary)),
-            )
-
-            # Run concurrent FanoutGroup verification on node_b (2 slots -> max_parallel = 1).
+            sib_in_flight = 0
+            peak_sib_in_flight = 0
             key_b = srv_b.endpoint_key
+
             async with pool.scheduler.acquire(key_b, capacity=2, priority=Priority.P0, task_id="lead_fan") as parent:
                 async with pool.scheduler.fanout_group(parent, expected_count=2) as group:
                     assert group.max_parallel == 1
-                    async with group.acquire_sibling(prefix_hash="px", task_id="g1"):
-                        pass
 
-            await asyncio.gather(
-                runner._finished[t1_rec.id].wait(),
-                runner._finished[t2_rec.id].wait(),
-            )
+                    async def _sub_work(child: Agent, tag: str) -> str:
+                        nonlocal sib_in_flight, peak_sib_in_flight
+                        async with group.acquire_sibling(prefix_hash="px", task_id=child.scope.name):
+                            sib_in_flight += 1
+                            peak_sib_in_flight = max(peak_sib_in_flight, sib_in_flight)
+                            try:
+                                return await _collect_text(f"TAG:{tag} go", child, notices=failover_notices)
+                            finally:
+                                sib_in_flight -= 1
+
+                    t1_rec = runner.submit_nowait(
+                        "sib1", lambda: _sub_work(child1, "SIB1"), owner="lead", agent_name="sib1"
+                    )
+                    t2_rec = runner.submit_nowait(
+                        "sib2", lambda: _sub_work(child2, "SIB2"), owner="lead", agent_name="sib2"
+                    )
+                    barrier = runner.register_barrier(
+                        "lead",
+                        [t1_rec.id, t2_rec.id],
+                        on_resolved=lambda b, summary: resolved_barriers.append((b, summary)),
+                    )
+
+                    await asyncio.gather(
+                        runner._finished[t1_rec.id].wait(),
+                        runner._finished[t2_rec.id].wait(),
+                    )
+
+            assert peak_sib_in_flight == 1
             assert barrier.resolved is True
             assert len(resolved_barriers) == 1
-            assert runner.get(t1_rec.id) is not None
-            assert runner.get(t2_rec.id) is not None
+            assert set(barrier.settled.keys()) == {t1_rec.id, t2_rec.id}
+            rec1 = runner.get(t1_rec.id)
+            rec2 = runner.get(t2_rec.id)
+            assert rec1 is not None and rec1.state == "completed"
+            assert rec2 is not None and rec2.state == "completed"
+            assert rec1.result == "b-SIB1"
+            assert rec2.result == "b-SIB2"
 
             # Verify partial-node 502 triggered failover to node_b and opened node_a breaker.
             failover_notices.extend(n.text for n in pool.drain_notices())

@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 import tempfile
+import time
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -26,9 +28,12 @@ from penna.context.session import Session  # noqa: E402
 from penna.model.client import OpenAIModel, RetryStatus  # noqa: E402
 from penna.model.node_config import ModelNodeConfig, RoleRouting  # noqa: E402
 from penna.model.pool import ModelPool  # noqa: E402
+from penna.model.scheduler import Priority, SchedulerEvent  # noqa: E402
 from penna.runtime.agent.agent import Agent, RuntimeServices  # noqa: E402
 from penna.runtime.core.loop import query  # noqa: E402
 from penna.utils import events as ev  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 TOPOLOGIES: tuple[str, ...] = ("1n1s", "1nms", "mn1s", "mnms")
 
@@ -49,9 +54,10 @@ class NodeSpec:
 
     def resolved_api_key(self) -> str:
         if self.api_key_env:
-            env_val = env_str(self.api_key_env)
-            if env_val:
-                return env_val
+            env_val = env_str(self.api_key_env, "")
+            if not env_val:
+                raise ValueError(f"Environment variable {self.api_key_env!r} is unset or empty")
+            return env_val
         return self.api_key or "local"
 
 
@@ -68,6 +74,7 @@ class TopologyResult:
     errors: int
     retries: int
     failovers: int
+    worker_leases_acquired: int
     prompt_tokens: int
     cached_tokens: int
     completion_tokens: int
@@ -76,6 +83,17 @@ class TopologyResult:
     total_elapsed_ms: float
     clean_pool: bool
     ok: bool
+
+
+def _validate_proxy_base_url(base_url: str, *, name: str = "") -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.path.rstrip("/") not in ("", "/v1"):
+        label = f"Node {name!r}" if name else "Node"
+        raise ValueError(
+            f"{label} has unsupported base_url path {parsed.path!r}; "
+            "MeteringProxy only supports '' or '/v1'."
+        )
+    return parsed
 
 
 def load_node_specs(config_path: Path) -> list[NodeSpec]:
@@ -100,15 +118,17 @@ def load_node_specs(config_path: Path) -> list[NodeSpec]:
         model = str(item.get("model") or "").strip()
         if not base_url or not model:
             raise ValueError(f"Node {name!r} requires non-empty 'base_url' and 'model'")
+        _validate_proxy_base_url(base_url, name=name)
         raw_slots = item.get("slots", 1)
-        slots = int(raw_slots) if isinstance(raw_slots, int) and not isinstance(raw_slots, bool) and raw_slots > 0 else 1
+        if isinstance(raw_slots, bool) or not isinstance(raw_slots, int) or raw_slots <= 0:
+            raise ValueError(f"Node {name!r} 'slots' must be a positive integer, got {raw_slots!r}")
         specs.append(
             NodeSpec(
                 name=name,
                 base_url=base_url,
                 model=model,
                 engine=str(item.get("engine") or "llamacpp").strip(),
-                slots=slots,
+                slots=raw_slots,
                 tier=str(item.get("tier") or "tier1").strip(),
                 role=str(item.get("role") or "").strip(),
                 api_key=str(item.get("api_key") or "local").strip(),
@@ -130,8 +150,17 @@ def _topology_shape(topology: str) -> tuple[int, int]:
     raise ValueError(f"Unknown topology {topology!r}; expected one of {TOPOLOGIES}")
 
 
+def _infer_topology_from_specs(specs: Sequence[NodeSpec]) -> str:
+    if not specs:
+        raise ValueError("Cannot infer topology from empty node specs")
+    nodes_label = "1n" if len(specs) == 1 else "mn"
+    max_slots = max(s.slots for s in specs)
+    slots_label = "1s" if max_slots <= 1 else "ms"
+    return f"{nodes_label}{slots_label}"
+
+
 def _make_proxy_for_url(base_url: str, *, tag: str) -> MeteringProxy:
-    parsed = urllib.parse.urlsplit(base_url)
+    parsed = _validate_proxy_base_url(base_url, name=tag)
     scheme = parsed.scheme or "http"
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -165,7 +194,7 @@ def _check_pool_clean(pool: ModelPool) -> bool:
     return True
 
 
-def _aggregate_summaries(summaries: Sequence[ProxySummary]) -> tuple[int, int, int, int, int, float | None, float]:
+def _aggregate_summaries(summaries: Sequence[ProxySummary]) -> tuple[int, int, int, int, int, float | None]:
     requests = sum(s.requests for s in summaries)
     errors = sum(s.errors for s in summaries)
     prompt_tokens = sum(s.prompt_tokens for s in summaries)
@@ -173,8 +202,7 @@ def _aggregate_summaries(summaries: Sequence[ProxySummary]) -> tuple[int, int, i
     completion_tokens = sum(s.completion_tokens for s in summaries)
     ttfts = [s.mean_ttft_ms for s in summaries if s.mean_ttft_ms is not None]
     mean_ttft = round(sum(ttfts) / len(ttfts), 3) if ttfts else None
-    total_elapsed = round(sum(s.total_elapsed_ms for s in summaries), 3)
-    return (requests, errors, prompt_tokens, cached_tokens, completion_tokens, mean_ttft, total_elapsed)
+    return (requests, errors, prompt_tokens, cached_tokens, completion_tokens, mean_ttft)
 
 
 async def _drive_agent_turns(agent: Agent, prefix: str, turns: int, notices: list[str]) -> None:
@@ -184,6 +212,27 @@ async def _drive_agent_turns(agent: Agent, prefix: str, turns: int, notices: lis
                 notices.append(event.text)
 
 
+async def _drive_worker_turns(
+    child: Agent,
+    pool: ModelPool,
+    prefix: str,
+    turns: int,
+    notices: list[str],
+) -> None:
+    key, cap, iso = pool.scheduler_target_for(child.scope.model)
+    if key:
+        async with pool.scheduler.acquire(
+            key,
+            capacity=cap,
+            kv_isolated=iso,
+            priority=Priority.P2,
+            task_id=child.scope.name,
+        ):
+            await _drive_agent_turns(child, prefix, turns, notices)
+    else:
+        await _drive_agent_turns(child, prefix, turns, notices)
+
+
 async def _run_single_topology(
     topology: str,
     specs: Sequence[NodeSpec],
@@ -191,7 +240,9 @@ async def _run_single_topology(
     turns: int,
     concurrency: int,
 ) -> TopologyResult:
-    nodes_count, slots_per_node = _topology_shape(topology)
+    if not specs:
+        raise ValueError("Cannot run topology with empty node specs")
+    t0 = time.perf_counter()
     proxies: list[MeteringProxy] = []
     node_configs: dict[str, ModelNodeConfig] = {}
     lead_name = specs[0].name
@@ -218,6 +269,7 @@ async def _run_single_topology(
 
         retry_count = 0
         failover_count = 0
+        sched_events: list[SchedulerEvent] = []
 
         def _on_retry(_status: RetryStatus) -> None:
             nonlocal retry_count
@@ -230,6 +282,7 @@ async def _run_single_topology(
             fallback_order=fallback_order,
             on_retry=_on_retry,
         )
+        pool.scheduler.add_listener(sched_events.append)
         for spec in specs:
             m = pool.models.get(spec.name)
             if isinstance(m, OpenAIModel):
@@ -248,7 +301,8 @@ async def _run_single_topology(
                     services=services,
                 )
                 eff_conc = max(1, concurrency)
-                worker_count = min(eff_conc - 1, max(1, len(specs) * slots_per_node)) if eff_conc > 1 else 0
+                total_slots = sum(max(1, s.slots) for s in specs)
+                worker_count = min(eff_conc - 1, max(1, total_slots)) if eff_conc > 1 else 0
                 for i in range(worker_count):
                     children.append(lead.spawn_child(f"{topology}_bg_{i + 1}", max_turns=max(1, turns)))
 
@@ -259,7 +313,7 @@ async def _run_single_topology(
                 for i, child in enumerate(children):
                     tasks.append(
                         asyncio.create_task(
-                            _drive_agent_turns(child, f"[{topology}:bg{i + 1}]", max(1, turns), notices)
+                            _drive_worker_turns(child, pool, f"[{topology}:bg{i + 1}]", max(1, turns), notices)
                         )
                     )
                 await asyncio.gather(*tasks)
@@ -273,16 +327,26 @@ async def _run_single_topology(
                 clean_pool = _check_pool_clean(pool)
             finally:
                 for child in children:
-                    child.scope.session.close()
+                    try:
+                        child.scope.session.close()
+                    except (OSError, RuntimeError) as exc:
+                        logger.warning("Failed to close child session %s: %s", child.scope.name, exc)
                 if lead is not None:
-                    lead.scope.session.close()
+                    try:
+                        lead.scope.session.close()
+                    except (OSError, RuntimeError) as exc:
+                        logger.warning("Failed to close lead session %s: %s", lead.scope.name, exc)
                 await pool.aclose()
 
         summaries = [p.summary() for p in proxies]
-        requests, errors, prompt_tokens, cached_tokens, completion_tokens, mean_ttft, total_elapsed = (
+        requests, errors, prompt_tokens, cached_tokens, completion_tokens, mean_ttft = (
             _aggregate_summaries(summaries)
         )
+        total_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         kv_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 2) if prompt_tokens > 0 else 0.0
+        worker_leases_acquired = sum(
+            1 for e in sched_events if e.kind == "queue_acquired" and e.priority == Priority.P2.label
+        )
         return TopologyResult(
             topology=topology,
             nodes=len(specs),
@@ -293,18 +357,22 @@ async def _run_single_topology(
             errors=errors,
             retries=retry_count,
             failovers=failover_count,
+            worker_leases_acquired=worker_leases_acquired,
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
             kv_cache_hit_pct=kv_hit_pct,
             mean_ttft_ms=mean_ttft,
-            total_elapsed_ms=total_elapsed,
+            total_elapsed_ms=total_elapsed_ms,
             clean_pool=clean_pool,
-            ok=(errors == 0 and clean_pool),
+            ok=(requests > 0 and errors == 0 and clean_pool),
         )
     finally:
         for proxy in proxies:
-            proxy.stop()
+            try:
+                proxy.stop()
+            except (OSError, RuntimeError) as exc:
+                logger.warning("Failed to stop metering proxy: %s", exc)
 
 
 def _run_topology_loopback(topology: str, *, turns: int, concurrency: int) -> TopologyResult:
@@ -333,7 +401,10 @@ def _run_topology_loopback(topology: str, *, turns: int, concurrency: int) -> To
         )
     finally:
         for srv in servers:
-            srv.__exit__(None, None, None)
+            try:
+                srv.__exit__(None, None, None)
+            except (OSError, RuntimeError) as exc:
+                logger.warning("Failed to stop loopback server: %s", exc)
 
 
 def _render_markdown(results: Sequence[TopologyResult], *, loopback: bool, generated_at: str) -> str:
@@ -343,14 +414,14 @@ def _render_markdown(results: Sequence[TopologyResult], *, loopback: bool, gener
         f"- Generated: `{generated_at}`",
         f"- Mode: `{'loopback' if loopback else 'live'}`",
         "",
-        "| Topology | Nodes | Slots/Node | Requests | Errors | Retries | Failovers | KV Hit % | Mean TTFT (ms) | Elapsed (ms) | Clean Pool | Status |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
+        "| Topology | Nodes | Slots/Node | Requests | Errors | Retries | Failovers | P2 Leases | KV Hit % | Mean TTFT (ms) | Elapsed (ms) | Clean Pool | Status |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
     ]
     for r in results:
         ttft = f"{r.mean_ttft_ms:.2f}" if r.mean_ttft_ms is not None else "n/a"
         lines.append(
             f"| `{r.topology}` | {r.nodes} | {r.slots_per_node} | {r.requests} | {r.errors} "
-            f"| {r.retries} | {r.failovers} | {r.kv_cache_hit_pct:.2f}% | {ttft} "
+            f"| {r.retries} | {r.failovers} | {r.worker_leases_acquired} | {r.kv_cache_hit_pct:.2f}% | {ttft} "
             f"| {r.total_elapsed_ms:.2f} | {'yes' if r.clean_pool else 'no'} | {'PASS' if r.ok else 'FAIL'} |"
         )
     lines.append("")
@@ -390,23 +461,29 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    selected: tuple[str, ...] = TOPOLOGIES if args.topology == "all" else (str(args.topology),)
 
     if not args.loopback and args.config is None:
         parser.error("Either --loopback or --config PATH is required.")
 
     results: list[TopologyResult] = []
     if args.loopback:
+        selected: tuple[str, ...] = TOPOLOGIES if args.topology == "all" else (str(args.topology),)
         for topo in selected:
             results.append(_run_topology_loopback(topo, turns=int(args.turns), concurrency=int(args.concurrency)))
     else:
         specs = load_node_specs(Path(args.config))
-        for topo in selected:
-            results.append(
-                asyncio.run(
-                    _run_single_topology(topo, specs, turns=int(args.turns), concurrency=int(args.concurrency))
-                )
+        inferred = _infer_topology_from_specs(specs)
+        if args.topology != "all" and str(args.topology) != inferred:
+            parser.error(
+                f"Live config topology mismatch: config implies {inferred!r} "
+                f"(nodes={len(specs)}, max_slots={max(s.slots for s in specs)}), "
+                f"but --topology {args.topology!r} was requested."
             )
+        results.append(
+            asyncio.run(
+                _run_single_topology(inferred, specs, turns=int(args.turns), concurrency=int(args.concurrency))
+            )
+        )
 
     generated_at = datetime.now(timezone.utc).isoformat()
     payload: dict[str, object] = {
