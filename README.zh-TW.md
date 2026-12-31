@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。從家目錄或根目錄啟動時會優雅退回零專案狀態，並為工作階段接上已核准的 plugin hooks 與 MCP 伺服器。內建 FIFO 回合佇列（Turn Queue）、背景工作與工作階段任務面板與 API、串流 GFM 渲染、唯讀工具群組折疊、信任降級橫幅、>2 MB 唯讀檔案保護、`MemoryPanel` 搜尋篩選、斜線指令、Skills 熱重載，以及選用兩階段 `PermissionClassifier`。
+`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。從家目錄或根目錄啟動時會優雅退回零專案狀態，並為工作階段接上已核准的 plugin hooks 與 MCP 伺服器。內建基於 WAL 的 FIFO 回合佇列（Session Inbox）與回合中 Steering、當機復原橫幅、版本化 Session Artifacts 與 CSP 沙盒預覽、Rewind 時間軸、Hub-and-Spoke 背景子代理與任務面板與 API、串流 GFM 渲染、唯讀工具群組折疊、信任降級橫幅、>2 MB 唯讀檔案保護、`MemoryPanel` 搜尋篩選、斜線指令與 Skills 熱重載。
 
 ### 非互動管線
 
@@ -99,10 +99,11 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | 領域 | 摘要 | 指南 |
 |---|---|---|
-| 斜線指令與工具 | 46 個斜線指令、TUI 串流 Markdown、快捷鍵、`!cmd` 跳脫、`/attach`、`/artifact`、延遲 `LspQuery` 與編輯後診斷、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
-| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、`bwrap` `AF_UNIX` 代理橋接、Windows `mxc` 後端與網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
+| 斜線指令與工具 | 46 個斜線指令、TUI 串流 Markdown、快捷鍵、`!cmd` 跳脫、`/attach`、`/artifact`、首回合即時載入內建工具（含 `LspQuery` 編輯後診斷與 `WebSearch`）以及僅限外部 MCP 的 `ToolSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
+| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、fail-closed Shell AST 策略、`bwrap` `AF_UNIX` 代理橋接、Windows `mxc` 後端與網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
 | Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) |
-| 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) |
+| 記憶、信箱與子代理 | 儲存庫範圍記憶與 SHA-256 清單及 Memory WAL、事件溯源 Session Inbox 與 Steering、Hub-and-Spoke 子代理（`idle` 冷喚醒、`send`/`ask_lead`、Join Barrier）、Task DAG 與 Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) |
+| KV 快取與排程 | 凍結系統提示前綴、`EndpointScheduler`（`P0`-`P3` 前綴親和與回合租約）以及單槽本機伺服器的 Cache-Safe Fork 壓縮。 | [系統架構](docs/ARCHITECTURE.zh-TW.md) |
 | 編輯器 ACP 伺服器 | JSON-RPC 2.0 `stdio` 協定、權限選項對應、客戶端設定範例。 | [編輯器 ACP](docs/guides/editor-acp.zh-TW.md) |
 
 ## 指令與旗標
@@ -137,6 +138,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名 `plugins`；`update` 別名 `upgrade`）。 |
 | `penna skills [name\|add\|remove]` | 列出、檢視、安裝或移除 Skills。 |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、分析快取失效、比較、重播與匯出執行軌跡。 |
+| `penna gc [--dry-run] [--older-than <days>] [--yes]` | 預覽或清理過期的對話存檔與殘留暫存檔。 |
 | `penna update [--check] [--version <tag>] [--force] [--yes]` | 從 GitHub Releases 驗證 SHA-256 並自動更新獨立執行檔或原始碼安裝（別名 `upgrade`）。 |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | 啟動本機迴路 Web Studio 介面（預設監聽 `127.0.0.1:8765`）。 |
 | `penna acp` | 啟動 Agent Client Protocol `stdio` 伺服器。 |
@@ -227,10 +229,10 @@ src/penna/
 ├── __init__.py          Python SDK 公開入口（Agent, Event, PermissionResult, query）
 ├── cli/                 CLI 旗標、斜線指令、全螢幕 TUI、Rich 渲染器、ACP 伺服器
 ├── config/              分層設定規格、權限規則與預設常數
-├── context/             Session WAL、提示詞組裝、錨定增量壓縮、記憶、Skills、Plugins
-├── model/               OpenAI、Anthropic、Gemini 與 Codex 用戶端、ModelPool、兩階段分類器、結構化輸出
-├── permission/          六模式規則引擎、Bash 詞法策略、信任閘門、git 檢查點
-├── runtime/             Agent 容器、回合主迴圈、串流執行器、LoopGuard、子代理
+├── context/             Session WAL、事件溯源 Session Inbox、提示詞組裝、Cache-Safe Fork 壓縮、記憶 WAL、Skills、Plugins
+├── model/               OpenAI、Anthropic、Gemini 與 Codex 用戶端、ModelPool、EndpointScheduler、方言協商、結構化輸出
+├── permission/          六模式決定性規則引擎、fail-closed Shell AST 策略、信任閘門、git 檢查點
+├── runtime/             Agent 容器、回合主迴圈、串流執行器、LoopGuard、Hub-and-Spoke 子代理
 ├── sandbox/             OS 沙盒（mxc、Job Object、含 AF_UNIX 代理的 bwrap、seatbelt、Docker、WSL）與代理
 ├── task/                Task DAG 儲存、背景執行器、git worktree 隔離
 ├── tools/               檔案、Notebook、文件、Bash、Monitor、WebFetch、WebSearch、Browser、AST、即時 LSP、MCP、SSH 遠端
@@ -253,7 +255,7 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 | 文件 | 內容 |
 |---|---|
 | [快速開始](docs/quick-start.zh-TW.md) | 安裝、模型設定、Web Studio、權限模式與 Trace。 |
-| [指令與工具](docs/guides/commands-and-tools.zh-TW.md) | 全部 45 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
+| [指令與工具](docs/guides/commands-and-tools.zh-TW.md) | 全部 46 個斜線指令、TUI 快捷鍵與首回合載入內建、MCP 延遲與選配工具。 |
 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) | 13 個生命週期事件、處理器類型、OS 沙盒後端與白名單代理。 |
 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) | Skill 來源優先序、`SKILL.md` 格式、Plugin Packs、Marketplace 與信任閘門。 |
 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) | 專案記憶庫、背景萃取、具名代理、Task DAG、Worktrees 與 `/jobs`。 |
