@@ -468,13 +468,13 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
             await lead_entered.wait()
 
             async def _release_soon() -> None:
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.75)
                 release_lead.set()
 
             rt = asyncio.create_task(_release_soon())
             waited: list[float] = []
 
-            async with asyncio.timeout(0.04) as to_ctx:
+            async with asyncio.timeout(0.50) as to_ctx:
                 with bind_tool_timeout(to_ctx):
                     async with pool.scheduler.acquire(
                         f"http://127.0.0.1:{srv.port}",

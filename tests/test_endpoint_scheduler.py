@@ -524,12 +524,12 @@ def test_tool_timeout_paused_while_queued() -> None:
         await hold_ready.wait()
 
         async def _release_later() -> None:
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.45)
             release_hold.set()
 
         rt = asyncio.create_task(_release_later())
 
-        async with asyncio.timeout(0.03) as to_ctx:
+        async with asyncio.timeout(0.30) as to_ctx:
             with bind_tool_timeout(to_ctx):
                 async with sched.acquire(key, capacity=1, priority=Priority.P2, task_id="bg") as lease:
                     assert lease.queue_wait_ms > 0.0

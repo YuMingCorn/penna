@@ -739,6 +739,258 @@ def _iter_test_asserts(stmts: list[ast.stmt], *, xdist_guarded: bool = False) ->
     return out
 
 
+def _collect_asyncio_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    timeout_names: set[str] = set()
+    wait_for_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "asyncio":
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name == "timeout":
+                    timeout_names.add(local)
+                elif alias.name == "wait_for":
+                    wait_for_names.add(local)
+    return timeout_names, wait_for_names
+
+
+def _is_timeout_exc_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id == "TimeoutError"
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == "TimeoutError" and isinstance(expr.value, ast.Name) and expr.value.id == "asyncio"
+    if isinstance(expr, ast.Tuple):
+        return any(_is_timeout_exc_expr(elt) for elt in expr.elts)
+    return False
+
+
+def _with_item_expects_timeout(item: ast.withitem) -> bool:
+    ctx = item.context_expr
+    if not isinstance(ctx, ast.Call):
+        return False
+    func = ctx.func
+    is_raises = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "raises"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "pytest"
+    ) or (isinstance(func, ast.Name) and func.id == "raises")
+    if not is_raises:
+        return False
+    exc_arg = ctx.args[0] if ctx.args else None
+    if exc_arg is None:
+        for kw in ctx.keywords:
+            if kw.arg == "expected_exception":
+                exc_arg = kw.value
+                break
+    return exc_arg is not None and _is_timeout_exc_expr(exc_arg)
+
+
+def _match_tight_asyncio_timeout(
+    call: ast.Call,
+    timeout_names: set[str],
+    wait_for_names: set[str],
+) -> tuple[str, float] | None:
+    func = call.func
+    label: str | None = None
+    timeout_expr: ast.expr | None = None
+
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "asyncio"
+        and func.attr == "timeout"
+    ) or (isinstance(func, ast.Name) and func.id in timeout_names):
+        label = "asyncio.timeout"
+        if call.args:
+            timeout_expr = call.args[0]
+        else:
+            for kw in call.keywords:
+                if kw.arg == "delay":
+                    timeout_expr = kw.value
+                    break
+    elif (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "asyncio"
+        and func.attr == "wait_for"
+    ) or (isinstance(func, ast.Name) and func.id in wait_for_names):
+        label = "asyncio.wait_for"
+        if len(call.args) >= 2:
+            timeout_expr = call.args[1]
+        else:
+            for kw in call.keywords:
+                if kw.arg == "timeout":
+                    timeout_expr = kw.value
+                    break
+
+    if label is None or timeout_expr is None:
+        return None
+    val = _numeric_const(timeout_expr)
+    if val is None:
+        return None
+    min_s = MIN_CI_WALL_CLOCK_MS / 1000.0
+    if 0.0 < val < min_s:
+        return (label, val)
+    return None
+
+
+def _iter_tight_asyncio_timeouts(
+    stmts: list[ast.stmt],
+    timeout_names: set[str],
+    wait_for_names: set[str],
+    *,
+    xdist_guarded: bool = False,
+    timeout_expected: bool = False,
+) -> list[tuple[ast.Call, str, float]]:
+    out: list[tuple[ast.Call, str, float]] = []
+
+    def _scan_expr(node: ast.AST) -> None:
+        if xdist_guarded or timeout_expected:
+            return
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                matched = _match_tight_asyncio_timeout(sub, timeout_names, wait_for_names)
+                if matched is not None:
+                    out.append((sub, matched[0], matched[1]))
+
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            _scan_expr(stmt.test)
+            body_guarded = xdist_guarded
+            else_guarded = xdist_guarded
+            if _expr_is_xdist_check(stmt.test):
+                if _is_negated_guard(stmt.test):
+                    body_guarded = True
+                else:
+                    else_guarded = True
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=body_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.orelse,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=else_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _scan_expr(item.context_expr)
+            body_expected = timeout_expected or any(_with_item_expects_timeout(item) for item in stmt.items)
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=body_expected,
+                )
+            )
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            body_expected = timeout_expected or any(
+                handler.type is not None and _is_timeout_exc_expr(handler.type)
+                for handler in stmt.handlers
+            )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=body_expected,
+                )
+            )
+            for handler in stmt.handlers:
+                out.extend(
+                    _iter_tight_asyncio_timeouts(
+                        handler.body,
+                        timeout_names,
+                        wait_for_names,
+                        xdist_guarded=xdist_guarded,
+                        timeout_expected=timeout_expected,
+                    )
+                )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.orelse,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.finalbody,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _scan_expr(stmt.iter)
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.orelse,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+        elif isinstance(stmt, ast.While):
+            _scan_expr(stmt.test)
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.orelse,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.extend(
+                _iter_tight_asyncio_timeouts(
+                    stmt.body,
+                    timeout_names,
+                    wait_for_names,
+                    xdist_guarded=xdist_guarded,
+                    timeout_expected=timeout_expected,
+                )
+            )
+        else:
+            _scan_expr(stmt)
+    return out
+
+
 def _extract_settings_max_examples(call: ast.Call, aliases: dict[str, int]) -> int | None:
     for kw in call.keywords:
         if kw.arg == "max_examples" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
@@ -911,7 +1163,7 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
         for path in sorted(tests_dir.rglob("test_*.py")):
             files_scanned += 1
             src = path.read_text(encoding="utf-8", errors="replace")
-            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime", "@given", "hypothesis", "mypy")):
+            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime", "@given", "hypothesis", "mypy", "timeout", "wait_for")):
                 continue
             try:
                 tree = ast.parse(src, filename=str(path))
@@ -920,11 +1172,25 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
             rel = path.relative_to(root).as_posix()
             findings.extend(_check_test_mypy_cache_isolation(tree, rel))
             settings_aliases = _collect_hypothesis_settings_aliases(tree)
+            timeout_names, wait_for_names = _collect_asyncio_aliases(tree)
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 if not node.name.startswith("test_"):
                     continue
+                for call, label, val in _iter_tight_asyncio_timeouts(
+                    node.body,
+                    timeout_names,
+                    wait_for_names,
+                ):
+                    findings.append(
+                        AuditFinding(
+                            "H6",
+                            "error",
+                            f"{rel}:{call.lineno}",
+                            f"Unguarded tight `{label}({val:g})` (< {MIN_CI_WALL_CLOCK_MS / 1000.0:g}s CI floor) flakes under CI xdist preemption; raise timeout, expect TimeoutError, or guard with PYTEST_XDIST_WORKER.",
+                        )
+                    )
                 has_ci_headroom = _func_uses_ci_env(node)
                 budget_bindings: dict[str, float] = {}
                 _collect_stmt_budgets(node.body, budget_bindings)

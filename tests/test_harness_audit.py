@@ -6,6 +6,8 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -521,3 +523,107 @@ def test_h11_enforces_fork_only_guard_in_llm_summarizer(tmp_path: Path) -> None:
     res_bad = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
     assert not res_bad.ok
     assert any("fork_only=True" in f.message for f in res_bad.findings)
+
+
+def test_h1_catches_deferred_wal_first_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    from penna.context.session import Session
+
+    def _defer_append(self: Session, record: dict[str, object]) -> None:
+        del self, record
+
+    monkeypatch.setattr(Session, "append", _defer_append)
+    res = harness_audit.check_h1_wal_first_write()
+    assert res.ok is False
+    assert any(f.check_id == "H1" for f in res.findings)
+
+
+def test_h2_catches_skipped_trace_seq_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from penna.trace.recorder import Trace
+
+    def _skip_drain(self: Trace, batch: list[object]) -> None:
+        del self, batch
+
+    monkeypatch.setattr(Trace, "_drain_batch", _skip_drain)
+    res = harness_audit.check_h2_trace_seq_reconciliation()
+    assert res.ok is False
+    assert any(f.check_id == "H2" for f in res.findings)
+
+
+def test_h3_catches_spurious_redraw_on_non_live_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    from penna.cli.screen.fullscreen import FullScreen
+
+    def _noisy_refresh(self: FullScreen, *, force: bool = False) -> None:
+        del force
+        self._request_frame()
+
+    monkeypatch.setattr(FullScreen, "_refresh_status", _noisy_refresh)
+    res = harness_audit.check_h3_tui_redraw_quiescence(fast=True)
+    assert res.ok is False
+    assert any(f.check_id == "H3" for f in res.findings)
+
+
+def test_h4_catches_unpopulated_activity_detail_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from penna.cli.panels.activity import ActivityPanel
+
+    def _no_cache_render(self: ActivityPanel, width: int, height: int) -> list[tuple[str, str]]:
+        del width, height
+        self._detail_wrap_cache = None
+        return []
+
+    monkeypatch.setattr(ActivityPanel, "render", _no_cache_render)
+    res = harness_audit.check_h4_render_cache_decoupling()
+    assert res.ok is False
+    assert any(f.check_id == "H4" for f in res.findings)
+
+
+def test_h6_catches_tight_asyncio_timeout_and_wait_for_direct_and_nested(tmp_path: Path) -> None:
+    bad_test = tmp_path / "tests" / "test_tight_timeouts.py"
+    bad_test.parent.mkdir(parents=True)
+    bad_test.write_text(
+        "import asyncio\n"
+        "async def test_direct_timeout():\n"
+        "    async with asyncio.timeout(0.04):\n"
+        "        await asyncio.sleep(0)\n"
+        "    await asyncio.wait_for(asyncio.sleep(0), timeout=0.05)\n\n"
+        "def test_nested_timeout():\n"
+        "    async def _run():\n"
+        "        async with asyncio.timeout(0.04):\n"
+        "            await asyncio.sleep(0)\n"
+        "        await asyncio.wait_for(asyncio.sleep(0), timeout=0.05)\n"
+        "    asyncio.run(_run())\n",
+        encoding="utf-8",
+    )
+    res = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res.ok is False
+    h6_locs = {f.location for f in res.findings if f.check_id == "H6"}
+    assert "tests/test_tight_timeouts.py:3" in h6_locs
+    assert "tests/test_tight_timeouts.py:5" in h6_locs
+    assert "tests/test_tight_timeouts.py:9" in h6_locs
+    assert "tests/test_tight_timeouts.py:11" in h6_locs
+
+
+def test_h6_allows_expected_or_xdist_guarded_asyncio_timeouts(tmp_path: Path) -> None:
+    good_test = tmp_path / "tests" / "test_guarded_timeouts.py"
+    good_test.parent.mkdir(parents=True)
+    good_test.write_text(
+        "import asyncio\n"
+        "import os\n"
+        "import pytest\n"
+        "async def test_expected_and_guarded(obj):\n"
+        "    with pytest.raises(asyncio.TimeoutError):\n"
+        "        await asyncio.wait_for(asyncio.sleep(0), timeout=0.05)\n"
+        "    with pytest.raises((TimeoutError, ValueError)):\n"
+        "        async with asyncio.timeout(0.04):\n"
+        "            await asyncio.sleep(0)\n"
+        "    try:\n"
+        "        await asyncio.wait_for(asyncio.sleep(0), timeout=0.05)\n"
+        "    except TimeoutError:\n"
+        "        pass\n"
+        "    if not os.environ.get('PYTEST_XDIST_WORKER'):\n"
+        "        async with asyncio.timeout(0.04):\n"
+        "            await asyncio.sleep(0)\n"
+        "    obj.timeout(0.01)\n",
+        encoding="utf-8",
+    )
+    res = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res.ok is True, res.findings
