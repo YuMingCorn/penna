@@ -262,32 +262,36 @@ def test_tool_output_clearer_persists_externalized_assistant_args_across_wal_rel
     cfg = CompactionConfig.for_window(window, strategy="sync")
     model = _FakeModel([], window_tokens=window)
     session = Session.create(tmp_path, persist=True)
-    agent = make_agent(tmp_path, model, compaction=cfg, session=session)
-    huge_write = "line = 1\n" * 6_000  # ~54,000 chars (~13,500 tokens > clear_at_least=6,400)
-    for m in [
-        {"role": "user", "content": "Generate large module."},
-        *_tool_round("w_old", "Write", {"file_path": "gen.py", "content": huge_write}, "Wrote gen.py"),
-        {"role": "assistant", "content": "Notes " + ("analysis " * 9_000)},
-        *_tool_round("r1", "Read", {"file_path": "a.py"}, "1\ta = 1\n"),
-        *_tool_round("r2", "Read", {"file_path": "b.py"}, "1\tb = 2\n"),
-        *_tool_round("r3", "Read", {"file_path": "c.py"}, "1\tc = 3\n"),
-        {"role": "assistant", "content": "Done."},
-    ]:
-        session.append(m)
+    try:
+        agent = make_agent(tmp_path, model, compaction=cfg, session=session)
+        huge_write = "line = 1\n" * 6_000  # ~54,000 chars (~13,500 tokens > clear_at_least=6,400)
+        for m in [
+            {"role": "user", "content": "Generate large module."},
+            *_tool_round("w_old", "Write", {"file_path": "gen.py", "content": huge_write}, "Wrote gen.py"),
+            {"role": "assistant", "content": "Notes " + ("analysis " * 9_000)},
+            *_tool_round("r1", "Read", {"file_path": "a.py"}, "1\ta = 1\n"),
+            *_tool_round("r2", "Read", {"file_path": "b.py"}, "1\tb = 2\n"),
+            *_tool_round("r3", "Read", {"file_path": "c.py"}, "1\tc = 3\n"),
+            {"role": "assistant", "content": "Done."},
+        ]:
+            session.append(m)
 
-    tokens = Tokens()
-    before = tokens.current(agent.system_prompt(), session.messages)
-    assert cfg.clear_at <= before < cfg.summarize_at, f"Expected before in clear band, got {before}"
+        tokens = Tokens()
+        before = tokens.current(agent.system_prompt(), session.messages)
+        assert cfg.clear_at <= before < cfg.summarize_at, f"Expected before in clear band, got {before}"
 
-    async def _run() -> list[ev.Event]:
-        return [e async for e in compact_context(agent, tokens, "Generate large module.")]
+        async def _run() -> list[ev.Event]:
+            return [e async for e in compact_context(agent, tokens, "Generate large module.")]
 
-    events = asyncio.run(_run())
-    done = [e for e in events if isinstance(e, ev.CompactionDone)]
-    assert len(done) == 1 and done[0].kind == "clear"
-    assert done[0].tokens_after < done[0].tokens_before
+        events = asyncio.run(_run())
+        done = [e for e in events if isinstance(e, ev.CompactionDone)]
+        assert len(done) == 1 and done[0].kind == "clear"
+        assert done[0].tokens_after < done[0].tokens_before
+        sid = session.id
+    finally:
+        session.close()
 
-    reloaded = Session.load(tmp_path, session.id)
+    reloaded = Session.load(tmp_path, sid)
     _assert_pairing_and_roles(reloaded.messages)
     stub = json.loads(reloaded.messages[1]["tool_calls"][0]["function"]["arguments"])
     assert stub["_externalized"] is True

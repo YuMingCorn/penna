@@ -179,7 +179,7 @@ async def test_event_loop_responsiveness_under_six_concurrent_subagents(tmp_path
         stop_heartbeat = True
         await hb_task
         await parent.services.aclose()
-        session.flush_pending_disk()
+        session.close()
         trace.close(timeout=5.0)
 
     assert len(lags_ms) >= 3
