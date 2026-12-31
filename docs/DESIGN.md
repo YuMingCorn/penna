@@ -68,7 +68,7 @@ tokens:
 # Penna Design System Specification (`DESIGN.md`)
 
 > **定位**：本規格為 Penna **TUI（`src/penna/cli/theme.py`）與 Local Web Surface（`web/`）共享的單一視覺與互動憲法**。  
-> **架構對齊**：對應 [ADR 0001](adr/0001-terminal-first-core-frozen-prefix-and-tool-surface.md)（Terminal-First Core）、[ADR 0007](adr/0007-inline-turn-flow-and-modal-tui-contract.md)（Inline Turn Flow）與 [ADR 0012](adr/0012-local-web-ui-surface-and-protocol-boundary.md)（Local Web UI Surface）。
+> **架構對齊**：對應 ADR 0001（Terminal-First Core）、ADR 0007（Inline Turn Flow）與 ADR 0012（Local Web UI Surface）。
 
 ---
 
@@ -177,5 +177,5 @@ tokens:
 
 ## 7. 決策紀錄
 
-- **2026-12-26（初始提案）。** 確立 Penna Web UI 採 `Operate + Read` 終端風格，淘汰 `app.css` 的靛紫漸層與 `Inter` 預設；在 `.scratch/penna-theme-prototypes/index.html` 建立 3 組原型（`A: Tmux Pane Ledger`、`B: Quill Transcript`、`C: Command Deck`）比較。
+- **2026-12-26（初始提案）。** 確立 Penna Web UI 採 `Operate + Read` 終端風格，淘汰 `app.css` 的靛紫漸層與 `Inter` 預設；透過 3 組本機原型（`A: Tmux Pane Ledger`、`B: Quill Transcript`、`C: Command Deck`）進行比較。
 - **2026-12-26（定案與導入，`78e8ea62`、`c14e6736`、`d90a522e`）。** 統一 TUI、`assets/penna-icon.svg` 與 Web UI 採用單一 **Sunset** 暗色配色（移除主題切換與 `/theme`），選定 **Quill Transcript** 作為 Web UI 最終版面，並補齊 TUI 與 Web UI 拖曳檔案、剪貼簿貼圖與多模態附件預覽。

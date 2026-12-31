@@ -5,15 +5,9 @@ on:
     branches: [master]
     paths-ignore:
       - "assets/**"
-      - "docs/diagrams/**"
-      - "docs/research/**"
-      - "docs/drill/**"
   pull_request:
     paths-ignore:
       - "assets/**"
-      - "docs/diagrams/**"
-      - "docs/research/**"
-      - "docs/drill/**"
   workflow_dispatch:
 
 permissions:

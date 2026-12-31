@@ -11,4 +11,3 @@ State the problem or goal this pull request solves.
 - [ ] Ran `uv run python scripts/verify.py --tier precommit` (or `--tier fast` for local single-module changes).
 - [ ] Updated relevant tests covering happy path, edge cases, and error paths.
 - [ ] Updated docs or `CHANGELOG.md` if behavior or user-facing contracts changed.
-- [ ] Regenerated `CODEMAP.md` with `uv run python scripts/codemap.py` if modules or public contracts changed.
