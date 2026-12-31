@@ -906,17 +906,21 @@ async def test_tombstone_worktree_owner_persists_wal_tombstone_for_idle_subagent
 async def test_foreground_subagent_closes_child_wal_session_thread_and_registry_cancel_idle(tmp_path: Path) -> None:
     model = _ScriptedModel([_text_events("fg complete")])
     lead, lead_session = _make_lead(tmp_path, model, persist=True, guards={"rules": False, "state": False})
+    before = {t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("penna-wal-")}
+    lead_wal_names = {
+        f"penna-wal-{lead_session.id[:24]}",
+        f"penna-wal-fsync-{lead_session.id[:24]}",
+    }
     try:
         agent_t = lead.scope.tools.get("Agent")
         assert agent_t is not None
-        before = {t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("penna-wal-")}
         out = await agent_t.run(
             {"action": "spawn", "description": "fg close", "prompt": "quick check", "background": False},
             ToolContext(workdir=lead.scope.workdir, agent_name="lead", jobs=lead.services.jobs, emit=lambda _e: None, agent=lead, session=lead_session),
         )
         assert not out.is_error
         after = {t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("penna-wal-")}
-        assert (after - before) == set()
+        assert (after - before - lead_wal_names) == set()
 
         stopped_called = [False]
         entry = lead.services.agent_registry.start("idle-agent", title="idle-agent", background=True)
@@ -933,6 +937,8 @@ async def test_foreground_subagent_closes_child_wal_session_thread_and_registry_
     finally:
         await lead.services.aclose()
         lead_session.close()
+        after_close = {t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("penna-wal-")}
+        assert (after_close - before) == set()
 
 
 @pytest.mark.asyncio

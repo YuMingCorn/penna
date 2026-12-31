@@ -267,10 +267,13 @@ readonly: true
     parent_default = make_agent(work, model_default, registry=default_tools(), mode="default")
     tool = agent_tool(max_turns=5, defs=defs)
     events_out: list[ev.Event] = []
-    out = await tool.run(
-        {"subagent_type": "auditor", "description": "audit", "prompt": "Inspect"},
-        _tool_ctx(parent_default, events_out, call_id="c_ro"),
-    )
+    try:
+        out = await tool.run(
+            {"subagent_type": "auditor", "description": "audit", "prompt": "Inspect", "background": False},
+            _tool_ctx(parent_default, events_out, call_id="c_ro"),
+        )
+    finally:
+        await parent_default.services.aclose()
     assert not out.is_error
     from penna.runtime.subagent.runner import child_permission_mode
 

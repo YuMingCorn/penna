@@ -778,8 +778,16 @@ class LspClient:
         self._closed = True
         proc = self._proc
         self._proc = None
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
         self._reader_task = None
         self._stderr_task = None
+        for task in (reader_task, stderr_task):
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except RuntimeError:
+                    pass
         if proc is None:
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
@@ -1255,7 +1263,13 @@ class LspManager:
     def close_sync(self) -> int:
         """Best-effort synchronous shutdown of all warm servers in this manager."""
         unregister_active_manager(self.workspace_root, self)
+        reaper = self._reaper_task
         self._reaper_task = None
+        if reaper is not None and not reaper.done():
+            try:
+                reaper.cancel()
+            except RuntimeError:
+                pass
         with self._lock:
             clients = [srv.client for srv in self._servers.values()]
             self._servers.clear()

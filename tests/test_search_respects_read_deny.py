@@ -33,12 +33,16 @@ async def tool_result(workdir: Path, monkeypatch, use_ripgrep: bool, tool: str, 
     if not use_ripgrep:
         monkeypatch.setattr(files_search.shutil, "which", lambda name: None)
     model = FakeModel(call(tool, args), text("done"))
-    agent = make_agent(workdir, model, session=Session.create(workdir),
-                       permissions=scoped_engine(workdir, "default", allow=[tool], deny=deny))
-    events = [e async for e in query("search", agent)]
-    result = next(e for e in events if isinstance(e, ev.ToolResult))
-    assert not result.is_error, result.content
-    return result.content
+    session = Session.create(workdir)
+    try:
+        agent = make_agent(workdir, model, session=session,
+                           permissions=scoped_engine(workdir, "default", allow=[tool], deny=deny))
+        events = [e async for e in query("search", agent)]
+        result = next(e for e in events if isinstance(e, ev.ToolResult))
+        assert not result.is_error, result.content
+        return result.content
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio

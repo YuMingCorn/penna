@@ -296,42 +296,45 @@ async def test_model_switches_record_setting_changed_in_session_jsonl(tmp_path: 
     monkeypatch.setenv("PENNA_HOME", str(fake_home / ".penna"))
 
     session = Session.create(tmp_path, persist=True)
-    alpha = _NamedFakeModel("model-alpha", "http://127.0.0.1:8001/v1")
-    beta = _NamedFakeModel("model-beta", "http://127.0.0.1:8002/v1")
-    pool = ModelPool(
-        nodes={
-            "alpha": ModelNodeConfig(name="alpha", base_url=alpha.base_url, model=alpha.name, tier="tier1"),
-            "beta": ModelNodeConfig(name="beta", base_url=beta.base_url, model=beta.name, tier="tier1"),
-        },
-        routing=RoleRouting(lead="alpha"),
-        instances={"alpha": alpha, "beta": beta},
-    )
-    agent = make_agent(tmp_path, alpha, session=session, model_pool=pool)
-    console = Console(file=StringIO(), force_terminal=False)
-    app = App(console=console, agent=agent, renderer=Renderer(console))
+    try:
+        alpha = _NamedFakeModel("model-alpha", "http://127.0.0.1:8001/v1")
+        beta = _NamedFakeModel("model-beta", "http://127.0.0.1:8002/v1")
+        pool = ModelPool(
+            nodes={
+                "alpha": ModelNodeConfig(name="alpha", base_url=alpha.base_url, model=alpha.name, tier="tier1"),
+                "beta": ModelNodeConfig(name="beta", base_url=beta.base_url, model=beta.name, tier="tier1"),
+            },
+            routing=RoleRouting(lead="alpha"),
+            instances={"alpha": alpha, "beta": beta},
+        )
+        agent = make_agent(tmp_path, alpha, session=session, model_pool=pool)
+        console = Console(file=StringIO(), force_terminal=False)
+        app = App(console=console, agent=agent, renderer=Renderer(console))
 
-    res_use = await cmd_model(app, "use beta")
-    assert res_use is not None and not res_use.error
+        res_use = await cmd_model(app, "use beta")
+        assert res_use is not None and not res_use.error
 
-    res_route = await cmd_model(app, "route lead alpha --scope project")
-    assert res_route is not None and not res_route.error
+        res_route = await cmd_model(app, "route lead alpha --scope project")
+        assert res_route is not None and not res_route.error
 
-    ok, _msg, _style = _set_model_route_instant(app, "lead", "beta", "project")
-    assert ok
+        ok, _msg, _style = _set_model_route_instant(app, "lead", "beta", "project")
+        assert ok
 
-    session.flush()
-    recorded = _read_setting_events(session.path)
-    model_events = [e for e in recorded if e["key"] == "model"]
-    assert len(model_events) == 3
+        session.flush()
+        recorded = _read_setting_events(session.path)
+        model_events = [e for e in recorded if e["key"] == "model"]
+        assert len(model_events) == 3
 
-    assert model_events[0]["old"] == "alpha:model-alpha"
-    assert model_events[0]["new"] == "beta:model-beta"
-    assert model_events[0]["source"] == "/model"
+        assert model_events[0]["old"] == "alpha:model-alpha"
+        assert model_events[0]["new"] == "beta:model-beta"
+        assert model_events[0]["source"] == "/model"
 
-    assert model_events[1]["old"] == "beta:model-beta"
-    assert model_events[1]["new"] == "alpha:model-alpha"
-    assert model_events[1]["source"] == "/model route"
+        assert model_events[1]["old"] == "beta:model-beta"
+        assert model_events[1]["new"] == "alpha:model-alpha"
+        assert model_events[1]["source"] == "/model route"
 
-    assert model_events[2]["old"] == "alpha:model-alpha"
-    assert model_events[2]["new"] == "beta:model-beta"
-    assert model_events[2]["source"] == "model_panel"
+        assert model_events[2]["old"] == "alpha:model-alpha"
+        assert model_events[2]["new"] == "beta:model-beta"
+        assert model_events[2]["source"] == "model_panel"
+    finally:
+        session.close()

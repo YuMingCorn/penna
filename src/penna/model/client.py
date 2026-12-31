@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import math
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -246,53 +247,85 @@ def _rejected_param(body: dict[str, object], message: str) -> str | None:
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
+async def _iter_response_text(resp: httpx.Response) -> AsyncIterator[str]:
+    resp_obj: object = resp
+    if not isinstance(resp_obj, httpx.Response):
+        text_iter = resp.aiter_text()
+        try:
+            async for text in text_iter:
+                yield text
+        finally:
+            if isinstance(text_iter, AsyncGenerator):
+                await text_iter.aclose()
+        return
+    decoder = codecs.getincrementaldecoder(resp.encoding or "utf-8")(errors="replace")
+    byte_iter = resp.aiter_bytes()
+    try:
+        async for chunk in byte_iter:
+            if chunk:
+                decoded = decoder.decode(chunk)
+                if decoded:
+                    yield decoded
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+    finally:
+        if isinstance(byte_iter, AsyncGenerator):
+            await byte_iter.aclose()
+
+
 async def iter_response_lines(resp: httpx.Response) -> AsyncIterator[str]:
     """Split a streamed HTTP response into lines across CRLF, CR, and LF boundaries."""
     pending: list[str] = []
     saw_cr = False
-    async for text in resp.aiter_text():
-        if not text:
-            continue
-        if saw_cr:
-            if pending:
-                yield pending[0] if len(pending) == 1 else "".join(pending)
-                pending.clear()
-            else:
-                yield ""
-            saw_cr = False
-            if text[0] == "\n":
-                text = text[1:]
-                if not text:
-                    continue
-        if "\r" not in text and "\n" not in text:
-            pending.append(text)
-            continue
-        if text[-1] == "\r":
-            saw_cr = True
-            text = text[:-1]
+    text_iter = _iter_response_text(resp)
+    try:
+        async for text in text_iter:
             if not text:
                 continue
+            if saw_cr:
+                if pending:
+                    yield pending[0] if len(pending) == 1 else "".join(pending)
+                    pending.clear()
+                else:
+                    yield ""
+                saw_cr = False
+                if text[0] == "\n":
+                    text = text[1:]
+                    if not text:
+                        continue
             if "\r" not in text and "\n" not in text:
                 pending.append(text)
                 continue
-        parts = text.split("\n") if "\r" not in text else _LINE_END.split(text)
-        if pending:
-            pending.append(parts[0])
-            yield "".join(pending)
-            pending.clear()
-        else:
-            yield parts[0]
-        last = len(parts) - 1
-        for i in range(1, last):
-            yield parts[i]
-        tail = parts[last]
-        if tail:
-            pending.append(tail)
-    if saw_cr:
-        yield pending[0] if len(pending) == 1 else ("".join(pending) if pending else "")
-        yield ""
-    elif pending:
-        yield pending[0] if len(pending) == 1 else "".join(pending)
+            if text[-1] == "\r":
+                saw_cr = True
+                text = text[:-1]
+                if not text:
+                    continue
+                if "\r" not in text and "\n" not in text:
+                    pending.append(text)
+                    continue
+            parts = text.split("\n") if "\r" not in text else _LINE_END.split(text)
+            if pending:
+                pending.append(parts[0])
+                yield "".join(pending)
+                pending.clear()
+            else:
+                yield parts[0]
+            last = len(parts) - 1
+            for i in range(1, last):
+                yield parts[i]
+            tail = parts[last]
+            if tail:
+                pending.append(tail)
+        if saw_cr:
+            yield pending[0] if len(pending) == 1 else ("".join(pending) if pending else "")
+            yield ""
+        elif pending:
+            yield pending[0] if len(pending) == 1 else "".join(pending)
+    finally:
+        if isinstance(text_iter, AsyncGenerator):
+            await text_iter.aclose()
 
 
 _SSE_RESCHEDULE_INTERVAL_S = 0.5
@@ -308,39 +341,9 @@ async def _sse_chunks(
     timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
     enforce_idle = math.isfinite(timeout) and timeout > 0
     lines = iter_response_lines(resp).__aiter__()
-    if not enforce_idle:
-        async for line in lines:
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                if done_flag is not None:
-                    done_flag[0] = True
-                return
-            if not data:
-                continue
-            chunk = loads_untrusted(data)
-            if not isinstance(chunk, dict):
-                raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
-            if chunk.get("error"):
-                err = chunk["error"]
-                message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
-                raise ModelHTTPError(0, scrub_error_text(message, secrets))
-            yield chunk
-        return
-
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-    reschedule_step = min(_SSE_RESCHEDULE_INTERVAL_S, timeout * 0.25)
-    last_reschedule = now
-    timer = asyncio.timeout_at(now + timeout)
     try:
-        async with timer:
-            while True:
-                try:
-                    line = await lines.__anext__()
-                except StopAsyncIteration:
-                    return
+        if not enforce_idle:
+            async for line in lines:
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -353,17 +356,51 @@ async def _sse_chunks(
                 chunk = loads_untrusted(data)
                 if not isinstance(chunk, dict):
                     raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
-                now = loop.time()
-                if now - last_reschedule >= reschedule_step:
-                    timer.reschedule(now + timeout)
-                    last_reschedule = now
                 if chunk.get("error"):
                     err = chunk["error"]
                     message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
                     raise ModelHTTPError(0, scrub_error_text(message, secrets))
                 yield chunk
-    except TimeoutError as exc:
-        raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
+            return
+
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        reschedule_step = min(_SSE_RESCHEDULE_INTERVAL_S, timeout * 0.25)
+        last_reschedule = now
+        timer = asyncio.timeout_at(now + timeout)
+        try:
+            async with timer:
+                while True:
+                    try:
+                        line = await lines.__anext__()
+                    except StopAsyncIteration:
+                        return
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        if done_flag is not None:
+                            done_flag[0] = True
+                        return
+                    if not data:
+                        continue
+                    chunk = loads_untrusted(data)
+                    if not isinstance(chunk, dict):
+                        raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+                    now = loop.time()
+                    if now - last_reschedule >= reschedule_step:
+                        timer.reschedule(now + timeout)
+                        last_reschedule = now
+                    if chunk.get("error"):
+                        err = chunk["error"]
+                        message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                        raise ModelHTTPError(0, scrub_error_text(message, secrets))
+                    yield chunk
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
+    finally:
+        if isinstance(lines, AsyncGenerator):
+            await lines.aclose()
 
 
 from penna.model.json_repair import repair_tool_json
@@ -1162,24 +1199,29 @@ class OpenAIModel:
         done_flag = [False]
         idle_timeout_s = (self.timeout_s if self.timeout_s and self.timeout_s > 0
                           else float_constant("MODEL_REQUEST_TIMEOUT_S"))
-        async for chunk in _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=idle_timeout_s):
-            u = chunk.get("usage")
-            if isinstance(u, dict):
-                usage = u
-            timings = chunk.get("timings")
-            if (isinstance(timings, dict) and isinstance(timings.get("cache_n"), int)
-                    and not isinstance(timings.get("cache_n"), bool)):
-                cache_n = timings["cache_n"]
-            pending, chunk_finish = _parse_choice_delta(chunk, splitter, seen, text_buf, seen_names)
-            if chunk_finish:
-                finish_reason = chunk_finish
-            for event in pending:
-                alert = _guard_event(detector, event)
+        chunks = _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=idle_timeout_s)
+        try:
+            async for chunk in chunks:
+                u = chunk.get("usage")
+                if isinstance(u, dict):
+                    usage = u
+                timings = chunk.get("timings")
+                if (isinstance(timings, dict) and isinstance(timings.get("cache_n"), int)
+                        and not isinstance(timings.get("cache_n"), bool)):
+                    cache_n = timings["cache_n"]
+                pending, chunk_finish = _parse_choice_delta(chunk, splitter, seen, text_buf, seen_names)
+                if chunk_finish:
+                    finish_reason = chunk_finish
+                for event in pending:
+                    alert = _guard_event(detector, event)
+                    if alert is not None:
+                        break
+                    yield event
                 if alert is not None:
                     break
-                yield event
-            if alert is not None:
-                break
+        finally:
+            if isinstance(chunks, AsyncGenerator):
+                await chunks.aclose()
         if usage is not None:
             yield _build_usage_event(usage, cache_n)
         if alert is not None:

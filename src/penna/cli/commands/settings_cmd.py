@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 from collections.abc import Callable
@@ -945,7 +946,14 @@ async def open_settings(app: App, tab: str) -> bool:
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
                           on_constant=on_constant, models=build_models_callbacks(app),
                           views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
-    if not await opener(panel):
+    try:
+        opened = await opener(panel)
+    finally:
+        probe_tasks = [t for t in panel._probe_tasks if isinstance(t, asyncio.Task)]
+        panel.close_panel()
+        if probe_tasks:
+            await asyncio.gather(*probe_tasks, return_exceptions=True)
+    if not opened:
         return False
     if changes:
         latest = {(scope, k): v for scope, k, v in changes}

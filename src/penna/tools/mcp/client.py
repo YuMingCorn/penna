@@ -6,7 +6,7 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import AsyncGenerator, Collection, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -692,15 +692,23 @@ class MCPHttpClient(_MCPBaseClient):
             pass
 
     async def _consume_sse(self, resp: httpx.Response, rid: int) -> _JsonDict:
-        async for msg in iter_sse_messages(resp.aiter_lines()):
-            rpc_msg: _JsonDict = {str(k): v for k, v in msg.items()}
-            if "method" in rpc_msg and "id" in rpc_msg and rpc_msg["id"] is not None:
-                reply = await self._build_server_response(rpc_msg)
-                await self._post_jsonrpc_message(reply)
-                continue
-            if rpc_msg.get("id") != rid or "method" in rpc_msg:
-                continue
-            return self._unpack_response(rpc_msg)
+        raw_lines = resp.aiter_lines()
+        msgs = iter_sse_messages(raw_lines)
+        try:
+            async for msg in msgs:
+                rpc_msg: _JsonDict = {str(k): v for k, v in msg.items()}
+                if "method" in rpc_msg and "id" in rpc_msg and rpc_msg["id"] is not None:
+                    reply = await self._build_server_response(rpc_msg)
+                    await self._post_jsonrpc_message(reply)
+                    continue
+                if rpc_msg.get("id") != rid or "method" in rpc_msg:
+                    continue
+                return self._unpack_response(rpc_msg)
+        finally:
+            if isinstance(msgs, AsyncGenerator):
+                await msgs.aclose()
+            if isinstance(raw_lines, AsyncGenerator):
+                await raw_lines.aclose()
         raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
 
     async def _send_request_once(

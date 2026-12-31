@@ -485,12 +485,15 @@ def test_hook_prompt_passes_schema_and_repairs_json(tmp_path: Path):
 
     # TracedAuxModel forwards output_schema cleanly.
     session = Session.create(tmp_path / "sessions", persist=True, traces_root=tmp_path / "traces", trace_enabled=True)
-    assert session.trace is not None
-    wrapped_model = _SchemaRecordingModel('{"ok": true}')
-    traced_model = traced(wrapped_model, session, "hook_prompt", "lead")
-    reply2 = asyncio.run(ask_model(traced_model, "check again"))
-    assert decision_outcome("before_tool", reply2).block is False
-    assert wrapped_model.calls[0][1] == PROMPT_HOOK_OUTPUT_SCHEMA
+    try:
+        assert session.trace is not None
+        wrapped_model = _SchemaRecordingModel('{"ok": true}')
+        traced_model = traced(wrapped_model, session, "hook_prompt", "lead")
+        reply2 = asyncio.run(ask_model(traced_model, "check again"))
+        assert decision_outcome("before_tool", reply2).block is False
+        assert wrapped_model.calls[0][1] == PROMPT_HOOK_OUTPUT_SCHEMA
+    finally:
+        session.close()
 
 
 # ---------------------------------------------------------------------------
@@ -518,19 +521,22 @@ def test_pool_and_sdk_query_forward_output_schema(tmp_path: Path):
         instances={"lead": model},
     )
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, pool.for_role("lead"), session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
-    spec = OutputSchema(name="answer", schema=SAMPLE_SCHEMA)
+    try:
+        agent = Agent.create(tmp_path, pool.for_role("lead"), session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
+        spec = OutputSchema(name="answer", schema=SAMPLE_SCHEMA)
 
-    async def _run() -> str:
-        final = ""
-        async for ev in query("return json", agent, output_schema=spec):
-            if hasattr(ev, "final_text"):
-                final = ev.final_text
-        return final
+        async def _run() -> str:
+            final = ""
+            async for ev in query("return json", agent, output_schema=spec):
+                if hasattr(ev, "final_text"):
+                    final = ev.final_text
+            return final
 
-    result = asyncio.run(_run())
-    assert result == '{"status":"ok","count":42}'
-    assert captured[0]["response_format"] == spec.to_openai_response_format()
+        result = asyncio.run(_run())
+        assert result == '{"status":"ok","count":42}'
+        assert captured[0]["response_format"] == spec.to_openai_response_format()
+    finally:
+        session.close()
 
 
 # ---------------------------------------------------------------------------
@@ -586,22 +592,25 @@ def test_cli_print_mode_output_schema_validation(
         instances={"lead": model},
     )
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
-    args = parse_args(["-p", "produce structured output", "--output-format", "json", "--output-schema", str(schema_file)])
-    emitted: list[dict[str, Any]] = []
-    out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
-    console = Console(file=io.StringIO())
-    cfg = _make_cfg(tmp_path)
+    try:
+        agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
+        args = parse_args(["-p", "produce structured output", "--output-format", "json", "--output-schema", str(schema_file)])
+        emitted: list[dict[str, Any]] = []
+        out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
+        console = Console(file=io.StringIO())
+        cfg = _make_cfg(tmp_path)
 
-    rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
-    assert rc == expected_rc
-    assert len(emitted) == 1
-    assert emitted[0]["ok"] is expected_ok
-    if expected_ok:
-        assert emitted[0]["structured_output"] == expect_structured
-    else:
-        assert emitted[0]["stop_reason"] == "schema_validation_failed"
-    assert captured[0]["response_format"]["type"] == "json_schema"
+        rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
+        assert rc == expected_rc
+        assert len(emitted) == 1
+        assert emitted[0]["ok"] is expected_ok
+        if expected_ok:
+            assert emitted[0]["structured_output"] == expect_structured
+        else:
+            assert emitted[0]["stop_reason"] == "schema_validation_failed"
+        assert captured[0]["response_format"]["type"] == "json_schema"
+    finally:
+        session.close()
 
 
 def test_cli_print_mode_stream_json_emits_structured_output_on_done(tmp_path: Path):
@@ -624,18 +633,21 @@ def test_cli_print_mode_stream_json_emits_structured_output_on_done(tmp_path: Pa
         instances={"lead": model},
     )
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
-    args = parse_args(["-p", "produce structured output", "--output-format", "stream-json", "--output-schema", str(schema_file)])
-    emitted: list[dict[str, Any]] = []
-    out = JsonOutput(stream=True, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
-    console = Console(file=io.StringIO())
-    cfg = _make_cfg(tmp_path)
+    try:
+        agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
+        args = parse_args(["-p", "produce structured output", "--output-format", "stream-json", "--output-schema", str(schema_file)])
+        emitted: list[dict[str, Any]] = []
+        out = JsonOutput(stream=True, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
+        console = Console(file=io.StringIO())
+        cfg = _make_cfg(tmp_path)
 
-    rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
-    assert rc == 0
-    done_events = [item for item in emitted if item.get("type") == "done"]
-    assert len(done_events) == 1
-    assert done_events[0]["structured_output"] == {"status": "ok", "count": 6}
+        rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
+        assert rc == 0
+        done_events = [item for item in emitted if item.get("type") == "done"]
+        assert len(done_events) == 1
+        assert done_events[0]["structured_output"] == {"status": "ok", "count": 6}
+    finally:
+        session.close()
 
 
 def test_cli_print_mode_stream_json_schema_failure_omits_done(tmp_path: Path):
@@ -658,19 +670,22 @@ def test_cli_print_mode_stream_json_schema_failure_omits_done(tmp_path: Path):
         instances={"lead": model},
     )
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
-    args = parse_args(["-p", "bad structured output", "--output-format", "stream-json", "--output-schema", str(schema_file)])
-    emitted: list[dict[str, Any]] = []
-    out = JsonOutput(stream=True, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
-    console = Console(file=io.StringIO())
-    cfg = _make_cfg(tmp_path)
+    try:
+        agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
+        args = parse_args(["-p", "bad structured output", "--output-format", "stream-json", "--output-schema", str(schema_file)])
+        emitted: list[dict[str, Any]] = []
+        out = JsonOutput(stream=True, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
+        console = Console(file=io.StringIO())
+        cfg = _make_cfg(tmp_path)
 
-    rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
-    assert rc == 1
-    assert not any(item.get("type") == "done" for item in emitted)
-    err_events = [item for item in emitted if item.get("type") == "error"]
-    assert len(err_events) == 1
-    assert err_events[0]["stop_reason"] == "schema_validation_failed"
+        rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
+        assert rc == 1
+        assert not any(item.get("type") == "done" for item in emitted)
+        err_events = [item for item in emitted if item.get("type") == "error"]
+        assert len(err_events) == 1
+        assert err_events[0]["stop_reason"] == "schema_validation_failed"
+    finally:
+        session.close()
 
 
 def test_cli_print_mode_invalid_schema_file_returns_2(tmp_path: Path):
@@ -678,18 +693,21 @@ def test_cli_print_mode_invalid_schema_file_returns_2(tmp_path: Path):
     bad_file.write_text('["not", "an", "object"]', encoding="utf-8")
     model = OpenAIModel(base_url="http://local.test/v1", api_key="test", model="qwen-local")
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model))
-    args = parse_args(["-p", "hi", "--output-format", "json", "--output-schema", str(bad_file)])
-    emitted: list[dict[str, Any]] = []
-    out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
-    console = Console(file=io.StringIO())
-    cfg = _make_cfg(tmp_path)
+    try:
+        agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model))
+        args = parse_args(["-p", "hi", "--output-format", "json", "--output-schema", str(bad_file)])
+        emitted: list[dict[str, Any]] = []
+        out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
+        console = Console(file=io.StringIO())
+        cfg = _make_cfg(tmp_path)
 
-    rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
-    assert rc == 2
-    assert len(emitted) == 1
-    assert emitted[0]["ok"] is False
-    assert emitted[0]["stop_reason"] == "invalid_input"
+        rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
+        assert rc == 2
+        assert len(emitted) == 1
+        assert emitted[0]["ok"] is False
+        assert emitted[0]["stop_reason"] == "invalid_input"
+    finally:
+        session.close()
 
 
 def test_cli_print_mode_degraded_400_still_validates(tmp_path: Path):
@@ -718,19 +736,22 @@ def test_cli_print_mode_degraded_400_still_validates(tmp_path: Path):
         instances={"lead": model},
     )
     session = Session.create(tmp_path / "sessions")
-    agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
-    args = parse_args(["-p", "hi", "--output-format", "json", "--output-schema", str(schema_file)])
-    emitted: list[dict[str, Any]] = []
-    out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
-    console = Console(file=io.StringIO())
-    cfg = _make_cfg(tmp_path)
+    try:
+        agent = Agent.create(tmp_path, model, session, services=RuntimeServices.minimal(tmp_path, model_pool=pool))
+        args = parse_args(["-p", "hi", "--output-format", "json", "--output-schema", str(schema_file)])
+        emitted: list[dict[str, Any]] = []
+        out = JsonOutput(stream=False, session_id=session.id, write=lambda line: emitted.append(json.loads(line)))
+        console = Console(file=io.StringIO())
+        cfg = _make_cfg(tmp_path)
 
-    rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
-    assert rc == 0
-    assert calls == 2
-    assert emitted[0]["ok"] is True
-    assert emitted[0]["structured_output"] == {"status": "ok", "count": 11}
-    assert "response_format" in model.rejected_params
+        rc = asyncio.run(_run_print_mode(args, console, agent, cfg, out, json_out=True))
+        assert rc == 0
+        assert calls == 2
+        assert emitted[0]["ok"] is True
+        assert emitted[0]["structured_output"] == {"status": "ok", "count": 11}
+        assert "response_format" in model.rejected_params
+    finally:
+        session.close()
 
 
 def test_engine_probe_default_structured_capability():

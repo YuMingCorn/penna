@@ -176,40 +176,43 @@ def test_large_png_externalized_deduped_and_hydrated_via_session_and_loop(
     captured: list[dict[str, object]] = []
     pool = _build_echo_pool(captured)
     session = Session.create(workspace, persist=True)
-    agent = make_agent(workspace, model=pool.for_role("lead"), session=session, model_pool=pool)
+    try:
+        agent = make_agent(workspace, model=pool.for_role("lead"), session=session, model_pool=pool)
 
-    async def _run_twice() -> None:
-        async for _ev in query("First send", agent, attachments=[img_att]):
-            pass
-        async for _ev in query("Second send", agent, attachments=[img_att]):
-            pass
+        async def _run_twice() -> None:
+            async for _ev in query("First send", agent, attachments=[img_att]):
+                pass
+            async for _ev in query("Second send", agent, attachments=[img_att]):
+                pass
 
-    asyncio.run(_run_twice())
-    session.flush_pending_disk()
+        asyncio.run(_run_twice())
+        session.flush_pending_disk()
 
-    # WAL stays tiny (< 1 KB per image ref) with zero inline base64 payload
-    wal_text = session.path.read_text(encoding="utf-8")
-    assert "data:image/" not in wal_text
-    assert b64_prefix not in wal_text
-    wal_msg_lines = [
-        json.loads(line)
-        for line in wal_text.splitlines()
-        if line.strip() and '"kind": "message"' in line and '"attachment_ref"' in line
-    ]
-    assert len(wal_msg_lines) == 2
-    for rec in wal_msg_lines:
-        content = rec["message"]["content"]
-        ref_blocks = [b for b in content if isinstance(b, dict) and b.get("type") == ATTACHMENT_REF_TYPE]
-        assert len(ref_blocks) == 1
-        assert len(json.dumps(ref_blocks[0])) < 1024
-        assert ref_blocks[0]["filename"] == "big-photo.png"
+        # WAL stays tiny (< 1 KB per image ref) with zero inline base64 payload
+        wal_text = session.path.read_text(encoding="utf-8")
+        assert "data:image/" not in wal_text
+        assert b64_prefix not in wal_text
+        wal_msg_lines = [
+            json.loads(line)
+            for line in wal_text.splitlines()
+            if line.strip() and '"kind": "message"' in line and '"attachment_ref"' in line
+        ]
+        assert len(wal_msg_lines) == 2
+        for rec in wal_msg_lines:
+            content = rec["message"]["content"]
+            ref_blocks = [b for b in content if isinstance(b, dict) and b.get("type") == ATTACHMENT_REF_TYPE]
+            assert len(ref_blocks) == 1
+            assert len(json.dumps(ref_blocks[0])) < 1024
+            assert ref_blocks[0]["filename"] == "big-photo.png"
 
-    # Exactly ONE .bin file in bundle/attachments/ (SHA-256 dedup)
-    bin_files = list(session.layout.attachments_dir.glob("*.bin"))
-    json_files = list(session.layout.attachments_dir.glob("*.json"))
-    assert len(bin_files) == 1
-    assert len(json_files) == 1
-    assert bin_files[0].read_bytes() == large_png
+        # Exactly ONE .bin file in bundle/attachments/ (SHA-256 dedup)
+        bin_files = list(session.layout.attachments_dir.glob("*.bin"))
+        json_files = list(session.layout.attachments_dir.glob("*.json"))
+        assert len(bin_files) == 1
+        assert len(json_files) == 1
+        assert bin_files[0].read_bytes() == large_png
+    finally:
+        session.close()
 
     # Model request received hydrated data:image/png;base64,... URLs
     assert len(captured) >= 2
@@ -238,20 +241,23 @@ def test_direct_session_append_externalizes_and_ephemeral_stays_inline(
 
     # Persistent session externalizes automatically on append
     s_persist = Session.create(workspace, persist=True)
-    s_persist.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Analyze"},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            ],
-        }
-    )
-    s_persist.flush_pending_disk()
-    wal_text = s_persist.path.read_text(encoding="utf-8")
-    assert "data:image/" not in wal_text
-    assert len(list(s_persist.layout.attachments_dir.glob("*.bin"))) == 1
-    assert s_persist.messages[0]["content"][1]["type"] == ATTACHMENT_REF_TYPE
+    try:
+        s_persist.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Analyze"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }
+        )
+        s_persist.flush_pending_disk()
+        wal_text = s_persist.path.read_text(encoding="utf-8")
+        assert "data:image/" not in wal_text
+        assert len(list(s_persist.layout.attachments_dir.glob("*.bin"))) == 1
+        assert s_persist.messages[0]["content"][1]["type"] == ATTACHMENT_REF_TYPE
+    finally:
+        s_persist.close()
 
     # Ephemeral persist=False session does not write to disk and keeps inline image_url
     s_ephemeral = Session.create(workspace, persist=False)
@@ -281,69 +287,75 @@ def test_missing_or_corrupt_blob_degrades_gracefully_on_resume(
     captured: list[dict[str, object]] = []
     pool = _build_echo_pool(captured)
     session = Session.create(workspace, persist=True)
-    agent = make_agent(workspace, model=pool.for_role("lead"), session=session, model_pool=pool)
+    resumed: Session | None = None
+    try:
+        agent = make_agent(workspace, model=pool.for_role("lead"), session=session, model_pool=pool)
 
-    async def _first() -> None:
-        async for _ev in query("Remember this image", agent, attachments=[img_att]):
-            pass
+        async def _first() -> None:
+            async for _ev in query("Remember this image", agent, attachments=[img_att]):
+                pass
 
-    asyncio.run(_first())
-    session.flush_pending_disk()
+        asyncio.run(_first())
+        session.flush_pending_disk()
 
-    # Delete the blob file on disk before resuming
-    bin_files = list(session.layout.attachments_dir.glob("*.bin"))
-    assert len(bin_files) == 1
-    bin_files[0].unlink()
+        # Delete the blob file on disk before resuming
+        bin_files = list(session.layout.attachments_dir.glob("*.bin"))
+        assert len(bin_files) == 1
+        bin_files[0].unlink()
 
-    resumed = Session.load(workspace, session.id)
-    resumed_agent = make_agent(workspace, model=pool.for_role("lead"), session=resumed, model_pool=pool)
+        resumed = Session.load(workspace, session.id)
+        resumed_agent = make_agent(workspace, model=pool.for_role("lead"), session=resumed, model_pool=pool)
 
-    async def _second() -> None:
-        async for _ev in query("What was in it?", resumed_agent):
-            pass
+        async def _second() -> None:
+            async for _ev in query("What was in it?", resumed_agent):
+                pass
 
-    asyncio.run(_second())
-    assert len(captured) >= 2
-    second_msgs = captured[1]["messages"]
-    assert isinstance(second_msgs, list)
-    first_user_content = [m for m in second_msgs if isinstance(m, dict) and m.get("role") == "user"][0]["content"]
-    assert isinstance(first_user_content, list)
-    notices = [
-        b["text"]
-        for b in first_user_content
-        if isinstance(b, dict) and b.get("type") == "text" and "Missing attachment" in str(b.get("text", ""))
-    ]
-    assert notices
-    assert "ephemeral-shot.png" in str(notices[0])
+        asyncio.run(_second())
+        assert len(captured) >= 2
+        second_msgs = captured[1]["messages"]
+        assert isinstance(second_msgs, list)
+        first_user_content = [m for m in second_msgs if isinstance(m, dict) and m.get("role") == "user"][0]["content"]
+        assert isinstance(first_user_content, list)
+        notices = [
+            b["text"]
+            for b in first_user_content
+            if isinstance(b, dict) and b.get("type") == "text" and "Missing attachment" in str(b.get("text", ""))
+        ]
+        assert notices
+        assert "ephemeral-shot.png" in str(notices[0])
 
-    # Web projection also degrades cleanly without broken url
-    store = SessionAttachmentStore.for_directory(resumed.layout.attachments_dir)
-    projected = project_messages_for_web(
-        resumed.id,
-        resumed.messages,
-        project_id="proj-1",
-        attachment_store=store,
-    )
-    user_proj = projected[0]
-    atts = user_proj["attachments"]
-    assert isinstance(atts, list)
-    assert atts[0]["missing"] is True
-    assert "url" not in atts[0]
-    assert "Missing attachment" in str(atts[0]["notice"])
+        # Web projection also degrades cleanly without broken url
+        store = SessionAttachmentStore.for_directory(resumed.layout.attachments_dir)
+        projected = project_messages_for_web(
+            resumed.id,
+            resumed.messages,
+            project_id="proj-1",
+            attachment_store=store,
+        )
+        user_proj = projected[0]
+        atts = user_proj["attachments"]
+        assert isinstance(atts, list)
+        assert atts[0]["missing"] is True
+        assert "url" not in atts[0]
+        assert "Missing attachment" in str(atts[0]["notice"])
 
-    # Corrupt blob also degrades to explicit text notice
-    bin_files[0].write_bytes(b"corrupted-not-a-png")
-    hydrated = hydrate_messages(
-        resumed.messages,
-        session_id=resumed.id,
-        attachments_dir=resumed.layout.attachments_dir,
-    )
-    corrupt_content = hydrated[0]["content"]
-    assert isinstance(corrupt_content, list)
-    assert any(
-        isinstance(b, dict) and b.get("type") == "text" and "Missing attachment" in str(b.get("text", ""))
-        for b in corrupt_content
-    )
+        # Corrupt blob also degrades to explicit text notice
+        bin_files[0].write_bytes(b"corrupted-not-a-png")
+        hydrated = hydrate_messages(
+            resumed.messages,
+            session_id=resumed.id,
+            attachments_dir=resumed.layout.attachments_dir,
+        )
+        corrupt_content = hydrated[0]["content"]
+        assert isinstance(corrupt_content, list)
+        assert any(
+            isinstance(b, dict) and b.get("type") == "text" and "Missing attachment" in str(b.get("text", ""))
+            for b in corrupt_content
+        )
+    finally:
+        if resumed is not None:
+            resumed.close()
+        session.close()
 
 
 def test_web_upload_large_png_dedupes_in_bundle_and_keeps_wal_small(
@@ -442,18 +454,21 @@ def test_legacy_flat_inline_base64_wal_loads_hydrates_and_renders(
 
     # Session.load + hydrate_messages passes inline image_url unchanged
     loaded = Session.load(workspace, legacy_sid)
-    assert not loaded.layout.is_bundle
-    hydrated = hydrate_messages(
-        loaded.model_messages(),
-        session_id=loaded.id,
-        attachments_dir=loaded.layout.attachments_dir,
-    )
-    assert hydrated[0]["content"][1] == {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+    try:
+        assert not loaded.layout.is_bundle
+        hydrated = hydrate_messages(
+            loaded.model_messages(),
+            session_id=loaded.id,
+            attachments_dir=loaded.layout.attachments_dir,
+        )
+        assert hydrated[0]["content"][1] == {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
 
-    # CLI user_turn_points and archive render cleanly
-    assert loaded.user_turn_points() == [(0, "Legacy image prompt")]
-    turns, _epochs = extract_archive_turns([legacy_record])
-    assert "[image]" in turns[0].messages[0].text
+        # CLI user_turn_points and archive render cleanly
+        assert loaded.user_turn_points() == [(0, "Legacy image prompt")]
+        turns, _epochs = extract_archive_turns([legacy_record])
+        assert "[image]" in turns[0].messages[0].text
+    finally:
+        loaded.close()
 
     # Web surface loads legacy flat session and serves offloaded image
     app = create_app(initial_workdir=workspace, config_dir=cfg_dir)
@@ -481,41 +496,44 @@ def test_archive_marker_compaction_and_rewind_preserve_attachment_ref(
     b64 = base64.b64encode(png).decode("ascii")
 
     session = Session.create(workspace, persist=True)
-    session.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            ],
-        }
-    )
-    session.append({"role": "assistant", "content": "I see the image."})
-    session.append({"role": "user", "content": "Second question"})
-    session.append({"role": "assistant", "content": "Second answer"})
-    session.flush_pending_disk()
+    try:
+        session.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }
+        )
+        session.append({"role": "assistant", "content": "I see the image."})
+        session.append({"role": "user", "content": "Second question"})
+        session.append({"role": "assistant", "content": "Second answer"})
+        session.flush_pending_disk()
 
-    # user_turn_points preserves image-only label
-    assert session.user_turn_points()[0] == (0, "[圖片]")
+        # user_turn_points preserves image-only label
+        assert session.user_turn_points()[0] == (0, "[圖片]")
 
-    # ReadSessionArchive renders compact attachment_ref marker
-    records = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    turns, _epochs = extract_archive_turns(records)
-    first_user_text = turns[0].messages[0].text
-    assert first_user_text.startswith("[attachment: ")
-    assert "image/png" in first_user_text
-    assert f"{len(png)} bytes" in first_user_text
-    assert "data:image/" not in first_user_text
+        # ReadSessionArchive renders compact attachment_ref marker
+        records = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        turns, _epochs = extract_archive_turns(records)
+        first_user_text = turns[0].messages[0].text
+        assert first_user_text.startswith("[attachment: ")
+        assert "image/png" in first_user_text
+        assert f"{len(png)} bytes" in first_user_text
+        assert "data:image/" not in first_user_text
 
-    # Compaction helpers recognize attachment_ref
-    first_content = session.messages[0]["content"]
-    assert image_count(first_content) == 1
-    assert without_images(first_content) == "[image omitted from earlier turn]"
-    assert estimate_tokens([session.messages[0]]) > 100
+        # Compaction helpers recognize attachment_ref
+        first_content = session.messages[0]["content"]
+        assert image_count(first_content) == 1
+        assert without_images(first_content) == "[image omitted from earlier turn]"
+        assert estimate_tokens([session.messages[0]]) > 100
 
-    # Replace (compact) and rewind keep attachment_ref without re-embedding base64
-    session.replace(list(session.messages))
-    session.rewind(2)
-    session.flush_pending_disk()
-    wal_text = session.path.read_text(encoding="utf-8")
-    assert "data:image/" not in wal_text
-    assert session.messages[0]["content"][0]["type"] == ATTACHMENT_REF_TYPE
+        # Replace (compact) and rewind keep attachment_ref without re-embedding base64
+        session.replace(list(session.messages))
+        session.rewind(2)
+        session.flush_pending_disk()
+        wal_text = session.path.read_text(encoding="utf-8")
+        assert "data:image/" not in wal_text
+        assert session.messages[0]["content"][0]["type"] == ATTACHMENT_REF_TYPE
+    finally:
+        session.close()

@@ -951,6 +951,11 @@ class AcpServer:
                 await state.agent.services.aclose()
             except Exception as exc:  # noqa: BLE001
                 self._log(f"Error closing session {state.session_id}: {exc}")
+            finally:
+                try:
+                    state.agent.scope.session.close()
+                except (OSError, RuntimeError) as exc:
+                    self._log(f"Error closing session store {state.session_id}: {exc}")
 
 
 async def _serve_stdio_async(

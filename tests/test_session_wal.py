@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -159,13 +160,17 @@ async def test_an_internal_error_marks_unfinished_calls_as_a_crash_not_a_user_st
         return "edited"
 
     tool = Tool("Edit2", "edit", obj({}), edit, kind="other", read_only=False, auto_allow=False)
+    session = new_session(tmp_path)
     agent = make_agent(tmp_path, FakeModel(call("Edit2", {}, "e1"), text("never")), tools=[tool],
-                       session=new_session(tmp_path), mode="default")
-    with pytest.raises(RuntimeError, match="bug in a stage"):
-        async for _ in query("go", agent, can_use_tool=broken_permission_check):
-            pass
-    assert tool_text(agent.scope.session, "e1") == f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}"
-    assert Session.load(tmp_path, "s1").recovery.unfinished == ()   # 收尾時已補上，也寫了 done
+                       session=session, mode="default")
+    try:
+        with pytest.raises(RuntimeError, match="bug in a stage"):
+            async for _ in query("go", agent, can_use_tool=broken_permission_check):
+                pass
+        assert tool_text(agent.scope.session, "e1") == f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}"
+        assert Session.load(tmp_path, "s1").recovery.unfinished == ()   # 收尾時已補上，也寫了 done
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio
@@ -178,20 +183,24 @@ async def test_an_esc_interrupted_run_reloads_as_a_user_stop_without_a_crash_not
         return "unreachable"
 
     tool = Tool("Slow", "slow", obj({}), slow, kind="other", read_only=False, auto_allow=True)
+    session = new_session(tmp_path)
     agent = make_agent(tmp_path, FakeModel(call("Slow", {}, "c1"), text("ok")), tools=[tool],
-                       session=new_session(tmp_path), mode="bypassPermissions")
+                       session=session, mode="bypassPermissions")
 
     async def run() -> None:
         async for _ in query("go", agent):
             pass
 
-    task = asyncio.create_task(run())
-    await started.wait()
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    loaded = Session.load(tmp_path, "s1")
-    assert tool_text(loaded, "c1") == INTERRUPTED
-    assert not loaded.recovery.crashed and loaded.recovery.notices() == []
+    try:
+        task = asyncio.create_task(run())
+        await started.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        loaded = Session.load(tmp_path, "s1")
+        assert tool_text(loaded, "c1") == INTERRUPTED
+        assert not loaded.recovery.crashed and loaded.recovery.notices() == []
+    finally:
+        session.close()
 
 
 # ---- 沒結束的請求 ------------------------------------------------------------------------------
@@ -275,11 +284,15 @@ async def test_a_clean_shutdown_with_a_background_subagent_leaves_no_orphans(tmp
             for e in events:
                 yield e
 
-    agent = make_agent(tmp_path, Brain(), session=new_session(tmp_path), mode="bypassPermissions")
+    session = new_session(tmp_path)
+    agent = make_agent(tmp_path, Brain(), session=session, mode="bypassPermissions")
     agent.enable_subagents()
-    async for _ in query("go", agent):
-        pass
-    await agent.services.aclose()   # 結束時收掉背景工作
+    try:
+        async for _ in query("go", agent):
+            pass
+    finally:
+        await agent.services.aclose()   # 結束時收掉背景工作
+        session.close()
     monkeypatch.setattr(session_module, "PROCESS_ID", "restarted-process")   # 重啟後載入：這個行程的工作也可能是孤兒
     loaded = Session.load(tmp_path, "s1")
     assert loaded.recovery.orphans == () and not loaded.recovery.crashed
@@ -310,7 +323,8 @@ async def test_background_bash_start_and_finish_are_recorded(tmp_path):
     script.write_text("print('hi')\n", encoding="utf-8")
     turns = [call("Bash", {"command": f'"{sys.executable}" "{script}"', "run_in_background": True}, "b1"),
              text("ok")]
-    agent = make_agent(tmp_path, FakeModel(*turns), session=new_session(tmp_path), mode="bypassPermissions")
+    session = new_session(tmp_path)
+    agent = make_agent(tmp_path, FakeModel(*turns), session=session, mode="bypassPermissions")
     try:
         async for _ in query("go", agent):
             pass
@@ -320,6 +334,7 @@ async def test_background_bash_start_and_finish_are_recorded(tmp_path):
             await asyncio.sleep(0.05)
     finally:
         await agent.services.aclose()
+        session.close()
     kinds = [json.loads(line) for line in agent.scope.session.path.read_text(encoding="utf-8").splitlines()]
     started = [r for r in kinds if r["kind"] == "bg_task_started"]
     finished = [r for r in kinds if r["kind"] == "bg_task_finished"]
@@ -342,10 +357,14 @@ async def test_checkpoints_and_usage_are_logged_and_the_checkpoint_list_survives
     turns = [call("Write", {"file_path": "b.txt", "content": "new\n"}, "w1") + [ev.Usage(prompt_tokens=7, total_tokens=10,
                                                                                          completion_tokens=3)],
              text("done") + [ev.Usage(prompt_tokens=11, completion_tokens=2, total_tokens=13)]]
-    agent = make_agent(tmp_path, FakeModel(*turns), session=new_session(tmp_path), mode="bypassPermissions",
+    session = new_session(tmp_path)
+    agent = make_agent(tmp_path, FakeModel(*turns), session=session, mode="bypassPermissions",
                        checkpoints=CheckpointManager(tmp_path))
-    async for _ in query("go", agent):
-        pass
+    try:
+        async for _ in query("go", agent):
+            pass
+    finally:
+        session.close()
     records = [json.loads(line) for line in agent.scope.session.path.read_text(encoding="utf-8").splitlines()]
     [cp] = [r for r in records if r["kind"] == "checkpoint"]
     assert cp["files"] == ["a.txt"] and cp["file_count"] == 1   # 拍快照時和 HEAD 不同的檔案
@@ -396,3 +415,202 @@ def test_first_append_creates_session_file_before_returning_inside_event_loop(tm
     s.close(timeout=5.0)
     loaded = Session.load(tmp_path, "fresh_crash_safe")
     assert [m["content"] for m in loaded.messages] == ["must survive immediate kill", "queued reply"]
+
+
+# ---- WAL fsync thread lifecycle & leak guards -------------------------------------------------
+
+def test_close_joins_bg_fsync_worker_even_when_exit_is_delayed_after_notify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session.close() must not return until _bg_fsync_worker OS thread has actually exited."""
+    from tests.conftest import assert_no_leaked_wal_threads, snapshot_wal_threads
+
+    s = new_session(tmp_path, "fsync_delayed_exit")
+    before = snapshot_wal_threads()
+    worker_started = threading.Event()
+    release_exit = threading.Event()
+    fsync_called = threading.Event()
+
+    def _delayed_fsync(_path: Path) -> None:
+        fsync_called.set()
+
+    orig_worker = Session._bg_fsync_worker
+
+    def _wrapped_worker(self: Session) -> None:
+        worker_started.set()
+        orig_worker(self)
+        # Simulate OS thread still alive after notify_all() and _fsync_active=False.
+        release_exit.wait(timeout=5.0)
+
+    monkeypatch.setattr(session_module, "_fsync_path", _delayed_fsync)
+    monkeypatch.setattr(Session, "_bg_fsync_worker", _wrapped_worker)
+
+    try:
+        s._schedule_bg_fsync()
+        assert worker_started.wait(timeout=5.0)
+        assert fsync_called.wait(timeout=5.0)
+        with s._fsync_cond:
+            worker_threads = list(s._fsync_threads)
+        assert len(worker_threads) == 1
+        worker_thread = worker_threads[0]
+        assert worker_thread.is_alive()
+
+        close_finished = threading.Event()
+
+        def _do_close() -> None:
+            s.close(timeout=5.0)
+            close_finished.set()
+
+        closer = threading.Thread(target=_do_close, daemon=True)
+        closer.start()
+        # Even though _fsync_dirty and _fsync_in_flight are already cleared,
+        # close() must stay blocked while the worker thread is still alive.
+        assert not close_finished.wait(timeout=0.3)
+        assert worker_thread.is_alive()
+
+        release_exit.set()
+        closer.join(timeout=5.0)
+        assert close_finished.is_set()
+        assert not worker_thread.is_alive()
+        assert_no_leaked_wal_threads(before)
+    finally:
+        release_exit.set()
+        s.close(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_rapid_durable_writes_followed_by_close_leave_zero_wal_threads(tmp_path: Path) -> None:
+    """Rapid DURABLE_KINDS writes inside an event loop followed immediately by close() leak no threads."""
+    from tests.conftest import assert_no_leaked_wal_threads, snapshot_wal_threads
+
+    before = snapshot_wal_threads()
+    s = new_session(tmp_path, "rapid_durable")
+    try:
+        for i in range(10):
+            s.log("checkpoint", id=i + 1, tree_sha=f"sha-{i}", label=f"cp-{i}", turn=i, files=[], file_count=0)
+    finally:
+        s.close(timeout=5.0)
+    assert_no_leaked_wal_threads(before)
+
+
+def test_close_is_idempotent_and_recovers_after_zero_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out close(timeout=0.0) keeps still-alive fsync threads tracked so retry close() joins them."""
+    from tests.conftest import assert_no_leaked_wal_threads, snapshot_wal_threads
+
+    s = new_session(tmp_path, "close_retry")
+    before = snapshot_wal_threads()
+    entered_fsync = threading.Event()
+    release_fsync = threading.Event()
+
+    def _blocking_fsync(_path: Path) -> None:
+        entered_fsync.set()
+        release_fsync.wait(timeout=5.0)
+
+    monkeypatch.setattr(session_module, "_fsync_path", _blocking_fsync)
+
+    try:
+        s._schedule_bg_fsync()
+        assert entered_fsync.wait(timeout=5.0)
+        with s._fsync_cond:
+            tracked = list(s._fsync_threads)
+        assert len(tracked) == 1
+        worker_thread = tracked[0]
+
+        s.close(timeout=0.0)
+        assert worker_thread.is_alive()
+        with s._fsync_cond:
+            assert worker_thread in s._fsync_threads
+
+        release_fsync.set()
+        s.close(timeout=2.0)
+        assert not worker_thread.is_alive()
+        s.close(timeout=2.0)
+        assert_no_leaked_wal_threads(before)
+    finally:
+        release_fsync.set()
+        s.close(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_post_close_durable_write_never_spawns_fsync_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After close(), a durable write runs fsync synchronously without spawning penna-wal-fsync-*."""
+    import os
+
+    from tests.conftest import assert_no_leaked_wal_threads, snapshot_wal_threads
+
+    fsync_path_calls: list[Path] = []
+    inline_fsync_fds: list[int] = []
+    orig_os_fsync = os.fsync
+
+    def _record_fsync_path(path: Path) -> None:
+        fsync_path_calls.append(path)
+
+    def _record_os_fsync(fd: int) -> None:
+        inline_fsync_fds.append(fd)
+        orig_os_fsync(fd)
+
+    monkeypatch.setattr(session_module, "_fsync_path", _record_fsync_path)
+    monkeypatch.setattr(session_module.os, "fsync", _record_os_fsync)
+
+    s = new_session(tmp_path, "post_close_durable")
+    s.append({"role": "user", "content": "before close"})
+    s.close(timeout=5.0)
+    inline_fsync_fds.clear()
+    fsync_path_calls.clear()
+
+    before = snapshot_wal_threads()
+    s.log("checkpoint", id=1, tree_sha="after-close", label="after", turn=1, files=[], file_count=0)
+    assert len(inline_fsync_fds) == 1
+    assert fsync_path_calls == []
+    assert_no_leaked_wal_threads(before)
+
+    s._schedule_bg_fsync()
+    assert fsync_path_calls == [s.path]
+    assert_no_leaked_wal_threads(before)
+
+
+def test_assert_no_leaked_wal_threads_detects_leak() -> None:
+    """Negative self-test: assert_no_leaked_wal_threads raises AssertionError on a live penna-wal-* thread."""
+    from tests.conftest import assert_no_leaked_wal_threads, snapshot_wal_threads
+
+    before = snapshot_wal_threads()
+    stop = threading.Event()
+    started = threading.Event()
+
+    def _hold() -> None:
+        started.set()
+        stop.wait(timeout=5.0)
+
+    leaked = threading.Thread(target=_hold, name="penna-wal-selftest-leak", daemon=True)
+    leaked.start()
+    try:
+        assert started.wait(timeout=5.0)
+        with pytest.raises(AssertionError, match="penna-wal-selftest-leak"):
+            assert_no_leaked_wal_threads(before)
+    finally:
+        stop.set()
+        leaked.join(timeout=5.0)
+    assert_no_leaked_wal_threads(before)
+
+
+@pytest.mark.asyncio
+async def test_assert_no_leaked_asyncio_tasks_detects_leak() -> None:
+    """Negative self-test: assert_no_leaked_asyncio_tasks catches a live pending asyncio task."""
+    from tests.conftest import assert_no_leaked_asyncio_tasks
+
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    leaked = asyncio.create_task(asyncio.sleep(60), name="penna-selftest-leaked-task")
+    try:
+        with pytest.raises(AssertionError, match="penna-selftest-leaked-task"):
+            assert_no_leaked_asyncio_tasks(loop, current=current)
+    finally:
+        leaked.cancel()
+        await asyncio.gather(leaked, return_exceptions=True)

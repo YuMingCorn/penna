@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+from collections.abc import Iterator
+
 import pytest
 
 # 共用輔助函式搬到 tests/helpers 後仍帶 assert：pytest 只改寫測試檔，不登記的話這些 assert 失敗時只剩一行 AssertionError，看不到比對細節
@@ -44,3 +48,72 @@ def _no_node_key_variables_carried_between_tests():
             del os.environ[name]
         else:
             os.environ[name] = before[name]
+
+
+def snapshot_wal_threads() -> set[tuple[int | None, str]]:
+    """Capture alive (ident, name) pairs for Penna WAL background threads."""
+    return {
+        (t.ident, t.name)
+        for t in threading.enumerate()
+        if t.is_alive() and t.name.startswith("penna-wal-")
+    }
+
+
+def assert_no_leaked_wal_threads(before: set[tuple[int | None, str]]) -> None:
+    """Assert no new Penna WAL background threads remain alive relative to before."""
+    leaked = snapshot_wal_threads() - before
+    assert leaked == set(), (
+        f"Leaked penna-wal-* threads: {sorted(leaked, key=lambda item: (item[1], item[0] or -1))}"
+    )
+
+
+def assert_no_leaked_asyncio_tasks(
+    loop: asyncio.AbstractEventLoop,
+    current: asyncio.Task[object] | None = None,
+) -> None:
+    """Assert no pending asyncio tasks remain on loop other than current, cancelling any leaked tasks."""
+    leaked = [t for t in asyncio.all_tasks(loop) if not t.done() and t is not current]
+    if not leaked:
+        return
+    names = [f"{t.get_name()} ({t.get_coro()!r})" for t in leaked]
+    for task in leaked:
+        task.cancel()
+    if not loop.is_closed() and not loop.is_running():
+        loop.run_until_complete(asyncio.gather(*leaked, return_exceptions=True))
+    raise AssertionError(f"Leaked pending asyncio tasks: {names}")
+
+
+@pytest.fixture(autouse=True)
+def _assert_no_leaked_wal_threads() -> Iterator[None]:
+    """Fail any test that leaves a newly spawned penna-wal-* thread alive at teardown."""
+    before = snapshot_wal_threads()
+    yield
+    assert_no_leaked_wal_threads(before)
+
+
+_PYTEST_ASYNCIO_RUNNER_FIXTURES = (
+    "_function_scoped_runner",
+    "_class_scoped_runner",
+    "_module_scoped_runner",
+    "_package_scoped_runner",
+    "_session_scoped_runner",
+)
+
+
+@pytest.fixture(autouse=True)
+def _assert_no_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail async tests that leave pending asyncio tasks before pytest-asyncio closes the loop."""
+    runner: asyncio.Runner | None = None
+    for name in _PYTEST_ASYNCIO_RUNNER_FIXTURES:
+        if name in request.fixturenames:
+            candidate = request.getfixturevalue(name)
+            if isinstance(candidate, asyncio.Runner):
+                runner = candidate
+                break
+    yield
+    if runner is None:
+        return
+    loop = runner.get_loop()
+    if loop.is_closed():
+        return
+    assert_no_leaked_asyncio_tasks(loop)
