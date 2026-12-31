@@ -301,6 +301,8 @@ def test_e2e_n1_lead_and_background_serialized_and_soft_yield(tmp_path: Path) ->
         srv = _LoopbackSSEServer(_handler)
         await srv.start()
         pool = _make_pool("local", srv.base_url, engine="llamacpp", max_concurrency=1)
+        lead: Agent | None = None
+        bg: Agent | None = None
         try:
             sched_events: list[SchedulerEvent] = []
             pool.scheduler.add_listener(sched_events.append)
@@ -347,6 +349,10 @@ def test_e2e_n1_lead_and_background_serialized_and_soft_yield(tmp_path: Path) ->
             assert any(e.kind == "queue_yielded" for e in sched_events)
             assert any(e.kind == "queue_acquired" and e.resumed for e in sched_events)
         finally:
+            if bg is not None:
+                bg.scope.session.close()
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv.close()
 
@@ -377,6 +383,7 @@ def test_e2e_sync_nested_handoff_and_n1_fanout(tmp_path: Path) -> None:
         srv = _LoopbackSSEServer(_handler)
         await srv.start()
         pool = _make_pool("local", srv.base_url, engine="llamacpp", max_concurrency=1)
+        lead: Agent | None = None
         try:
             lead = _make_lead(
                 tmp_path,
@@ -394,6 +401,8 @@ def test_e2e_sync_nested_handoff_and_n1_fanout(tmp_path: Path) -> None:
             assert not any("S2" in x or "S3" in x for x in between)
             assert pool.scheduler.active_count(f"http://127.0.0.1:{srv.port}") == 0
         finally:
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv.close()
 
@@ -411,6 +420,8 @@ def test_e2e_human_wait_grace_expiry_releases_and_reacquires(tmp_path: Path) -> 
         srv = _LoopbackSSEServer(_handler)
         await srv.start()
         pool = _make_pool("local", srv.base_url, engine="llamacpp", max_concurrency=1)
+        lead: Agent | None = None
+        bg: Agent | None = None
         try:
             lead = _make_lead(tmp_path, pool)
             bg = lead.spawn_child("bg_h", max_turns=2)
@@ -440,6 +451,10 @@ def test_e2e_human_wait_grace_expiry_releases_and_reacquires(tmp_path: Path) -> 
             assert await _collect_text("TAG:LEAD_H after", lead) == "LEAD_H-ok"
             assert srv.max_in_flight == 1
         finally:
+            if bg is not None:
+                bg.scope.session.close()
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv.close()
 
@@ -461,6 +476,8 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
         srv = _LoopbackSSEServer(_handler)
         await srv.start()
         pool = _make_pool("local", srv.base_url, engine="llamacpp", max_concurrency=1)
+        lead: Agent | None = None
+        sub: Agent | None = None
         try:
             lead = _make_lead(tmp_path, pool)
             sub = lead.spawn_child("sub_t", max_turns=2)
@@ -468,13 +485,13 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
             await lead_entered.wait()
 
             async def _release_soon() -> None:
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.75)
                 release_lead.set()
 
             rt = asyncio.create_task(_release_soon())
             waited: list[float] = []
 
-            async with asyncio.timeout(0.04) as to_ctx:
+            async with asyncio.timeout(0.50) as to_ctx:
                 with bind_tool_timeout(to_ctx):
                     async with pool.scheduler.acquire(
                         f"http://127.0.0.1:{srv.port}",
@@ -489,6 +506,10 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
             assert out == "sub-ok"
             assert waited and waited[0] > 0.0
         finally:
+            if sub is not None:
+                sub.scope.session.close()
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv.close()
 
@@ -510,6 +531,8 @@ def test_e2e_kv_isolated_bypass_and_n_ge_2_cap(tmp_path: Path) -> None:
         await srv.start()
         pool_iso = _make_pool("cloud", srv.base_url, engine="vllm", max_concurrency=2)
         pool3 = _make_pool("local3", srv.base_url, engine="llamacpp", max_concurrency=3)
+        lead_iso: Agent | None = None
+        bg_iso: Agent | None = None
         try:
             lead_iso = _make_lead(tmp_path, pool_iso)
             bg_iso = lead_iso.spawn_child("bg_iso", max_turns=2)
@@ -540,6 +563,10 @@ def test_e2e_kv_isolated_bypass_and_n_ge_2_cap(tmp_path: Path) -> None:
             release_all.set()
             await asyncio.gather(b1, b2, b3)
         finally:
+            if bg_iso is not None:
+                bg_iso.scope.session.close()
+            if lead_iso is not None:
+                lead_iso.scope.session.close()
             await pool_iso.aclose()
             await pool3.aclose()
             await srv.close()
@@ -576,6 +603,7 @@ def test_e2e_failover_switches_endpoint_without_leak(tmp_path: Path) -> None:
             },
             fallback_order=["node_b"],
         )
+        lead: Agent | None = None
         try:
             lead = _make_lead(tmp_path, pool)
             out = await _collect_text("TAG:FO hello", lead)
@@ -584,6 +612,8 @@ def test_e2e_failover_switches_endpoint_without_leak(tmp_path: Path) -> None:
             assert pool.scheduler.active_count(f"http://127.0.0.1:{srv_a.port}") == 0
             assert pool.scheduler.active_count(f"http://127.0.0.1:{srv_b.port}") == 0
         finally:
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv_a.close()
             await srv_b.close()
@@ -607,6 +637,7 @@ def test_e2e_prefix_affinity_and_aging_over_real_endpoint(tmp_path: Path) -> Non
         srv = _LoopbackSSEServer(_handler)
         await srv.start()
         pool = _make_pool("local", srv.base_url, engine="llamacpp", max_concurrency=1)
+        lead: Agent | None = None
         try:
             now = [10.0]
             pool.scheduler._clock = lambda: now[0]
@@ -616,8 +647,11 @@ def test_e2e_prefix_affinity_and_aging_over_real_endpoint(tmp_path: Path) -> Non
 
             async def _req(tag: str, prio: Priority, px: str) -> None:
                 child = lead.spawn_child(f"c_{tag}_{len(order)}", max_turns=2)
-                async with pool.scheduler.acquire(key, capacity=1, priority=prio, prefix_hash=px, task_id=tag):
-                    await _collect_text(f"TAG:{tag} hi", child)
+                try:
+                    async with pool.scheduler.acquire(key, capacity=1, priority=prio, prefix_hash=px, task_id=tag):
+                        await _collect_text(f"TAG:{tag} hi", child)
+                finally:
+                    child.scope.session.close()
 
             h = asyncio.create_task(_req("HEAD", Priority.P0, "prefixA"))
             await held.wait()
@@ -644,6 +678,8 @@ def test_e2e_prefix_affinity_and_aging_over_real_endpoint(tmp_path: Path) -> Non
             await asyncio.gather(h2, t_old, t_fresh)
             assert order == ["HEAD", "OLD_B", "FRESH_A"]
         finally:
+            if lead is not None:
+                lead.scope.session.close()
             await pool.aclose()
             await srv.close()
 

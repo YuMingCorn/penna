@@ -324,19 +324,21 @@ def test_single_150k_subagent_report_writes_context_pointer(tmp_path: Path) -> N
     assert len(payload) == 150_000
     done = ev.Done(stop_reason="end_turn", final_text=payload, turns=2)
     session = Session.create(tmp_path, persist=True)
+    try:
+        report, stop, turns, _preview = format_subagent_report("sub1", done, "", child_session=session)
+        assert stop == "end_turn"
+        assert turns == 2
+        assert len(report) < 101_000
+        assert canary not in report
 
-    report, stop, turns, _preview = format_subagent_report("sub1", done, "", child_session=session)
-    assert stop == "end_turn"
-    assert turns == 2
-    assert len(report) < 101_000
-    assert canary not in report
-
-    ptr_path = _extract_pointer_path(report)
-    assert ptr_path.is_file()
-    saved = ptr_path.read_text(encoding="utf-8")
-    assert len(saved) == 150_000
-    assert canary in saved
-    assert saved.endswith("Z" * 100)
+        ptr_path = _extract_pointer_path(report)
+        assert ptr_path.is_file()
+        saved = ptr_path.read_text(encoding="utf-8")
+        assert len(saved) == 150_000
+        assert canary in saved
+        assert saved.endswith("Z" * 100)
+    finally:
+        session.close()
 
 
 # ==================================================================================================
@@ -347,77 +349,80 @@ def test_single_150k_subagent_report_writes_context_pointer(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_eight_40k_bg_subagents_fit_budget_and_preserve_all_pointers(tmp_path: Path) -> None:
     session = Session.create(tmp_path, persist=True)
-    records: list[TaskRecord] = []
-    expected: dict[str, tuple[str, str, str]] = {}
+    try:
+        records: list[TaskRecord] = []
+        expected: dict[str, tuple[str, str, str]] = {}
 
-    for i in range(1, 9):
-        head_c = f"HEAD_CANARY_{i}"
-        mid_c = f"MID_CANARY_{i}"
-        tail_c = f"TAIL_CANARY_{i}"
-        body = (
-            head_c
-            + ("H" * 19_000)
-            + mid_c
-            + ("M" * 20_000)
-            + tail_c
-            + ("T" * (40_000 - len(head_c) - 19_000 - len(mid_c) - 20_000 - len(tail_c)))
+        for i in range(1, 9):
+            head_c = f"HEAD_CANARY_{i}"
+            mid_c = f"MID_CANARY_{i}"
+            tail_c = f"TAIL_CANARY_{i}"
+            body = (
+                head_c
+                + ("H" * 19_000)
+                + mid_c
+                + ("M" * 20_000)
+                + tail_c
+                + ("T" * (40_000 - len(head_c) - 19_000 - len(mid_c) - 20_000 - len(tail_c)))
+            )
+            assert len(body) == 40_000
+            tid = f"task_{i}"
+            expected[tid] = (head_c, mid_c, tail_c)
+            records.append(TaskRecord(id=tid, name=f"Agent sub{i}: worker {i}", state="completed", result=SubagentReport(body)))
+
+        rendered = _background_task_text(records, session=session)
+        assert len(rendered) <= MAX_BG_NOTICE_BATCH_CHARS
+
+        blocks = re.findall(r'<background-task-done id="(task_\d+)" state="completed">(.*?)</background-task-done>', rendered, re.S)
+        assert len(blocks) == 8
+        seen_ids = {tid for tid, _ in blocks}
+        assert seen_ids == set(expected)
+
+        for tid, block in blocks:
+            head_c, mid_c, tail_c = expected[tid]
+            assert head_c in block
+            ptr = _extract_pointer_path(block)
+            assert ptr.is_file()
+            full = ptr.read_text(encoding="utf-8")
+            assert head_c in full and mid_c in full and tail_c in full
+
+        # Also verify full_output_path reuse for a 150k report already spilled by format_subagent_report_with_spill.
+        big_canary = "BG_150K_CANARY_AT_110K"
+        big_full = ("B" * 110_000) + big_canary + ("E" * (150_000 - 110_000 - len(big_canary)))
+        big_path = tmp_path / "already-spilled-150k.txt"
+        big_path.write_text(big_full, encoding="utf-8")
+        big_rec = TaskRecord(
+            id="task_99",
+            name="Agent sub99: giant",
+            state="completed",
+            result=SubagentReport(big_full[:100_000] + "\n…(truncated)", full_output_path=big_path),
         )
-        assert len(body) == 40_000
-        tid = f"task_{i}"
-        expected[tid] = (head_c, mid_c, tail_c)
-        records.append(TaskRecord(id=tid, name=f"Agent sub{i}: worker {i}", state="completed", result=SubagentReport(body)))
+        big_rendered = _background_task_text([big_rec], session=session)
+        assert str(big_path) in big_rendered
+        assert "150000 chars" in big_rendered
+        assert big_canary in big_path.read_text(encoding="utf-8")
 
-    rendered = _background_task_text(records, session=session)
-    assert len(rendered) <= MAX_BG_NOTICE_BATCH_CHARS
+        # End-to-end drain inside query() into a lead with a 64k-char budget succeeds without error.
+        model = FakeModel(text("All 8 reports received with pointers."))
+        agent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
+        runner = agent.services.background_tasks
+        for i in range(1, 9):
+            head_c, mid_c, tail_c = expected[f"task_{i}"]
+            body = f"{head_c}" + ("x" * 19_900) + mid_c + ("y" * 19_900) + tail_c
+            await runner.submit(f"Agent sub{i}: bg {i}", lambda b=body: asyncio.sleep(0, result=SubagentReport(b)), owner=agent.scope.task_owner)
+        for _ in range(100):
+            if runner.live_count() == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert runner.live_count() == 0
 
-    blocks = re.findall(r'<background-task-done id="(task_\d+)" state="completed">(.*?)</background-task-done>', rendered, re.S)
-    assert len(blocks) == 8
-    seen_ids = {tid for tid, _ in blocks}
-    assert seen_ids == set(expected)
-
-    for tid, block in blocks:
-        head_c, mid_c, tail_c = expected[tid]
-        assert head_c in block
-        ptr = _extract_pointer_path(block)
-        assert ptr.is_file()
-        full = ptr.read_text(encoding="utf-8")
-        assert head_c in full and mid_c in full and tail_c in full
-
-    # Also verify full_output_path reuse for a 150k report already spilled by format_subagent_report_with_spill.
-    big_canary = "BG_150K_CANARY_AT_110K"
-    big_full = ("B" * 110_000) + big_canary + ("E" * (150_000 - 110_000 - len(big_canary)))
-    big_path = tmp_path / "already-spilled-150k.txt"
-    big_path.write_text(big_full, encoding="utf-8")
-    big_rec = TaskRecord(
-        id="task_99",
-        name="Agent sub99: giant",
-        state="completed",
-        result=SubagentReport(big_full[:100_000] + "\n…(truncated)", full_output_path=big_path),
-    )
-    big_rendered = _background_task_text([big_rec], session=session)
-    assert str(big_path) in big_rendered
-    assert "150000 chars" in big_rendered
-    assert big_canary in big_path.read_text(encoding="utf-8")
-
-    # End-to-end drain inside query() into a lead with a 64k-char budget succeeds without error.
-    model = FakeModel(text("All 8 reports received with pointers."))
-    agent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
-    runner = agent.services.background_tasks
-    for i in range(1, 9):
-        head_c, mid_c, tail_c = expected[f"task_{i}"]
-        body = f"{head_c}" + ("x" * 19_900) + mid_c + ("y" * 19_900) + tail_c
-        await runner.submit(f"Agent sub{i}: bg {i}", lambda b=body: asyncio.sleep(0, result=SubagentReport(b)), owner=agent.scope.task_owner)
-    for _ in range(100):
-        if runner.live_count() == 0:
-            break
-        await asyncio.sleep(0.01)
-    assert runner.live_count() == 0
-
-    out_events = [e async for e in query("Summarize results", agent)]
-    done_ev = next(e for e in out_events if isinstance(e, ev.Done))
-    assert done_ev.stop_reason == "end_turn"
-    user_msg = str(model.requests[0][-1]["content"])
-    assert len(user_msg) <= MAX_BG_NOTICE_BATCH_CHARS + 500
-    for i in range(1, 9):
-        assert f"HEAD_CANARY_{i}" in user_msg
-        assert f"task_{i}" in user_msg
+        out_events = [e async for e in query("Summarize results", agent)]
+        done_ev = next(e for e in out_events if isinstance(e, ev.Done))
+        assert done_ev.stop_reason == "end_turn"
+        user_msg = str(model.requests[0][-1]["content"])
+        assert len(user_msg) <= MAX_BG_NOTICE_BATCH_CHARS + 500
+        for i in range(1, 9):
+            assert f"HEAD_CANARY_{i}" in user_msg
+            assert f"task_{i}" in user_msg
+    finally:
+        session.close()

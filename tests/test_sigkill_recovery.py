@@ -77,36 +77,42 @@ async def test_a_hard_killed_run_reloads_with_an_honest_recovery_report(tmp_path
     path.write_bytes(data[:last + (len(data) - last) // 2])
 
     session = Session.load(work, session_id)   # 不崩潰
-    rec = session.recovery
-    assert any("只寫了一半" in w for w in rec.warnings) and path.read_bytes().endswith(b"\n")
-    [unfinished] = rec.unfinished
-    assert (unfinished.name, unfinished.stopped_by_user, unfinished.may_have_changed_files) == ("Migrate", False, True)
-    assert rec.cut_off and rec.crashed
-    assert [(o.kind, o.id) for o in rec.orphans] == [("background subagent", "task_1")]
-    notices = "\n".join(rec.notices())
-    assert "沒有正常結束" in notices and "Migrate" in notices and "task_1" in notices
+    again: Session | None = None
+    try:
+        rec = session.recovery
+        assert any("只寫了一半" in w for w in rec.warnings) and path.read_bytes().endswith(b"\n")
+        [unfinished] = rec.unfinished
+        assert (unfinished.name, unfinished.stopped_by_user, unfinished.may_have_changed_files) == ("Migrate", False, True)
+        assert rec.cut_off and rec.crashed
+        assert [(o.kind, o.id) for o in rec.orphans] == [("background subagent", "task_1")]
+        notices = "\n".join(rec.notices())
+        assert "沒有正常結束" in notices and "Migrate" in notices and "task_1" in notices
 
-    # 重啟：用載入的對話建立 agent，/rewind 用的檢查點清單從存檔重建
-    model = FakeModel(text("I will check git status before anything else."))
-    agent = make_agent(work, model, session=session, checkpoints=CheckpointManager(work))
-    manager = agent.services.checkpoints
-    assert manager is not None
-    [cp] = manager.list()
-    assert cp.label and "made.txt" not in cp.files   # 快照在寫檔之前
-    assert manager.rewind(cp.id) == cp
-    assert not (work / "made.txt").exists() and (work / "keep.txt").read_text(encoding="utf-8") == "v1\n"
+        # 重啟：用載入的對話建立 agent，/rewind 用的檢查點清單從存檔重建
+        model = FakeModel(text("I will check git status before anything else."))
+        agent = make_agent(work, model, session=session, checkpoints=CheckpointManager(work))
+        manager = agent.services.checkpoints
+        assert manager is not None
+        [cp] = manager.list()
+        assert cp.label and "made.txt" not in cp.files   # 快照在寫檔之前
+        assert manager.rewind(cp.id) == cp
+        assert not (work / "made.txt").exists() and (work / "keep.txt").read_text(encoding="utf-8") == "v1\n"
 
-    # 下一次請求：模型看到崩潰的工具結果、沒結束的請求說明與孤兒任務
-    async for _ in query("what happened?", agent):
-        pass
-    sent = model.requests[0]
-    tool_result = next(m["content"] for m in sent if m.get("tool_call_id") == unfinished.tool_call_id)
-    assert tool_result == f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}"
-    assert any(m.get("role") == "assistant" and m.get("content") == CUT_OFF_NOTE for m in sent)
-    user = sent[-1]
-    assert user["role"] == "user" and "<session-recovered>" in user["content"] and "task_1" in user["content"]
-    assert user["content"].rstrip().endswith("what happened?")
-    assert not any(INTERRUPTED in str(m.get("content")) for m in sent)
+        # 下一次請求：模型看到崩潰的工具結果、沒結束的請求說明與孤兒任務
+        async for _ in query("what happened?", agent):
+            pass
+        sent = model.requests[0]
+        tool_result = next(m["content"] for m in sent if m.get("tool_call_id") == unfinished.tool_call_id)
+        assert tool_result == f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}"
+        assert any(m.get("role") == "assistant" and m.get("content") == CUT_OFF_NOTE for m in sent)
+        user = sent[-1]
+        assert user["role"] == "user" and "<session-recovered>" in user["content"] and "task_1" in user["content"]
+        assert user["content"].rstrip().endswith("what happened?")
+        assert not any(INTERRUPTED in str(m.get("content")) for m in sent)
 
-    again = Session.load(work, session_id)   # 對帳過了：第二次載入沒有要通報的事
-    assert again.recovery.unfinished == () and again.recovery.orphans == () and not again.recovery.crashed
+        again = Session.load(work, session_id)   # 對帳過了：第二次載入沒有要通報的事
+        assert again.recovery.unfinished == () and again.recovery.orphans == () and not again.recovery.crashed
+    finally:
+        if again is not None:
+            again.close()
+        session.close()

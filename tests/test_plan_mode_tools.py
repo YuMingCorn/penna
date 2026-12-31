@@ -26,6 +26,7 @@ from penna.cli.render.tools import (
 )
 from penna.cli.tui_state import Choice
 from penna.context.artifacts import ArtifactStore, resolve_session_artifacts_dir
+from penna.context.session import Session
 from penna.permission.checkpoint import CheckpointManager
 from penna.runtime.agent.agent import Agent
 from penna.runtime.core.executor import NO_EARLY_LAUNCH
@@ -120,6 +121,19 @@ def _init_git_repo(repo: Path) -> None:
     (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
 
 
+_WIRED_SESSIONS: list[Session] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_wired_sessions():
+    _WIRED_SESSIONS.clear()
+    try:
+        yield
+    finally:
+        for sess in reversed(_WIRED_SESSIONS):
+            sess.close()
+
+
 def _wire_session(
     workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -136,6 +150,7 @@ def _wire_session(
     args.restricted = False
     console = Console(file=io.StringIO(), force_terminal=False, width=100)
     agent, cfg = build(args, console)
+    _WIRED_SESSIONS.append(agent.scope.session)
     router = _StubRouter(answers)
     renderer = _StubRenderer()
     wire_fn: object = wire_interactive_session
@@ -504,6 +519,7 @@ async def test_plan_mode_tools_hidden_and_inaccessible_in_subagent_headless_dont
         args = parse_args(cli_argv)
         args.restricted = False
         non_interactive, _cfg = build(args, Console(file=io.StringIO()))
+        _WIRED_SESSIONS.append(non_interactive.scope.session)
         assert non_interactive.scope.on_mode_change is None
         assert non_interactive.scope.approve_plan_exit is None
         assert "EnterPlanMode" not in non_interactive.scope.tools.tools

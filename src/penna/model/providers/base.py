@@ -15,7 +15,7 @@ from __future__ import annotations
 import copy
 import re
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from typing import ClassVar
 from urllib.parse import quote
 
@@ -237,11 +237,15 @@ class ProviderModel(OpenAIModel):
         """和 OpenAIModel._read 同一套重複迴圈與長度上限保護。"""
         detector = RepetitionDetector(repetition_config if repetition_config is not None else self.repetition_config)
         alert: RepetitionAlert | None = None
-        async for event in events:
-            alert = guard_event(detector, event)
-            if alert is not None:
-                break
-            yield event
+        try:
+            async for event in events:
+                alert = guard_event(detector, event)
+                if alert is not None:
+                    break
+                yield event
+        finally:
+            if isinstance(events, AsyncGenerator):
+                await events.aclose()
         if alert is None:
             return
         notice, done_ev = format_repetition_abort(alert)

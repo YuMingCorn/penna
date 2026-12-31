@@ -1145,3 +1145,36 @@ def test_web_execute_rewind_idempotent_retry_preserves_branch_cuts(
         assert second["scope"] == "conversation"
         assert session.branch_cuts == cuts_after_first
         assert len(session.messages) == 2
+
+
+def test_inbox_wire_fixtures_check_passes_and_detects_drift(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    script = repo_root / "scripts" / "gen_inbox_wire_fixtures.py"
+    fixture_path = repo_root / "web" / "src" / "__tests__" / "fixtures" / "inbox_wire_fixtures.json"
+
+    ok = subprocess.run(
+        [sys.executable, str(script), "--check", "--output", str(fixture_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    drifted = tmp_path / "inbox_wire_fixtures.json"
+    drifted_data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    drifted_data["sessionId"] = "drifted-session-id"
+    drifted.write_text(json.dumps(drifted_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    bad = subprocess.run(
+        [sys.executable, str(script), "--check", "--output", str(drifted)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "drifted-session-id" in bad.stderr

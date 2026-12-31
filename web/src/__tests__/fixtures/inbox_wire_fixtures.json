@@ -1,0 +1,271 @@
+{
+  "barrierRegistered": {
+    "agent": "lead",
+    "barrierId": "bar-001",
+    "pending": [
+      "worker-1",
+      "worker-2"
+    ],
+    "projectId": "proj-contract-01",
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "targets": [
+      "worker-1",
+      "worker-2"
+    ],
+    "type": "barrier_registered"
+  },
+  "barrierResolved": {
+    "agent": "lead",
+    "barrierId": "bar-001",
+    "cancelled": false,
+    "projectId": "proj-contract-01",
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "summary": "All workers finished",
+    "targets": [
+      "worker-1",
+      "worker-2"
+    ],
+    "type": "barrier_resolved"
+  },
+  "hydratedAttachments": [
+    {
+      "byteSize": 128,
+      "height": 12,
+      "id": "0123456789ab",
+      "kind": "image",
+      "mediaType": "image/png",
+      "name": "shot.png",
+      "path": "assets/shot.png",
+      "url": "/api/projects/proj-contract-01/sessions/sess-contract-01/attachments/0123456789ab",
+      "width": 16,
+      "workspacePath": "assets/shot.png"
+    },
+    {
+      "byteSize": 42,
+      "id": "fedcba987654",
+      "kind": "file",
+      "mediaType": "text/markdown",
+      "name": "notes.md",
+      "path": "docs/notes.md",
+      "url": "/api/projects/proj-contract-01/sessions/sess-contract-01/attachments/fedcba987654",
+      "workspacePath": "docs/notes.md"
+    }
+  ],
+  "inboxUpdatedLead": {
+    "action": "enqueued",
+    "agent": "lead",
+    "itemId": "item-002",
+    "pendingCount": 2,
+    "projectId": "proj-contract-01",
+    "queuedTurns": [
+      {
+        "attachments": [
+          "att-img-01"
+        ],
+        "createdAt": 1700000000.0,
+        "id": "item-001",
+        "optimisticId": "opt-001",
+        "prompt": "Follow-up prompt with attachments",
+        "seq": 1,
+        "source": "user",
+        "workspacePaths": [
+          "docs/notes.md"
+        ]
+      },
+      {
+        "attachments": [],
+        "createdAt": 1700000005.0,
+        "id": "item-002",
+        "optimisticId": "",
+        "prompt": "Second queued prompt",
+        "seq": 2,
+        "source": "subagent",
+        "workspacePaths": []
+      }
+    ],
+    "seq": 2,
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "targetAgent": "lead",
+    "type": "inbox_updated"
+  },
+  "inboxUpdatedNoManaged": {
+    "action": "acked",
+    "agent": "lead",
+    "itemId": "item-001",
+    "pendingCount": 1,
+    "projectId": "proj-contract-01",
+    "seq": 1,
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "targetAgent": "lead",
+    "type": "inbox_updated"
+  },
+  "inboxUpdatedNonLead": {
+    "action": "enqueued",
+    "agent": "worker-1",
+    "itemId": "item-003",
+    "pendingCount": 1,
+    "projectId": "proj-contract-01",
+    "seq": 3,
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "targetAgent": "worker-1",
+    "type": "inbox_updated"
+  },
+  "projectId": "proj-contract-01",
+  "queueUpdatedCancelled": {
+    "cancelledTurns": [
+      {
+        "attachments": [],
+        "createdAt": 1700000005.0,
+        "id": "item-002",
+        "optimisticId": "",
+        "prompt": "Second queued prompt",
+        "seq": 2,
+        "source": "subagent",
+        "workspacePaths": []
+      }
+    ],
+    "projectId": "proj-contract-01",
+    "queuedTurns": [
+      {
+        "attachments": [
+          "att-img-01"
+        ],
+        "createdAt": 1700000000.0,
+        "id": "item-001",
+        "optimisticId": "opt-001",
+        "prompt": "Follow-up prompt with attachments",
+        "seq": 1,
+        "source": "user",
+        "workspacePaths": [
+          "docs/notes.md"
+        ]
+      },
+      {
+        "attachments": [],
+        "createdAt": 1700000005.0,
+        "id": "item-002",
+        "optimisticId": "",
+        "prompt": "Second queued prompt",
+        "seq": 2,
+        "source": "subagent",
+        "workspacePaths": []
+      }
+    ],
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "type": "queue_updated"
+  },
+  "queueUpdatedNormal": {
+    "projectId": "proj-contract-01",
+    "queuedTurns": [
+      {
+        "attachments": [
+          "att-img-01"
+        ],
+        "createdAt": 1700000000.0,
+        "id": "item-001",
+        "optimisticId": "opt-001",
+        "prompt": "Follow-up prompt with attachments",
+        "seq": 1,
+        "source": "user",
+        "workspacePaths": [
+          "docs/notes.md"
+        ]
+      },
+      {
+        "attachments": [],
+        "createdAt": 1700000005.0,
+        "id": "item-002",
+        "optimisticId": "",
+        "prompt": "Second queued prompt",
+        "seq": 2,
+        "source": "subagent",
+        "workspacePaths": []
+      }
+    ],
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "type": "queue_updated"
+  },
+  "recoveredInbox": [
+    {
+      "attachments": [],
+      "createdAt": 1699999970.0,
+      "id": "rec-010",
+      "optimisticId": "opt-rec-10",
+      "prompt": "Recovered after crash",
+      "seq": 10,
+      "source": "user",
+      "workspacePaths": [
+        "src/app.py"
+      ]
+    }
+  ],
+  "serializedInboxItem": {
+    "attachments": [
+      "att-img-01"
+    ],
+    "createdAt": 1700000000.0,
+    "id": "item-001",
+    "optimisticId": "opt-001",
+    "prompt": "Follow-up prompt with attachments",
+    "seq": 1,
+    "source": "user",
+    "workspacePaths": [
+      "docs/notes.md"
+    ]
+  },
+  "serializedQueuedTurn": {
+    "attachments": [
+      "att-img-01"
+    ],
+    "createdAt": 1700000000.0,
+    "id": "item-001",
+    "optimisticId": "opt-001",
+    "prompt": "Follow-up prompt with attachments",
+    "seq": 1,
+    "source": "user",
+    "workspacePaths": [
+      "docs/notes.md"
+    ]
+  },
+  "sessionId": "sess-contract-01",
+  "steeringInjected": {
+    "agent": "lead",
+    "projectId": "proj-contract-01",
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "text": "Focus on the failing assertion",
+    "turn": 2,
+    "type": "steering_injected"
+  },
+  "subagentIdle": {
+    "agent": "worker-1",
+    "name": "worker-1",
+    "projectId": "proj-contract-01",
+    "reason": "completed",
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "summary": "Finished scan",
+    "turns": 3,
+    "type": "subagent_idle",
+    "wakeCount": 1,
+    "worktreeId": "wt-1"
+  },
+  "subagentQuestion": {
+    "agent": "worker-1",
+    "name": "worker-1",
+    "projectId": "proj-contract-01",
+    "question": "Should I keep the legacy fallback path?",
+    "questionId": "q-001",
+    "serverTime": 1700000000.0,
+    "sessionId": "sess-contract-01",
+    "taskId": "t-001",
+    "type": "subagent_question"
+  }
+}

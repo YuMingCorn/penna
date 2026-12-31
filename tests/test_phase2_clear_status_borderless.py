@@ -87,167 +87,170 @@ async def test_phase2_clear_optimistic_ttfp_under_100ms_defers_sidecar_and_memor
     rehash_store(store)
 
     session = Session.create(workdir, persist=True, trace_enabled=True)
-    trace = Trace.for_session(session)
-    assert trace is not None
-    session.append({"role": "user", "content": "remember deployment details"})
-    session.append({"role": "assistant", "content": "noted"})
+    try:
+        trace = Trace.for_session(session)
+        assert trace is not None
+        session.append({"role": "user", "content": "remember deployment details"})
+        session.append({"role": "assistant", "content": "noted"})
 
-    model = FakeModel()
-    agent = make_agent(
-        workdir,
-        model,
-        mode="auto",
-        permissions=scoped_engine(workdir, "auto"),
-        session=session,
-    )
-    project = ProjectContext.load(
-        workdir,
-        home=home,
-        memory_stores=[store],
-        include_bundled=False,
-        include_plugins=False,
-    )
-    agent.use_project(project)
-    agent.use_tasks(TaskStore.for_workdir(workdir, "test"), 0)
-    # Warm cached frozen prompt as in an active live session.
-    _ = agent.system_prompt()
+        model = FakeModel()
+        agent = make_agent(
+            workdir,
+            model,
+            mode="auto",
+            permissions=scoped_engine(workdir, "auto"),
+            session=session,
+        )
+        project = ProjectContext.load(
+            workdir,
+            home=home,
+            memory_stores=[store],
+            include_bundled=False,
+            include_plugins=False,
+        )
+        agent.use_project(project)
+        agent.use_tasks(TaskStore.for_workdir(workdir, "test"), 0)
+        # Warm cached frozen prompt as in an active live session.
+        _ = agent.system_prompt()
 
-    # Attach a READY sidecar wired to agent.sidecar_changed.
-    view = session.model_messages()
-    sc = Sidecar(
-        snapshot=2,
-        prefix_hash=prefix_hash(view, 2),
-        system_hash=text_hash(agent.system_prompt_without_mode()),
-        on_change=agent.sidecar_changed,
-        model="fast-model",
-    )
-    sc.ready("## Summary\nready summary")
-    agent.sidecar = sc
+        # Attach a READY sidecar wired to agent.sidecar_changed.
+        view = session.model_messages()
+        sc = Sidecar(
+            snapshot=2,
+            prefix_hash=prefix_hash(view, 2),
+            system_hash=text_hash(agent.system_prompt_without_mode()),
+            on_change=agent.sidecar_changed,
+            model="fast-model",
+        )
+        sc.ready("## Summary\nready summary")
+        agent.sidecar = sc
 
-    # Instrument verify_memory_hashes and write_sidecar_json to simulate slow disk I/O
-    # and track whether either ran before flush_now().
-    flush_completed = False
-    verify_calls_before_flush: list[float] = []
-    verify_calls_after_flush: list[float] = []
-    sidecar_writes_before_flush: list[float] = []
-    sidecar_writes_after_flush: list[float] = []
+        # Instrument verify_memory_hashes and write_sidecar_json to simulate slow disk I/O
+        # and track whether either ran before flush_now().
+        flush_completed = False
+        verify_calls_before_flush: list[float] = []
+        verify_calls_after_flush: list[float] = []
+        sidecar_writes_before_flush: list[float] = []
+        sidecar_writes_after_flush: list[float] = []
 
-    orig_verify = memory_mod.verify_memory_hashes
-    orig_write_sidecar = precompute_mod.write_sidecar_json
+        orig_verify = memory_mod.verify_memory_hashes
+        orig_write_sidecar = precompute_mod.write_sidecar_json
 
-    def _spy_verify(st: FileMemoryStore):
-        if not flush_completed:
-            verify_calls_before_flush.append(time.perf_counter())
-            time.sleep(0.02)
-        else:
-            verify_calls_after_flush.append(time.perf_counter())
-        return orig_verify(st)
+        def _spy_verify(st: FileMemoryStore):
+            if not flush_completed:
+                verify_calls_before_flush.append(time.perf_counter())
+                time.sleep(0.02)
+            else:
+                verify_calls_after_flush.append(time.perf_counter())
+            return orig_verify(st)
 
-    def _spy_write_sidecar(trace_root: Path | str, s: Sidecar):
-        if not flush_completed:
-            sidecar_writes_before_flush.append(time.perf_counter())
-            time.sleep(0.05)
-        else:
-            sidecar_writes_after_flush.append(time.perf_counter())
-        return orig_write_sidecar(trace_root, s)
+        def _spy_write_sidecar(trace_root: Path | str, s: Sidecar):
+            if not flush_completed:
+                sidecar_writes_before_flush.append(time.perf_counter())
+                time.sleep(0.05)
+            else:
+                sidecar_writes_after_flush.append(time.perf_counter())
+            return orig_write_sidecar(trace_root, s)
 
-    monkeypatch.setattr(memory_mod, "verify_memory_hashes", _spy_verify)
-    monkeypatch.setattr(precompute_mod, "write_sidecar_json", _spy_write_sidecar)
+        monkeypatch.setattr(memory_mod, "verify_memory_hashes", _spy_verify)
+        monkeypatch.setattr(precompute_mod, "write_sidecar_json", _spy_write_sidecar)
 
-    buf = io.StringIO()
-    console = Console(file=buf, force_terminal=False, width=100)
-    dirty_marks: list[tuple[str, ...]] = []
-    clear_welcome_cache()
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=False, width=100)
+        dirty_marks: list[tuple[str, ...]] = []
+        clear_welcome_cache()
 
-    class _OptimisticScreen:
-        def clear_transcript(self) -> None:
-            buf.seek(0)
-            buf.truncate(0)
-            # Simulate status bar repaint triggered inside clear_transcript().
-            _ = status_line(
-                console,
-                task_bits=task_status_bits(console, []),
-                usage=agent.scope.usage.snapshot(),
-                ctx_tokens=context_estimate(agent),
-                window=131_100,
-                mode=agent.config.mode,
-            )
+        class _OptimisticScreen:
+            def clear_transcript(self) -> None:
+                buf.seek(0)
+                buf.truncate(0)
+                # Simulate status bar repaint triggered inside clear_transcript().
+                _ = status_line(
+                    console,
+                    task_bits=task_status_bits(console, []),
+                    usage=agent.scope.usage.snapshot(),
+                    ctx_tokens=context_estimate(agent),
+                    window=131_100,
+                    mode=agent.config.mode,
+                )
 
-        def flush_now(self) -> None:
-            nonlocal flush_completed
-            # Simulate final first-frame status bar repaint at flush_now().
-            _ = status_line(
-                console,
-                task_bits=task_status_bits(console, []),
-                usage=agent.scope.usage.snapshot(),
-                ctx_tokens=context_estimate(agent),
-                window=131_100,
-                mode=agent.config.mode,
-            )
-            flush_completed = True
+            def flush_now(self) -> None:
+                nonlocal flush_completed
+                # Simulate final first-frame status bar repaint at flush_now().
+                _ = status_line(
+                    console,
+                    task_bits=task_status_bits(console, []),
+                    usage=agent.scope.usage.snapshot(),
+                    ctx_tokens=context_estimate(agent),
+                    window=131_100,
+                    mode=agent.config.mode,
+                )
+                flush_completed = True
 
-        def mark_dirty(self, *regions: str) -> None:
-            dirty_marks.append(regions)
+            def mark_dirty(self, *regions: str) -> None:
+                dirty_marks.append(regions)
 
-    app = App(
-        console=console,
-        agent=agent,
-        renderer=Renderer(console),
-        cfg=SimpleNamespace(model="fast-model", base_url="http://localhost:8000", restrict_project=False),
-        input_layer=SimpleNamespace(screen=_OptimisticScreen()),
-    )
-    # Prime welcome cache just like startup.
-    print_welcome(
-        console,
-        version="0.0.0",
-        model="fast-model",
-        base_url="http://localhost:8000",
-        context_tokens=131_100,
-        workdir=str(workdir),
-        mode="auto",
-        session_id=session.id,
-        shell="pwsh",
-        model_configured=True,
-        restricted=False,
-    )
-    buf.seek(0)
-    buf.truncate(0)
+        app = App(
+            console=console,
+            agent=agent,
+            renderer=Renderer(console),
+            cfg=SimpleNamespace(model="fast-model", base_url="http://localhost:8000", restrict_project=False),
+            input_layer=SimpleNamespace(screen=_OptimisticScreen()),
+        )
+        # Prime welcome cache just like startup.
+        print_welcome(
+            console,
+            version="0.0.0",
+            model="fast-model",
+            base_url="http://localhost:8000",
+            context_tokens=131_100,
+            workdir=str(workdir),
+            mode="auto",
+            session_id=session.id,
+            shell="pwsh",
+            model_configured=True,
+            restricted=False,
+        )
+        buf.seek(0)
+        buf.truncate(0)
 
-    wal_bytes_before = session.path.read_bytes()
-    sidecar_dir = trace.root / "sidecar"
-    sidecar_files_before = list(sidecar_dir.glob("sidecar-*.json")) if sidecar_dir.exists() else []
+        wal_bytes_before = session.path.read_bytes()
+        sidecar_dir = trace.root / "sidecar"
+        sidecar_files_before = list(sidecar_dir.glob("sidecar-*.json")) if sidecar_dir.exists() else []
 
-    gc.collect()
-    t0 = time.perf_counter()
-    c0 = time.thread_time()
-    await cmd_clear(app, "")
-    ttfp_ms = (time.perf_counter() - t0) * 1000.0
-    cpu_ms = (time.thread_time() - c0) * 1000.0
-    print(f"[PHASE2_CLEAR_TTFP] ttfp_ms={ttfp_ms:.2f} cpu_ms={cpu_ms:.2f}")
+        gc.collect()
+        t0 = time.perf_counter()
+        c0 = time.thread_time()
+        await cmd_clear(app, "")
+        ttfp_ms = (time.perf_counter() - t0) * 1000.0
+        cpu_ms = (time.thread_time() - c0) * 1000.0
+        print(f"[PHASE2_CLEAR_TTFP] ttfp_ms={ttfp_ms:.2f} cpu_ms={cpu_ms:.2f}")
 
-    assert flush_completed is True
-    assert verify_calls_before_flush == [], "verify_memory_hashes must NOT run synchronously before flush_now()"
-    assert sidecar_writes_before_flush == [], "write_sidecar_json must NOT run synchronously before flush_now()"
-    assert session.path.read_bytes() == wal_bytes_before, "WAL must NOT flush synchronously before flush_now()"
-    sidecar_files_mid = list(sidecar_dir.glob("sidecar-*.json")) if sidecar_dir.exists() else []
-    assert sidecar_files_mid == sidecar_files_before, "sidecar JSON must NOT write synchronously before flush_now()"
-    # Thread CPU time excludes OS deschedule stalls, but virtualized CI xdist
-    # runners still add KVM steal and cache-contention overhead.
-    cpu_budget_ms = 250.0 if os.environ.get("CI") else 100.0
-    assert cpu_ms < cpu_budget_ms, f"/clear CPU time {cpu_ms:.2f}ms exceeded {cpu_budget_ms:g}ms budget"
-    if not os.environ.get("PYTEST_XDIST_WORKER"):
-        assert ttfp_ms < 100.0, f"/clear TTFP {ttfp_ms:.2f}ms exceeded 100ms budget"
-    assert agent.sidecar is None
-    assert sc.state is SidecarState.DISCARDED
-    assert session.messages == []
+        assert flush_completed is True
+        assert verify_calls_before_flush == [], "verify_memory_hashes must NOT run synchronously before flush_now()"
+        assert sidecar_writes_before_flush == [], "write_sidecar_json must NOT run synchronously before flush_now()"
+        assert session.path.read_bytes() == wal_bytes_before, "WAL must NOT flush synchronously before flush_now()"
+        sidecar_files_mid = list(sidecar_dir.glob("sidecar-*.json")) if sidecar_dir.exists() else []
+        assert sidecar_files_mid == sidecar_files_before, "sidecar JSON must NOT write synchronously before flush_now()"
+        # Thread CPU time excludes OS deschedule stalls, but virtualized CI xdist
+        # runners still add KVM steal and cache-contention overhead.
+        cpu_budget_ms = 250.0 if os.environ.get("CI") else 100.0
+        assert cpu_ms < cpu_budget_ms, f"/clear CPU time {cpu_ms:.2f}ms exceeded {cpu_budget_ms:g}ms budget"
+        if not os.environ.get("PYTEST_XDIST_WORKER"):
+            assert ttfp_ms < 100.0, f"/clear TTFP {ttfp_ms:.2f}ms exceeded 100ms budget"
+        assert agent.sidecar is None
+        assert sc.state is SidecarState.DISCARDED
+        assert session.messages == []
 
-    # Drain background teardown and verify async completion.
-    await app.drain_background_tasks()
-    trace.close(timeout=5.0)
+        # Drain background teardown and verify async completion.
+        await app.drain_background_tasks()
+        trace.close(timeout=5.0)
 
-    assert len(sidecar_writes_after_flush) == 1
-    assert len(verify_calls_after_flush) >= 1
-    assert ("status",) in dirty_marks
+        assert len(sidecar_writes_after_flush) == 1
+        assert len(verify_calls_after_flush) >= 1
+        assert ("status",) in dirty_marks
+    finally:
+        session.close()
 
     wal_records = [json.loads(ln) for ln in session.path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     kinds = [r["kind"] for r in wal_records]

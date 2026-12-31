@@ -31,104 +31,107 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 @pytest.mark.asyncio
 async def test_cmd_clear_optimistic_latency_and_snapshot_teardown(tmp_path: Path) -> None:
     session = Session.create(tmp_path, persist=True)
-    msg1 = {"role": "user", "content": "remember this fact"}
-    msg2 = {"role": "assistant", "content": "noted"}
-    session.append(msg1)
-    session.append(msg2)
+    try:
+        msg1 = {"role": "user", "content": "remember this fact"}
+        msg2 = {"role": "assistant", "content": "noted"}
+        session.append(msg1)
+        session.append(msg2)
 
-    buf = io.StringIO()
-    console = Console(file=buf, force_terminal=False, width=100)
-    calls: list[str] = []
-    seen_snapshot: list[list[dict[str, Any]]] = []
-    handled_events: list[Any] = []
-    teardown_done = asyncio.Event()
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=False, width=100)
+        calls: list[str] = []
+        seen_snapshot: list[list[dict[str, Any]]] = []
+        handled_events: list[Any] = []
+        teardown_done = asyncio.Event()
 
-    class _FakeScreen:
-        def clear_transcript(self) -> None:
-            calls.append("clear_transcript")
-            buf.seek(0)
-            buf.truncate(0)
+        class _FakeScreen:
+            def clear_transcript(self) -> None:
+                calls.append("clear_transcript")
+                buf.seek(0)
+                buf.truncate(0)
 
-        def flush_now(self) -> None:
-            calls.append("flush_now")
+            def flush_now(self) -> None:
+                calls.append("flush_now")
 
-    class _FakeAgent:
-        def __init__(self) -> None:
-            self.lead_model = SimpleNamespace(name="fast-model", base_url="http://localhost:8000", context_window=65536)
-            self.scope = SimpleNamespace(
-                workdir=tmp_path,
-                model=self.lead_model,
-                session=session,
-                injected_memories={("project", "a.md")},
-                usage=SimpleNamespace(reset=lambda: calls.append("usage.reset")),
-            )
-            self.config = SimpleNamespace(mode="default")
-            self.services = SimpleNamespace(
-                memory_extractor=SimpleNamespace(reset=lambda n: calls.append(f"mem.reset({n})")),
-                model_pool=SimpleNamespace(is_configured=True),
-            )
+        class _FakeAgent:
+            def __init__(self) -> None:
+                self.lead_model = SimpleNamespace(name="fast-model", base_url="http://localhost:8000", context_window=65536)
+                self.scope = SimpleNamespace(
+                    workdir=tmp_path,
+                    model=self.lead_model,
+                    session=session,
+                    injected_memories={("project", "a.md")},
+                    usage=SimpleNamespace(reset=lambda: calls.append("usage.reset")),
+                )
+                self.config = SimpleNamespace(mode="default")
+                self.services = SimpleNamespace(
+                    memory_extractor=SimpleNamespace(reset=lambda n: calls.append(f"mem.reset({n})")),
+                    model_pool=SimpleNamespace(is_configured=True),
+                )
 
-        async def end_session(
-            self,
-            reason: str,
-            *,
-            snapshot_messages: list[dict[str, Any]] | None = None,
-        ) -> list[Any]:
-            calls.append(f"end_session:{reason}")
-            seen_snapshot.append(list(snapshot_messages or ()))
-            await asyncio.sleep(0.35)
-            return [ev.Notice(text="end-done")]
+            async def end_session(
+                self,
+                reason: str,
+                *,
+                snapshot_messages: list[dict[str, Any]] | None = None,
+            ) -> list[Any]:
+                calls.append(f"end_session:{reason}")
+                seen_snapshot.append(list(snapshot_messages or ()))
+                await asyncio.sleep(0.35)
+                return [ev.Notice(text="end-done")]
 
-        async def begin_session(self, reason: str) -> list[Any]:
-            calls.append(f"begin_session:{reason}")
-            await asyncio.sleep(0.30)
-            teardown_done.set()
-            return [ev.Notice(text="begin-done")]
+            async def begin_session(self, reason: str) -> list[Any]:
+                calls.append(f"begin_session:{reason}")
+                await asyncio.sleep(0.30)
+                teardown_done.set()
+                return [ev.Notice(text="begin-done")]
 
-        def discard_sidecar(self, _reason: str) -> None:
-            calls.append("discard_sidecar")
+            def discard_sidecar(self, _reason: str) -> None:
+                calls.append("discard_sidecar")
 
-        def refresh_system_prompt(self) -> None:
-            calls.append("refresh_system_prompt")
+            def refresh_system_prompt(self) -> None:
+                calls.append("refresh_system_prompt")
 
-    app = App(
-        console=console,
-        agent=_FakeAgent(),
-        renderer=SimpleNamespace(
-            handle=lambda e: handled_events.append(e),
-            reset_cards=lambda: calls.append("reset_cards"),
-        ),
-        cfg=SimpleNamespace(model="fast-model", base_url="http://localhost:8000", restrict_project=False),
-        input_layer=SimpleNamespace(screen=_FakeScreen()),
-    )
+        app = App(
+            console=console,
+            agent=_FakeAgent(),
+            renderer=SimpleNamespace(
+                handle=lambda e: handled_events.append(e),
+                reset_cards=lambda: calls.append("reset_cards"),
+            ),
+            cfg=SimpleNamespace(model="fast-model", base_url="http://localhost:8000", restrict_project=False),
+            input_layer=SimpleNamespace(screen=_FakeScreen()),
+        )
 
-    console.print("OLD CHAT CONTENT")
-    t0 = time.perf_counter()
-    await cmd_clear(app, "")
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        console.print("OLD CHAT CONTENT")
+        t0 = time.perf_counter()
+        await cmd_clear(app, "")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Input-to-paint must return well before the 650ms teardown completes (300ms cap allows CI xdist + coverage load).
-    assert elapsed_ms < 300.0, f"/clear took {elapsed_ms:.1f}ms (budget < 300ms)"
-    assert not teardown_done.is_set(), "teardown should run asynchronously after /clear paints"
+        # Input-to-paint must return well before the 650ms teardown completes (300ms cap allows CI xdist + coverage load).
+        assert elapsed_ms < 300.0, f"/clear took {elapsed_ms:.1f}ms (budget < 300ms)"
+        assert not teardown_done.is_set(), "teardown should run asynchronously after /clear paints"
 
-    # Soft in-memory reset and cached welcome repaint completed synchronously.
-    assert session.messages == []
-    assert app.agent.scope.injected_memories == set()
-    assert "clear_transcript" in calls
-    assert "flush_now" in calls
-    assert "reset_cards" in calls
-    painted = buf.getvalue()
-    assert "OLD CHAT CONTENT" not in painted
-    assert "Welcome to penna" in painted
-    assert "已清空畫面與對話上下文" not in painted
+        # Soft in-memory reset and cached welcome repaint completed synchronously.
+        assert session.messages == []
+        assert app.agent.scope.injected_memories == set()
+        assert "clear_transcript" in calls
+        assert "flush_now" in calls
+        assert "reset_cards" in calls
+        painted = buf.getvalue()
+        assert "OLD CHAT CONTENT" not in painted
+        assert "Welcome to penna" in painted
+        assert "已清空畫面與對話上下文" not in painted
 
-    # Draining finishes deferred WAL flush, snapshot extraction, and session_start hooks cleanly.
-    await app.drain_background_tasks()
-    assert teardown_done.is_set()
-    assert seen_snapshot == [[msg1, msg2]]
-    assert [getattr(e, "text", None) for e in handled_events] == ["end-done", "begin-done"]
-    records = _read_jsonl(session.path)
-    assert records[-1] == {"kind": "compact", "messages": []}
+        # Draining finishes deferred WAL flush, snapshot extraction, and session_start hooks cleanly.
+        await app.drain_background_tasks()
+        assert teardown_done.is_set()
+        assert seen_snapshot == [[msg1, msg2]]
+        assert [getattr(e, "text", None) for e in handled_events] == ["end-done", "begin-done"]
+        records = _read_jsonl(session.path)
+        assert records[-1] == {"kind": "compact", "messages": []}
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio
@@ -168,57 +171,70 @@ async def test_agent_end_session_extracts_from_snapshot_messages(tmp_path: Path)
 
 def test_session_deferred_compact_preserves_strict_wal_order(tmp_path: Path) -> None:
     session = Session.create(tmp_path, persist=True)
-    session.append({"role": "user", "content": "old-1"})
-    session.append({"role": "assistant", "content": "old-2"})
+    reloaded: Session | None = None
+    try:
+        session.append({"role": "user", "content": "old-1"})
+        session.append({"role": "assistant", "content": "old-2"})
 
-    session.replace([], defer_disk=True)
-    assert session.messages == []
-    before_flush = _read_jsonl(session.path)
-    assert all(r["kind"] != "compact" for r in before_flush)
+        session.replace([], defer_disk=True)
+        assert session.messages == []
+        before_flush = _read_jsonl(session.path)
+        assert all(r["kind"] != "compact" for r in before_flush)
 
-    # A new message committed BEFORE flush_pending_disk() must flush compact first.
-    new_msg = {"role": "user", "content": "fresh-after-clear"}
-    session.append(new_msg)
+        # A new message committed BEFORE flush_pending_disk() must flush compact first.
+        new_msg = {"role": "user", "content": "fresh-after-clear"}
+        session.append(new_msg)
 
-    records = _read_jsonl(session.path)
-    kinds = [r["kind"] for r in records]
-    assert kinds == ["message", "message", "compact", "message"]
-    assert records[2] == {"kind": "compact", "messages": []}
-    assert records[3] == {"kind": "message", "message": new_msg}
+        records = _read_jsonl(session.path)
+        kinds = [r["kind"] for r in records]
+        assert kinds == ["message", "message", "compact", "message"]
+        assert records[2] == {"kind": "compact", "messages": []}
+        assert records[3] == {"kind": "message", "message": new_msg}
 
-    # Subsequent background flush is a clean idempotent no-op (no duplicate compact).
-    session.flush_pending_disk()
-    assert len(_read_jsonl(session.path)) == 4
+        # Subsequent background flush is a clean idempotent no-op (no duplicate compact).
+        session.flush_pending_disk()
+        assert len(_read_jsonl(session.path)) == 4
 
-    # Close the turn cleanly so Session.load does not inject a crash-recovery CUT_OFF_NOTE.
-    session.record(ev.Done(stop_reason="end_turn", turns=1, final_text=""))
-    reloaded = Session.load(tmp_path, session.id)
-    assert reloaded.messages == [new_msg]
+        # Close the turn cleanly so Session.load does not inject a crash-recovery CUT_OFF_NOTE.
+        session.record(ev.Done(stop_reason="end_turn", turns=1, final_text=""))
+        reloaded = Session.load(tmp_path, session.id)
+        assert reloaded.messages == [new_msg]
+    finally:
+        if reloaded is not None:
+            reloaded.close()
+        session.close()
 
 
 def test_session_deferred_compact_concurrent_flush_and_append(tmp_path: Path) -> None:
     for i in range(10):
         session = Session.create(tmp_path, persist=True)
-        session.append({"role": "user", "content": f"old-{i}"})
-        session.replace([], defer_disk=True)
+        reloaded: Session | None = None
+        try:
+            session.append({"role": "user", "content": f"old-{i}"})
+            session.replace([], defer_disk=True)
 
-        barrier = threading.Barrier(2)
+            barrier = threading.Barrier(2)
 
-        def _bg_flush() -> None:
+            def _bg_flush() -> None:
+                barrier.wait()
+                session.flush_pending_disk()
+
+            t = threading.Thread(target=_bg_flush)
+            t.start()
             barrier.wait()
-            session.flush_pending_disk()
+            fresh = {"role": "user", "content": f"new-{i}"}
+            session.append(fresh)
+            t.join()
 
-        t = threading.Thread(target=_bg_flush)
-        t.start()
-        barrier.wait()
-        fresh = {"role": "user", "content": f"new-{i}"}
-        session.append(fresh)
-        t.join()
-
-        records = _read_jsonl(session.path)
-        assert [r["kind"] for r in records] == ["message", "compact", "message"]
-        session.record(ev.Done(stop_reason="end_turn", turns=1, final_text=""))
-        assert Session.load(tmp_path, session.id).messages == [fresh]
+            records = _read_jsonl(session.path)
+            assert [r["kind"] for r in records] == ["message", "compact", "message"]
+            session.record(ev.Done(stop_reason="end_turn", turns=1, final_text=""))
+            reloaded = Session.load(tmp_path, session.id)
+            assert reloaded.messages == [fresh]
+        finally:
+            if reloaded is not None:
+                reloaded.close()
+            session.close()
 
 
 def test_welcome_banner_memoization_and_cache_busting() -> None:

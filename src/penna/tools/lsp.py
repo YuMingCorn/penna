@@ -447,6 +447,29 @@ async def _read_message(reader: asyncio.StreamReader) -> dict[str, object] | Non
     return msg
 
 
+def _cancel_task_threadsafe(task: asyncio.Task[None]) -> None:
+    """Cancel an asyncio task safely whether invoked on its loop thread or another thread."""
+    if task.done():
+        return
+    try:
+        loop = task.get_loop()
+    except RuntimeError:
+        return
+    if loop.is_closed():
+        return
+    try:
+        same_loop = asyncio.get_running_loop() is loop
+    except RuntimeError:
+        same_loop = False
+    try:
+        if same_loop:
+            task.cancel()
+        else:
+            loop.call_soon_threadsafe(task.cancel)
+    except RuntimeError:
+        return
+
+
 class LspClient:
     """Async JSON-RPC 2.0 LSP client over stdio using Content-Length framing."""
 
@@ -457,6 +480,7 @@ class LspClient:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._cancelled_tasks: list[asyncio.Task[None]] = []
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._next_id = 1
@@ -748,6 +772,7 @@ class LspClient:
             proc = self._proc
             if proc is None:
                 self._closed = True
+                await self._drain_cancelled_tasks()
                 return
             if self.is_alive:
                 try:
@@ -772,14 +797,31 @@ class LspClient:
             self._reader_task = None
             self._stderr_task = None
             self._proc = None
+            await self._drain_cancelled_tasks()
+
+    async def _drain_cancelled_tasks(self) -> None:
+        if not self._cancelled_tasks:
+            return
+        cancelled = list(self._cancelled_tasks)
+        self._cancelled_tasks.clear()
+        running = asyncio.get_running_loop()
+        same_loop = [t for t in cancelled if not t.done() and t.get_loop() is running]
+        if same_loop:
+            await asyncio.gather(*same_loop, return_exceptions=True)
 
     def terminate_sync(self) -> None:
         """Best-effort synchronous child termination for interpreter exit (no event loop required)."""
         self._closed = True
         proc = self._proc
         self._proc = None
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
         self._reader_task = None
         self._stderr_task = None
+        for task in (reader_task, stderr_task):
+            if task is not None and not task.done():
+                _cancel_task_threadsafe(task)
+                self._cancelled_tasks.append(task)
         if proc is None:
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
@@ -889,6 +931,7 @@ class LspManager:
         self._servers: dict[str, _ManagedServer] = {}
         self._lock = threading.Lock()
         self._reaper_task: asyncio.Task[None] | None = None
+        self._cancelled_tasks: list[asyncio.Task[None]] = []
 
     @property
     def auto_start_on_edit(self) -> bool:
@@ -1249,18 +1292,36 @@ class LspManager:
         with self._lock:
             clients = [srv.client for srv in self._servers.values()]
             self._servers.clear()
+            cancelled = list(self._cancelled_tasks)
+            self._cancelled_tasks.clear()
         for client in clients:
             await client.close()
+        if cancelled:
+            running = asyncio.get_running_loop()
+            same_loop = [t for t in cancelled if not t.done() and t.get_loop() is running]
+            if same_loop:
+                await asyncio.gather(*same_loop, return_exceptions=True)
 
     def close_sync(self) -> int:
         """Best-effort synchronous shutdown of all warm servers in this manager."""
         unregister_active_manager(self.workspace_root, self)
+        reaper = self._reaper_task
         self._reaper_task = None
+        pending_cancelled: list[asyncio.Task[None]] = []
+        if reaper is not None and not reaper.done():
+            _cancel_task_threadsafe(reaper)
+            pending_cancelled.append(reaper)
         with self._lock:
             clients = [srv.client for srv in self._servers.values()]
             self._servers.clear()
         for client in clients:
             client.terminate_sync()
+            if client._cancelled_tasks:
+                pending_cancelled.extend(client._cancelled_tasks)
+                client._cancelled_tasks.clear()
+        if pending_cancelled:
+            with self._lock:
+                self._cancelled_tasks.extend(pending_cancelled)
         return len(clients)
 
 

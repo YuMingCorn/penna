@@ -12,6 +12,11 @@ permissions:
 jobs:
   dist:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      has_notes: ${{ steps.changelog.outputs.has_notes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,15 +54,129 @@ jobs:
               )
           PY
 
-      - name: Verify stable release tag is on master
-        if: "!contains(github.ref_name, '-')"
+      - name: Verify tag is on origin/master
+        if: "!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.')"
         shell: bash
         run: |
           git fetch --no-tags origin master:refs/remotes/origin/master
           if ! git merge-base --is-ancestor HEAD origin/master; then
-            echo "ERROR: stable release tag ${GITHUB_REF_NAME} is not an ancestor of origin/master" >&2
+            echo "ERROR: release tag ${GITHUB_REF_NAME} is not an ancestor of origin/master" >&2
             exit 1
           fi
+
+      - name: Verify CI passed for tagged commit
+        if: "!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.')"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs_file="$(mktemp)"
+          trap 'rm -f "$runs_file"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=100" > "$runs_file" || {
+            echo "ERROR: failed to query ci.yml workflow runs for ${GITHUB_SHA}" >&2
+            exit 1
+          }
+          python3 - "${GITHUB_REF_NAME}" "${GITHUB_SHA}" "$runs_file" <<'PY'
+          import json, pathlib, sys
+
+          tag = sys.argv[1]
+          sha = sys.argv[2]
+          payload = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+          runs = payload.get("workflow_runs")
+          if not isinstance(runs, list) or not runs:
+              raise SystemExit(
+                  f"ERROR: no ci.yml workflow runs found for tag {tag} ({sha}). "
+                  "Push master, wait for ci.yml to succeed on this commit, then push the tag. "
+                  "For an assets/**-only commit, trigger ci.yml via workflow_dispatch on master first."
+              )
+          total_count = payload.get("total_count", len(runs))
+          if not isinstance(total_count, int) or total_count > len(runs):
+              raise SystemExit(
+                  f"ERROR: ci.yml workflow runs query truncated for {sha} "
+                  f"(total_count={total_count}, returned={len(runs)})."
+              )
+
+          master_runs = [
+              r for r in runs
+              if r.get("event") in ("push", "workflow_dispatch") and r.get("head_branch") == "master"
+          ]
+          if not master_runs:
+              raise SystemExit(
+                  f"ERROR: no push or workflow_dispatch ci.yml run on master found for tag {tag} ({sha}). "
+                  "Push master, wait for ci.yml to succeed, then push the tag "
+                  "(for an assets/**-only commit, trigger workflow_dispatch on master)."
+              )
+
+          latest = max(master_runs, key=lambda r: (str(r.get("created_at", "")), int(r.get("id", 0))))
+          status = latest.get("status")
+          conclusion = latest.get("conclusion")
+          run_id = latest.get("id")
+          run_url = latest.get("html_url", "")
+          if status != "completed":
+              raise SystemExit(
+                  f"ERROR: ci.yml run {run_id} for tag {tag} ({sha}) is not completed yet "
+                  f"(status={status!r}, url={run_url}). "
+                  "Push master, wait for green CI, then push the tag."
+              )
+          if conclusion != "success":
+              raise SystemExit(
+                  f"ERROR: ci.yml run {run_id} for tag {tag} ({sha}) did not succeed "
+                  f"(conclusion={conclusion!r}, url={run_url})."
+              )
+          print(f"Verified passing ci.yml run {run_id} for {tag} ({sha}): {run_url}")
+          PY
+
+      - name: Extract and verify CHANGELOG.md release notes
+        id: changelog
+        shell: bash
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import os, pathlib, re, sys
+
+          tag = sys.argv[1]
+          ver = tag.removeprefix("v")
+          candidates = [ver]
+          pre_match = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", ver)
+          if pre_match:
+              base, pre_kind, pre_num = pre_match.groups()
+              pep440_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+              candidates.append(f"{base}{pep440_map[pre_kind]}{pre_num}")
+
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              for cand in candidates:
+                  pattern = re.compile(rf"^##\s+(?:\[v?{re.escape(cand)}\]|v?{re.escape(cand)})(?:\s|$).*$", re.MULTILINE)
+                  m = pattern.search(text)
+                  if m:
+                      rest = text[m.end():]
+                      nxt = re.search(r"^##\s+", rest, re.MULTILINE)
+                      notes = (rest[:nxt.start()] if nxt else rest).strip()
+                      break
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              if notes:
+                  pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+                  fh.write("has_notes=true\n")
+              else:
+                  fh.write("has_notes=false\n")
+
+          if not notes and "-" not in tag:
+              print(
+                  f"ERROR: stable release tag {tag} is missing a non-empty CHANGELOG.md section "
+                  f"(expected heading matching {candidates}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
+      - name: Upload release notes
+        if: steps.changelog.outputs.has_notes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.md
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -71,6 +190,10 @@ jobs:
       - name: Run Tier 1 verification gate
         run: uv run --python 3.13 python scripts/verify.py --tier precommit
 
+      - name: Run offline KV-cache harness regression gate (loopback)
+        shell: bash
+        run: uv run --python 3.13 python benchmarks/run_bench.py --gate benchmarks/manifests/harness_gate_v1.json --loopback --loopback-slots 1 --results-dir "${{ runner.temp }}/harness-gate" --step-summary "$GITHUB_STEP_SUMMARY"
+
       - name: Build the wheel and sdist
         run: uv build --out-dir dist
 
@@ -81,6 +204,7 @@ jobs:
           path: dist/*
 
   executable:
+    needs: [dist]
     strategy:
       fail-fast: false
       matrix:
@@ -99,8 +223,11 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
       - name: Build the standalone bundle with PyInstaller
-        run: uv run --python 3.12 --no-project --with . --with pyinstaller pyinstaller packaging/penna.spec --noconfirm --distpath exe --workpath build-exe
+        run: uv run --python 3.13 --no-project --with . --with pyinstaller pyinstaller packaging/penna.spec --noconfirm --distpath exe --workpath build-exe
 
       - name: Check the executable
         shell: bash
@@ -158,11 +285,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download the build outputs
+      - name: Download the wheel and sdist
         uses: actions/download-artifact@v4
         with:
+          name: dist
+          path: release
+
+      - name: Download the executable archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: penna-*
           path: release
           merge-multiple: true
+
+      - name: Download release notes
+        if: needs.dist.outputs.has_notes == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
 
       - name: Generate SHA-256 checksums
         shell: bash
@@ -179,44 +320,15 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Extract release notes from CHANGELOG.md
-        id: changelog
+      - name: Verify stable release has CHANGELOG notes
+        if: steps.tag_meta.outputs.prerelease != 'true' && needs.dist.outputs.has_notes != 'true'
         shell: bash
         run: |
-          python3 - "${GITHUB_REF_NAME}" <<'PY'
-          import os, pathlib, re, sys
-
-          tag = sys.argv[1]
-          ver = tag.removeprefix("v")
-          candidates = [ver]
-          pre_match = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", ver)
-          if pre_match:
-              base, pre_kind, pre_num = pre_match.groups()
-              pep440_map = {"alpha": "a", "beta": "b", "rc": "rc"}
-              candidates.append(f"{base}{pep440_map[pre_kind]}{pre_num}")
-          changelog = pathlib.Path("CHANGELOG.md")
-          notes = ""
-          if changelog.is_file():
-              text = changelog.read_text(encoding="utf-8")
-              for cand in candidates:
-                  pattern = re.compile(rf"^##\s+\[?v?{re.escape(cand)}\]?(?:\s|-|$).*$", re.MULTILINE)
-                  m = pattern.search(text)
-                  if m:
-                      rest = text[m.end():]
-                      nxt = re.search(r"^##\s+", rest, re.MULTILINE)
-                      notes = (rest[:nxt.start()] if nxt else rest).strip()
-                      break
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              if notes:
-                  pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
-                  fh.write("has_notes=true\n")
-              else:
-                  fh.write("has_notes=false\n")
-          PY
+          echo "ERROR: stable release tag ${GITHUB_REF_NAME} is missing a non-empty CHANGELOG.md section" >&2
+          exit 1
 
       - name: Create the GitHub release (with CHANGELOG notes)
-        if: steps.changelog.outputs.has_notes == 'true'
+        if: needs.dist.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
@@ -224,7 +336,7 @@ jobs:
           prerelease: ${{ steps.tag_meta.outputs.prerelease }}
 
       - name: Create the GitHub release (generated notes fallback)
-        if: steps.changelog.outputs.has_notes != 'true'
+        if: steps.tag_meta.outputs.prerelease == 'true' && needs.dist.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release/*

@@ -99,17 +99,21 @@ async def test_glob_and_grep_block_junction_sandbox_escape(tmp_path: Path, mode:
             ("Grep", {"pattern": "OUTSIDE_", "path": "."}),
         ):
             model = FakeModel(call(tool_name, args), text("done"))
-            agent = make_agent(
-                work, model, session=Session.create(work),
-                permissions=scoped_engine(work, mode, allow=[tool_name]),
-            )
-            events = [e async for e in query("check", agent)]
-            result = next(e for e in events if isinstance(e, ev.ToolResult))
-            assert not result.is_error, result.content
-            assert "OUTSIDE_SSH_PRIVATE_KEY" not in result.content
-            assert "OUTSIDE_SECRET_TOKEN" not in result.content
-            assert "escape_junc" not in result.content
-            assert "id_rsa" not in result.content
+            session = Session.create(work)
+            try:
+                agent = make_agent(
+                    work, model, session=session,
+                    permissions=scoped_engine(work, mode, allow=[tool_name]),
+                )
+                events = [e async for e in query("check", agent)]
+                result = next(e for e in events if isinstance(e, ev.ToolResult))
+                assert not result.is_error, result.content
+                assert "OUTSIDE_SSH_PRIVATE_KEY" not in result.content
+                assert "OUTSIDE_SECRET_TOKEN" not in result.content
+                assert "escape_junc" not in result.content
+                assert "id_rsa" not in result.content
+            finally:
+                session.close()
     finally:
         _remove_dir_link(junc)
 
@@ -130,17 +134,21 @@ async def test_glob_and_grep_junction_cannot_bypass_read_deny_rule(tmp_path: Pat
             ("Grep", {"pattern": "VALUE", "path": "."}, "PUBLIC_OK_VALUE"),
         ):
             model = FakeModel(call(tool_name, args), text("done"))
-            agent = make_agent(
-                work, model, session=Session.create(work),
-                permissions=scoped_engine(work, "default", allow=[tool_name], deny=["Read(secrets/**)"]),
-            )
-            events = [e async for e in query("check", agent)]
-            result = next(e for e in events if isinstance(e, ev.ToolResult))
-            assert not result.is_error, result.content
-            assert expected in result.content
-            assert "vault.txt" not in result.content
-            assert "DENIED_SECRET_VALUE" not in result.content
-            assert "shortcut_dir" not in result.content
+            session = Session.create(work)
+            try:
+                agent = make_agent(
+                    work, model, session=session,
+                    permissions=scoped_engine(work, "default", allow=[tool_name], deny=["Read(secrets/**)"]),
+                )
+                events = [e async for e in query("check", agent)]
+                result = next(e for e in events if isinstance(e, ev.ToolResult))
+                assert not result.is_error, result.content
+                assert expected in result.content
+                assert "vault.txt" not in result.content
+                assert "DENIED_SECRET_VALUE" not in result.content
+                assert "shortcut_dir" not in result.content
+            finally:
+                session.close()
     finally:
         _remove_dir_link(junc)
 

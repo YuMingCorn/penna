@@ -418,6 +418,9 @@ class NodeForm:
             return len(spec.stops) - 1
         return slider_index(spec, self._slider_current(key))
 
+    def pending_probe_task(self) -> asyncio.Task[None] | None:
+        return self._probe_task if isinstance(self._probe_task, asyncio.Task) else None
+
     def cancel_probe(self) -> None:
         self._probe_gen += 1
         task, self._probe_task = self._probe_task, None

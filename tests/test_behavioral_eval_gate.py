@@ -146,18 +146,21 @@ async def test_eval_gate_4_context_pointer_recovery_after_compaction(tmp_path: P
                     yield e
 
     session = Session.create(tmp_path)
-    agent = make_agent(
-        tmp_path,
-        PointerFollowingModel(),
-        session=session,
-        mode="default",
-        compaction=CompactionConfig(clear_at=300, summarize_at=500_000, keep_tool_results=1),
-    )
-    agent.scope.tools.add(Tool("EvalReport", "eval", obj({}), run_eval, read_only=True, auto_allow=True))
-    events = [e async for e in query("compute and verify metric", agent)]
-    done = events[-1]
-    assert isinstance(done, ev.Done) and done.stop_reason == "end_turn"
-    assert secret_metric in done.final_text
+    try:
+        agent = make_agent(
+            tmp_path,
+            PointerFollowingModel(),
+            session=session,
+            mode="default",
+            compaction=CompactionConfig(clear_at=300, summarize_at=500_000, keep_tool_results=1),
+        )
+        agent.scope.tools.add(Tool("EvalReport", "eval", obj({}), run_eval, read_only=True, auto_allow=True))
+        events = [e async for e in query("compute and verify metric", agent)]
+        done = events[-1]
+        assert isinstance(done, ev.Done) and done.stop_reason == "end_turn"
+        assert secret_metric in done.final_text
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio

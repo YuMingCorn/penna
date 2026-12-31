@@ -259,3 +259,4 @@ async def test_completion_menu_mouse_scroll_and_click(tmp_path: Path) -> None:
     )
     assert submitted == ["/sessions"]
     assert not menu_open(buf)
+    await asyncio.sleep(0)

@@ -514,38 +514,41 @@ def test_execute_slash_command_parity_and_errors(
     sid = managed.session_id
 
     async def _exercise() -> None:
-        skills_res = await mgr.execute_slash_command(pid, sid, command="skills", args="audit-sql")
-        assert skills_res["ok"] is True
-        assert skills_res["command"] == "/skills"
-        assert "audit-sql" in str(skills_res["markdown"])
-
-        # Empty /recap & /compact
-        recap_empty = await mgr.execute_slash_command(pid, sid, command="/recap")
-        assert recap_empty["ok"] is True
-        assert recap_empty["command"] == "/recap"
-
-        compact_empty = await mgr.execute_slash_command(pid, sid, command="/compact")
-        assert compact_empty["ok"] is True
-        assert compact_empty["command"] == "/compact"
-
-        # Non-empty /recap returns deterministic summary
-        managed.agent.scope.session.append({"role": "user", "content": "Fix parser edge case"})
-        managed.agent.scope.session.append({"role": "assistant", "content": "Updated parser tests."})
-        recap_filled = await mgr.execute_slash_command(pid, sid, command="/recap")
-        assert recap_filled["ok"] is True
-        assert str(recap_filled["markdown"]).strip()
-
-        # /compact rejects while running
-        managed.running = True
         try:
-            with pytest.raises(RuntimeError, match="already generating"):
-                await mgr.execute_slash_command(pid, sid, command="/compact")
-        finally:
-            managed.running = False
+            skills_res = await mgr.execute_slash_command(pid, sid, command="skills", args="audit-sql")
+            assert skills_res["ok"] is True
+            assert skills_res["command"] == "/skills"
+            assert "audit-sql" in str(skills_res["markdown"])
 
-        # Unsupported command raises ValueError
-        with pytest.raises(ValueError, match="Unsupported server slash command"):
-            await mgr.execute_slash_command(pid, sid, command="/nonexistent")
+            # Empty /recap & /compact
+            recap_empty = await mgr.execute_slash_command(pid, sid, command="/recap")
+            assert recap_empty["ok"] is True
+            assert recap_empty["command"] == "/recap"
+
+            compact_empty = await mgr.execute_slash_command(pid, sid, command="/compact")
+            assert compact_empty["ok"] is True
+            assert compact_empty["command"] == "/compact"
+
+            # Non-empty /recap returns deterministic summary
+            managed.agent.scope.session.append({"role": "user", "content": "Fix parser edge case"})
+            managed.agent.scope.session.append({"role": "assistant", "content": "Updated parser tests."})
+            recap_filled = await mgr.execute_slash_command(pid, sid, command="/recap")
+            assert recap_filled["ok"] is True
+            assert str(recap_filled["markdown"]).strip()
+
+            # /compact rejects while running
+            managed.running = True
+            try:
+                with pytest.raises(RuntimeError, match="already generating"):
+                    await mgr.execute_slash_command(pid, sid, command="/compact")
+            finally:
+                managed.running = False
+
+            # Unsupported command raises ValueError
+            with pytest.raises(ValueError, match="Unsupported server slash command"):
+                await mgr.execute_slash_command(pid, sid, command="/nonexistent")
+        finally:
+            await mgr.aclose()
 
     asyncio.run(_exercise())
 

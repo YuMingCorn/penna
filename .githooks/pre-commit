@@ -19,7 +19,7 @@ if printf '%s\n' "$staged" | grep -qx 'src/penna/__init__.py'; then
             exit 1
         fi
         escaped_ver="$(printf '%s' "$new_ver" | sed 's/\./\\./g')"
-        if ! grep -Eq "^## \[?${escaped_ver}\]?([[:space:]]|-|$)" CHANGELOG.md; then
+        if ! grep -Eq "^## (\[v?${escaped_ver}\]|v?${escaped_ver})([[:space:]]|$)" CHANGELOG.md; then
             echo "pre-commit: __version__ changed to $new_ver without a matching '## [$new_ver]' section in CHANGELOG.md." >&2
             exit 1
         fi

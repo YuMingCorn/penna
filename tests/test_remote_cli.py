@@ -226,6 +226,7 @@ def test_build_remote_isolates_local_project_and_wires_remote_invariants(
                 status_text = status_con.export_text()
                 assert "dev@loopback" in status_text
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()
@@ -267,6 +268,7 @@ def test_run_user_shell_remote_executes_and_records_wal(
                 assert "<user-shell-command>" in wal_block
                 assert "remote-shell-ok" in wal_block
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()
@@ -443,6 +445,7 @@ def test_build_remote_uses_remote_bash_schema_and_omits_local_symbol_tools(
                 bg_desc = str(bash_tool.parameters.get("properties", {}).get("run_in_background", {}).get("description", ""))
                 assert "disabled" in bg_desc.lower()
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()
@@ -516,6 +519,7 @@ def test_remote_cmd_init_and_cmd_diff_operate_on_remote_workspace(
                 stat_out = con_stat.export_text()
                 assert "app.py" in stat_out
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()
@@ -606,6 +610,7 @@ def test_remote_settings_never_read_or_write_local_project_settings(
                 err_text = con_err.export_text()
                 assert "remote SSH targets in v1" in err_text
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()
@@ -735,6 +740,7 @@ def test_remote_rewind_prints_disabled_reason_in_non_tty_and_tty_modes(
                 assert "工作目錄不是 git repo" not in out_tty_turns
                 assert len(agent.scope.session.messages) == 0
             finally:
+                agent.scope.session.close()
                 await agent.services.aclose()
         finally:
             await remote.aclose()

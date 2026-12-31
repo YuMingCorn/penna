@@ -1138,3 +1138,33 @@ def test_guard_tautological_assert_prefilter_handles_forms_and_ignores_flag(tmp_
         "tests/test_comment.py:2",
         "tests/test_paren.py:2",
     ]
+
+
+def test_guard_reports_stale_ceiling_for_strict_stale_and_default_complexity(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    target = repo / "src" / "penna" / "utils" / "debt.py"
+    target.write_text(
+        '"""Debt fixture."""\n'
+        "from typing import Any\n"
+        "def f(x: dict[str, Any]) -> dict[str, Any]:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    # Inflate a normal bucket ceiling (flagged only when strict_stale=True)
+    baseline.buckets["any_usage"]["utils/debt.py"] = 5
+    # Inflate complexity_cc ceiling (in STRICT_STALE_BUCKETS, flagged even with default strict_stale=False)
+    assert "complexity_cc" in guard.STRICT_STALE_BUCKETS
+    baseline.complexity_cc["utils/debt.py::f"] = 99
+
+    rep_default = guard.evaluate_guard(repo, baseline, with_mypy_cli=False, strict_stale=False)
+    assert not rep_default.ok
+    default_stale = [v for v in rep_default.violations if v.rule_id == "ratchet.stale_ceiling"]
+    assert any("complexity_cc" in v.location for v in default_stale)
+    assert not any("any_usage" in v.location for v in default_stale)
+
+    rep_strict = guard.evaluate_guard(repo, baseline, with_mypy_cli=False, strict_stale=True)
+    assert not rep_strict.ok
+    strict_stale = [v for v in rep_strict.violations if v.rule_id == "ratchet.stale_ceiling"]
+    assert any("complexity_cc" in v.location for v in strict_stale)
+    assert any("any_usage" in v.location for v in strict_stale)

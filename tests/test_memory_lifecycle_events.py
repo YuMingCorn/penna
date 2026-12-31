@@ -623,59 +623,62 @@ async def test_query_emits_pending_memory_events_and_records_trace(tmp_path: Pat
     session_path = tmp_path / "sessions" / "s1" / "events.jsonl"
     traces_root = tmp_path / "traces"
     session = Session(session_path, workdir=workdir, traces_root=traces_root, trace_enabled=True)
-    assert session.trace is not None
+    try:
+        assert session.trace is not None
 
-    lead_model = _FakeModel("All good.", name="lead-fake")
-    agent = Agent.create(workdir=workdir, model=lead_model, session=session)
-    agent.services.memory_extractor.enqueue_event(
-        ev.MemoryExtracted(
-            created=("a.md",),
-            updated=("b.md",),
-            deleted=(),
-            boundary="turn_batch",
-            skipped_reason=None,
-            model="aux-extract",
+        lead_model = _FakeModel("All good.", name="lead-fake")
+        agent = Agent.create(workdir=workdir, model=lead_model, session=session)
+        agent.services.memory_extractor.enqueue_event(
+            ev.MemoryExtracted(
+                created=("a.md",),
+                updated=("b.md",),
+                deleted=(),
+                boundary="turn_batch",
+                skipped_reason=None,
+                model="aux-extract",
+            )
         )
-    )
-    agent.services.memory_extractor.enqueue_event(
-        ev.MemoryConsolidated(
-            updated=("b.md",),
-            deleted=("old.md",),
-            trigger="auto",
-            model="aux-consolidate",
+        agent.services.memory_extractor.enqueue_event(
+            ev.MemoryConsolidated(
+                updated=("b.md",),
+                deleted=("old.md",),
+                trigger="auto",
+                model="aux-consolidate",
+            )
         )
-    )
 
-    emitted: list[ev.Event] = []
-    async for event in query("hello", agent):
-        emitted.append(event)
+        emitted: list[ev.Event] = []
+        async for event in query("hello", agent):
+            emitted.append(event)
 
-    extracted = [e for e in emitted if isinstance(e, ev.MemoryExtracted)]
-    consolidated = [e for e in emitted if isinstance(e, ev.MemoryConsolidated)]
-    assert len(extracted) == 1
-    assert extracted[0].created == ("a.md",)
-    assert extracted[0].updated == ("b.md",)
-    assert extracted[0].agent == "lead"
-    assert len(consolidated) == 1
-    assert consolidated[0].deleted == ("old.md",)
-    assert consolidated[0].trigger == "auto"
+        extracted = [e for e in emitted if isinstance(e, ev.MemoryExtracted)]
+        consolidated = [e for e in emitted if isinstance(e, ev.MemoryConsolidated)]
+        assert len(extracted) == 1
+        assert extracted[0].created == ("a.md",)
+        assert extracted[0].updated == ("b.md",)
+        assert extracted[0].agent == "lead"
+        assert len(consolidated) == 1
+        assert consolidated[0].deleted == ("old.md",)
+        assert consolidated[0].trigger == "auto"
 
-    trace_path = session.trace.root / "events.jsonl"
-    session.disable_trace()
-    rows = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    ext_rows = [r for r in rows if r["type"] == "memory_extracted"]
-    cons_rows = [r for r in rows if r["type"] == "memory_consolidated"]
-    assert len(ext_rows) == 1
-    assert ext_rows[0]["created"] == ["a.md"]
-    assert ext_rows[0]["updated"] == ["b.md"]
-    assert ext_rows[0]["deleted"] == []
-    assert ext_rows[0]["boundary"] == "turn_batch"
-    assert ext_rows[0]["model"] == "aux-extract"
-    assert len(cons_rows) == 1
-    assert cons_rows[0]["updated"] == ["b.md"]
-    assert cons_rows[0]["deleted"] == ["old.md"]
-    assert cons_rows[0]["trigger"] == "auto"
-    assert cons_rows[0]["model"] == "aux-consolidate"
+        trace_path = session.trace.root / "events.jsonl"
+        session.disable_trace()
+        rows = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        ext_rows = [r for r in rows if r["type"] == "memory_extracted"]
+        cons_rows = [r for r in rows if r["type"] == "memory_consolidated"]
+        assert len(ext_rows) == 1
+        assert ext_rows[0]["created"] == ["a.md"]
+        assert ext_rows[0]["updated"] == ["b.md"]
+        assert ext_rows[0]["deleted"] == []
+        assert ext_rows[0]["boundary"] == "turn_batch"
+        assert ext_rows[0]["model"] == "aux-extract"
+        assert len(cons_rows) == 1
+        assert cons_rows[0]["updated"] == ["b.md"]
+        assert cons_rows[0]["deleted"] == ["old.md"]
+        assert cons_rows[0]["trigger"] == "auto"
+        assert cons_rows[0]["model"] == "aux-consolidate"
+    finally:
+        session.close()
 
 
 def test_trace_recorder_memory_events_parity(tmp_path: Path) -> None:
@@ -685,35 +688,38 @@ def test_trace_recorder_memory_events_parity(tmp_path: Path) -> None:
         traces_root=tmp_path / "traces",
         trace_enabled=True,
     )
-    tr = session.trace
-    assert tr is not None
-    tr.event(
-        ev.MemorySelected(
-            memories=[{"scope": "project", "slug": "a.md", "name": "A", "path": "a.md"}],
-            candidates=2,
-            method="keyword",
+    try:
+        tr = session.trace
+        assert tr is not None
+        tr.event(
+            ev.MemorySelected(
+                memories=[{"scope": "project", "slug": "a.md", "name": "A", "path": "a.md"}],
+                candidates=2,
+                method="keyword",
+            )
         )
-    )
-    tr.event(
-        ev.MemoryExtracted(
-            created=("c.md",),
-            updated=("u.md",),
-            deleted=("d.md",),
-            boundary="pre_compact",
-            skipped_reason=None,
-            model="m-ext",
+        tr.event(
+            ev.MemoryExtracted(
+                created=("c.md",),
+                updated=("u.md",),
+                deleted=("d.md",),
+                boundary="pre_compact",
+                skipped_reason=None,
+                model="m-ext",
+            )
         )
-    )
-    tr.event(
-        ev.MemoryConsolidated(
-            updated=("u.md",),
-            deleted=("old.md",),
-            trigger="manual",
-            model="m-cons",
+        tr.event(
+            ev.MemoryConsolidated(
+                updated=("u.md",),
+                deleted=("old.md",),
+                trigger="manual",
+                model="m-cons",
+            )
         )
-    )
-    events_path = tr.root / "events.jsonl"
-    session.disable_trace()
+        events_path = tr.root / "events.jsonl"
+        session.disable_trace()
+    finally:
+        session.close()
 
     rows = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     by_type = {r["type"]: r for r in rows}
@@ -738,43 +744,46 @@ async def test_turn_runner_compaction_emits_pre_compact_memory_extracted_before_
     workdir.mkdir()
     session_path = tmp_path / "sessions" / "s-compact" / "events.jsonl"
     session = Session(session_path, workdir=workdir, traces_root=tmp_path / "traces", trace_enabled=True)
-    agent = Agent.create(workdir=workdir, model=_FakeModel("ok"), session=session)
+    try:
+        agent = Agent.create(workdir=workdir, model=_FakeModel("ok"), session=session)
 
-    async def _fake_compact_context(
-        target_agent: Agent,
-        tokens: object,
-        prompt: str,
-        *,
-        force_reason: str | None = None,
-        effective_window_override: int | None = None,
-    ) -> AsyncIterator[ev.Event]:
-        _ = (tokens, prompt, force_reason, effective_window_override)
-        yield ev.CompactionStarted(kind="summary", reason="threshold", tokens_before=1000)
-        # Simulates pre_compact extraction finishing before CompactionDone and subsequent reset().
-        target_agent.services.memory_extractor.enqueue_event(
-            ev.MemoryExtracted(
-                created=("pre_compact_fact.md",),
-                updated=(),
-                deleted=(),
-                boundary="pre_compact",
-                skipped_reason=None,
-                model="compact-mem-model",
+        async def _fake_compact_context(
+            target_agent: Agent,
+            tokens: object,
+            prompt: str,
+            *,
+            force_reason: str | None = None,
+            effective_window_override: int | None = None,
+        ) -> AsyncIterator[ev.Event]:
+            _ = (tokens, prompt, force_reason, effective_window_override)
+            yield ev.CompactionStarted(kind="summary", reason="threshold", tokens_before=1000)
+            # Simulates pre_compact extraction finishing before CompactionDone and subsequent reset().
+            target_agent.services.memory_extractor.enqueue_event(
+                ev.MemoryExtracted(
+                    created=("pre_compact_fact.md",),
+                    updated=(),
+                    deleted=(),
+                    boundary="pre_compact",
+                    skipped_reason=None,
+                    model="compact-mem-model",
+                )
             )
-        )
-        yield ev.CompactionDone(kind="summary", tokens_before=1000, tokens_after=200, detail="ok")
-        target_agent.services.memory_extractor.reset(2)
+            yield ev.CompactionDone(kind="summary", tokens_before=1000, tokens_after=200, detail="ok")
+            target_agent.services.memory_extractor.reset(2)
 
-    monkeypatch.setattr("penna.runtime.core.loop.compact_context", _fake_compact_context)
-    runner = TurnRunner(agent, "compact now")
-    emitted = [event async for event in runner._run_compaction(force_reason="threshold")]
+        monkeypatch.setattr("penna.runtime.core.loop.compact_context", _fake_compact_context)
+        runner = TurnRunner(agent, "compact now")
+        emitted = [event async for event in runner._run_compaction(force_reason="threshold")]
 
-    extracted = [e for e in emitted if isinstance(e, ev.MemoryExtracted)]
-    assert len(extracted) == 1
-    assert extracted[0].boundary == "pre_compact"
-    assert extracted[0].created == ("pre_compact_fact.md",)
-    assert extracted[0].model == "compact-mem-model"
-    assert agent.services.memory_extractor.take_events() == []
-    session.disable_trace()
+        extracted = [e for e in emitted if isinstance(e, ev.MemoryExtracted)]
+        assert len(extracted) == 1
+        assert extracted[0].boundary == "pre_compact"
+        assert extracted[0].created == ("pre_compact_fact.md",)
+        assert extracted[0].model == "compact-mem-model"
+        assert agent.services.memory_extractor.take_events() == []
+        session.disable_trace()
+    finally:
+        session.close()
 
 
 # ── 5. CLI & Web Consolidation Activity Wiring ────────────────────────────────
@@ -790,61 +799,64 @@ async def test_cli_prepare_startup_memory_binds_activity_registry_and_event_queu
     save_consolidation_state(store, ConsolidationState(last_consolidated_at=0.0, sessions_since_last=6))
 
     session = Session(tmp_path / "sessions" / "cli-s1" / "events.jsonl", workdir=workdir)
-    agent = Agent.create(workdir=workdir, model=_FakeModel("ok"), session=session)
-    agent.services.project = ProjectContext(workdir=workdir, memory_stores=[store])
-    pool = _FakePool(_FakeModel(json.dumps({"updates": [], "deletes": ["b.md"]}), name="startup-model"))
-    cfg = Config.from_env()
-    cfg.workdir = workdir
-    cfg.auto_memory = True
-    cfg.memory_extraction = True
-    cfg.restrict_project = False
+    try:
+        agent = Agent.create(workdir=workdir, model=_FakeModel("ok"), session=session)
+        agent.services.project = ProjectContext(workdir=workdir, memory_stores=[store])
+        pool = _FakePool(_FakeModel(json.dumps({"updates": [], "deletes": ["b.md"]}), name="startup-model"))
+        cfg = Config.from_env()
+        cfg.workdir = workdir
+        cfg.auto_memory = True
+        cfg.memory_extraction = True
+        cfg.restrict_project = False
 
-    # 1. Scheduler signature WITHOUT activity_registry (mirrors cli/app.py _schedule_startup_memory_consolidation).
-    def _legacy_scheduler(
-        proj_store: FileMemoryStore,
-        _model_pool: object,
-        *,
-        workspace_root: Path | None = None,
-        session: object = None,
-    ) -> asyncio.Task[ConsolidationResult]:
-        _ = session
-        return asyncio.create_task(
-            maybe_consolidate_project_store(
-                proj_store,
-                pool,
-                workspace_root=workspace_root,
-                now=1_000_000.0,
+        # 1. Scheduler signature WITHOUT activity_registry (mirrors cli/app.py _schedule_startup_memory_consolidation).
+        def _legacy_scheduler(
+            proj_store: FileMemoryStore,
+            _model_pool: object,
+            *,
+            workspace_root: Path | None = None,
+            session: object = None,
+        ) -> asyncio.Task[ConsolidationResult]:
+            _ = session
+            return asyncio.create_task(
+                maybe_consolidate_project_store(
+                    proj_store,
+                    pool,
+                    workspace_root=workspace_root,
+                    now=1_000_000.0,
+                )
             )
-        )
 
-    task = prepare_startup_memory(agent, cfg, schedule_consolidation_fn=_legacy_scheduler)
-    assert task is not None
-    res = await task
-    assert res.deleted == ("b.md",)
-    rows = agent.services.agent_registry.snapshot(pause_eviction=True)
-    assert len(rows) == 1
-    assert rows[0].kind == "memory"
-    assert rows[0].status == "done"
-    assert agent.services.memory_extractor.take_events() == [
-        ev.MemoryConsolidated(updated=(), deleted=("b.md",), trigger="auto", model="startup-model")
-    ]
+        task = prepare_startup_memory(agent, cfg, schedule_consolidation_fn=_legacy_scheduler)
+        assert task is not None
+        res = await task
+        assert res.deleted == ("b.md",)
+        rows = agent.services.agent_registry.snapshot(pause_eviction=True)
+        assert len(rows) == 1
+        assert rows[0].kind == "memory"
+        assert rows[0].status == "done"
+        assert agent.services.memory_extractor.take_events() == [
+            ev.MemoryConsolidated(updated=(), deleted=("b.md",), trigger="auto", model="startup-model")
+        ]
 
-    # 2. Scheduler signature WITH activity_registry receives it explicitly.
-    received_reg: list[object] = []
+        # 2. Scheduler signature WITH activity_registry receives it explicitly.
+        received_reg: list[object] = []
 
-    def _modern_scheduler(
-        proj_store: FileMemoryStore,
-        model_pool: object,
-        *,
-        workspace_root: Path | None = None,
-        session: object = None,
-        activity_registry: object = None,
-    ) -> None:
-        _ = (proj_store, model_pool, workspace_root, session)
-        received_reg.append(activity_registry)
+        def _modern_scheduler(
+            proj_store: FileMemoryStore,
+            model_pool: object,
+            *,
+            workspace_root: Path | None = None,
+            session: object = None,
+            activity_registry: object = None,
+        ) -> None:
+            _ = (proj_store, model_pool, workspace_root, session)
+            received_reg.append(activity_registry)
 
-    prepare_startup_memory(agent, cfg, schedule_consolidation_fn=_modern_scheduler)
-    assert received_reg == [agent.services.agent_registry]
+        prepare_startup_memory(agent, cfg, schedule_consolidation_fn=_modern_scheduler)
+        assert received_reg == [agent.services.agent_registry]
+    finally:
+        session.close()
 
 
 def test_web_consolidate_route_wires_activity_registry_and_records_event(

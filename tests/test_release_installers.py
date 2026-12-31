@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ PENNA_SPEC = ROOT / "packaging" / "penna.spec"
 PENNA_ENTRY = ROOT / "packaging" / "penna_entry.py"
 PYPROJECT = ROOT / "pyproject.toml"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+PRE_COMMIT_HOOK = ROOT / ".githooks" / "pre-commit"
 
 
 def _find_powershell() -> str | None:
@@ -543,5 +545,207 @@ def test_packaging_spec_and_release_workflow_invariants() -> None:
         "sha256sum * > SHA256SUMS.txt",
         "generate_release_notes: true",
         "prerelease: ${{ steps.tag_meta.outputs.prerelease }}",
+        "actions: read",
+        "actions/workflows/ci.yml/runs",
+        "needs: [dist]",
+        "uv python install 3.13",
+        "--python 3.13",
+        "name: release-notes",
     ):
         assert expected in workflow, f"Missing release check: {expected}"
+
+    assert "--python 3.12" not in workflow
+    assert "if: \"!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.')\"" in workflow
+
+    # Verify release-notes artifact is isolated outside release/ before SHA256SUMS.txt.
+    release_job = workflow.split("\n  release:\n", maxsplit=1)[1]
+    checksum_idx = release_job.index("sha256sum * > SHA256SUMS.txt")
+    before_checksums = release_job[:checksum_idx]
+    dl_notes_match = re.search(
+        r"name:\s*release-notes\s*\n\s*path:\s*(\S+)",
+        before_checksums,
+    )
+    assert dl_notes_match is not None, "release-notes artifact download not found"
+    assert dl_notes_match.group(1) != "release", "release-notes must not be downloaded into release/"
+    assert "merge-multiple: true\n" in before_checksums
+    assert "pattern: penna-*" in before_checksums
+
+
+def test_release_changelog_regex_paired_brackets() -> None:
+    workflow = RELEASE_YML.read_text(encoding="utf-8")
+    raw_match = re.search(r'pattern\s*=\s*re\.compile\(rf"([^"]+)"', workflow)
+    assert raw_match is not None, "Could not extract changelog heading regex from release.yml"
+    template = raw_match.group(1)
+
+    def _compile(cand: str) -> re.Pattern[str]:
+        return re.compile(template.replace("{re.escape(cand)}", re.escape(cand)), re.MULTILINE)
+
+    stable = _compile("0.15.0")
+    for heading in (
+        "## [0.15.0] - 2026-12-31",
+        "## [v0.15.0] - 2026-12-31",
+        "## 0.15.0 - 2026-12-31",
+    ):
+        assert stable.search(heading) is not None, f"Expected match for {heading!r}"
+
+    for heading in (
+        "## [0.15.0-rc.1] - 2026-12-30",
+        "## 0.15.0-rc.1 - 2026-12-30",
+        "## [0.15.0 - 2026-12-31",
+        "## 0.15.0] - 2026-12-31",
+        "## [0.15.01] - 2026-12-31",
+    ):
+        assert stable.search(heading) is None, f"Unexpected match for {heading!r}"
+
+    rc = _compile("0.16.0-rc.1")
+    assert rc.search("## [0.16.0-rc.1] - 2026-12-31") is not None
+
+    hook_text = PRE_COMMIT_HOOK.read_text(encoding="utf-8")
+    hook_match = re.search(r'grep -Eq "([^"]+)" CHANGELOG\.md', hook_text)
+    assert hook_match is not None, "Could not extract changelog heading regex from .githooks/pre-commit"
+    hook_template = hook_match.group(1)
+    # Translate POSIX ERE character class for Python re matching.
+    hook_pattern = re.compile(
+        hook_template.replace("${escaped_ver}", re.escape("0.15.0")).replace("[[:space:]]", r"\s")
+    )
+    for heading in (
+        "## [0.15.0] - 2026-12-31",
+        "## [v0.15.0] - 2026-12-31",
+        "## 0.15.0 - 2026-12-31",
+    ):
+        assert hook_pattern.search(heading) is not None, f"Expected hook match for {heading!r}"
+    for heading in (
+        "## [0.15.0-rc.1] - 2026-12-30",
+        "## 0.15.0-rc.1 - 2026-12-30",
+        "## [0.15.0 - 2026-12-31",
+        "## 0.15.0] - 2026-12-31",
+        "## [0.15.01] - 2026-12-31",
+    ):
+        assert hook_pattern.search(heading) is None, f"Unexpected hook match for {heading!r}"
+
+
+def test_release_ci_gate_script_decision_logic(tmp_path: Path) -> None:
+    """Execute the live Verify CI gate Python snippet from release.yml against synthetic API payloads."""
+    workflow = RELEASE_YML.read_text(encoding="utf-8")
+    gate_match = re.search(
+        r'python3 - "\$\{GITHUB_REF_NAME\}" "\$\{GITHUB_SHA\}" "\$runs_file" <<\'PY\'\n(.*?)\n\s+PY\b',
+        workflow,
+        re.DOTALL,
+    )
+    assert gate_match is not None, "Could not extract Verify CI gate Python script from release.yml"
+    import textwrap
+
+    script_src = textwrap.dedent(gate_match.group(1))
+    script_path = tmp_path / "ci_gate.py"
+    script_path.write_text(script_src, encoding="utf-8")
+
+    def _run_gate(payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        runs_file = tmp_path / "runs.json"
+        runs_file.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(script_path), "v0.15.0", "deadbeef1234", str(runs_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    # 1. Empty runs fails closed
+    res_empty = _run_gate({"total_count": 0, "workflow_runs": []})
+    assert res_empty.returncode != 0 and "no ci.yml workflow runs" in res_empty.stderr
+
+    # 2. Truncated pagination fails closed
+    res_trunc = _run_gate({
+        "total_count": 101,
+        "workflow_runs": [{
+            "id": 1, "event": "push", "head_branch": "master",
+            "status": "completed", "conclusion": "success",
+            "created_at": "2026-12-31T00:00:00Z", "html_url": "https://example/1",
+        }],
+    })
+    assert res_trunc.returncode != 0 and "truncated" in res_trunc.stderr
+
+    # 3. PR-only run is rejected (must be push or workflow_dispatch on master)
+    res_pr = _run_gate({
+        "total_count": 1,
+        "workflow_runs": [{
+            "id": 2, "event": "pull_request", "head_branch": "master",
+            "status": "completed", "conclusion": "success",
+            "created_at": "2026-12-31T00:00:00Z", "html_url": "https://example/2",
+        }],
+    })
+    assert res_pr.returncode != 0 and "no push or workflow_dispatch" in res_pr.stderr
+
+    # 4. In-progress latest run fails closed
+    res_prog = _run_gate({
+        "total_count": 1,
+        "workflow_runs": [{
+            "id": 3, "event": "push", "head_branch": "master",
+            "status": "in_progress", "conclusion": None,
+            "created_at": "2026-12-31T00:00:00Z", "html_url": "https://example/3",
+        }],
+    })
+    assert res_prog.returncode != 0 and "not completed yet" in res_prog.stderr
+
+    # 5. Failed conclusion fails closed
+    res_fail = _run_gate({
+        "total_count": 1,
+        "workflow_runs": [{
+            "id": 4, "event": "push", "head_branch": "master",
+            "status": "completed", "conclusion": "failure",
+            "created_at": "2026-12-31T00:00:00Z", "html_url": "https://example/4",
+        }],
+    })
+    assert res_fail.returncode != 0 and "did not succeed" in res_fail.stderr
+
+    # 6. Latest run by (created_at, id) wins: older failure superseded by newer workflow_dispatch success
+    res_ok = _run_gate({
+        "total_count": 2,
+        "workflow_runs": [
+            {
+                "id": 10, "event": "push", "head_branch": "master",
+                "status": "completed", "conclusion": "failure",
+                "created_at": "2026-12-31T00:00:00Z", "html_url": "https://example/10",
+            },
+            {
+                "id": 11, "event": "workflow_dispatch", "head_branch": "master",
+                "status": "completed", "conclusion": "success",
+                "created_at": "2026-12-31T01:00:00Z", "html_url": "https://example/11",
+            },
+        ],
+    })
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert "Verified passing ci.yml run 11" in res_ok.stdout
+
+
+def test_ci_and_release_workflows_run_offline_loopback_harness_gate() -> None:
+    expected_cmd = (
+        "uv run --python 3.13 python benchmarks/run_bench.py "
+        "--gate benchmarks/manifests/harness_gate_v1.json "
+        "--loopback --loopback-slots 1 "
+        '--results-dir "${{ runner.temp }}/harness-gate" '
+        '--step-summary "$GITHUB_STEP_SUMMARY"'
+    )
+
+    expected_step = (
+        "- name: Run offline KV-cache harness regression gate (loopback)\n"
+        "        shell: bash\n"
+        f"        run: {expected_cmd}"
+    )
+
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    gates_job = ci_text.split("\n  gates:\n", maxsplit=1)[1].split("\n  web:\n", maxsplit=1)[0]
+    assert expected_step in gates_job, "ci.yml jobs.gates must run full offline loopback harness gate with shell: bash"
+    assert "--limit" not in gates_job, "ci.yml jobs.gates must run all smoke tasks without --limit"
+
+    release_text = RELEASE_YML.read_text(encoding="utf-8")
+    dist_job = release_text.split("\n  dist:\n", maxsplit=1)[1].split("\n  executable:\n", maxsplit=1)[0]
+    assert expected_step in dist_job, "release.yml jobs.dist must run full offline loopback harness gate with shell: bash"
+    assert "--limit" not in dist_job, "release.yml jobs.dist must run all smoke tasks without --limit"
+    tier1_idx = dist_job.index("Run Tier 1 verification gate")
+    gate_idx = dist_job.index(expected_cmd)
+    build_idx = dist_job.index("Build the wheel and sdist")
+    assert tier1_idx < gate_idx < build_idx, (
+        "release.yml harness gate must run after Tier 1 verification and before building wheel/sdist"
+    )
+
