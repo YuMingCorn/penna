@@ -29,8 +29,8 @@ describe("Python-to-TypeScript Session Inbox wire contract", () => {
     expect(normalFrame.cancelledTurns).toBeUndefined();
     expect(cancelledFrame.type).toBe("queue_updated");
 
-    const queuedTurns = fixtures.queueUpdatedCancelled.queuedTurns as QueuedTurn[];
-    const cancelledTurns = fixtures.queueUpdatedCancelled.cancelledTurns as QueuedTurn[];
+    const queuedTurns: QueuedTurn[] = fixtures.queueUpdatedCancelled.queuedTurns;
+    const cancelledTurns: QueuedTurn[] = fixtures.queueUpdatedCancelled.cancelledTurns;
     const remaining = stripCancelledQueuedTurns(queuedTurns, cancelledTurns);
 
     expect(remaining.map((t) => t.id)).toEqual(["item-001"]);
@@ -116,22 +116,25 @@ describe("Python-to-TypeScript Session Inbox wire contract", () => {
   });
 
   it("hydrates user_message attachment metadata matching WebAttachment", () => {
-    const atts = fixtures.hydratedAttachments.map((raw) => {
-      const kind: WebAttachment["kind"] = raw.kind === "image" ? "image" : "file";
-      const normalized: WebAttachment = {
-        id: raw.id,
-        kind,
-        name: raw.name,
-        mediaType: raw.mediaType,
-        byteSize: raw.byteSize,
-        width: raw.width,
-        height: raw.height,
-        url: raw.url,
-        path: raw.path,
-        workspacePath: raw.workspacePath,
-      };
-      return normalized;
-    });
+    const parseAttachmentKind = (kind: string): WebAttachment["kind"] => {
+      if (kind === "image" || kind === "file") {
+        return kind;
+      }
+      throw new Error(`Unexpected WebAttachment kind from Python fixture: ${JSON.stringify(kind)}`);
+    };
+
+    const atts: WebAttachment[] = fixtures.hydratedAttachments.map((raw) => ({
+      id: raw.id,
+      kind: parseAttachmentKind(raw.kind),
+      name: raw.name,
+      mediaType: raw.mediaType,
+      byteSize: raw.byteSize,
+      width: raw.width,
+      height: raw.height,
+      url: raw.url,
+      path: raw.path,
+      workspacePath: raw.workspacePath,
+    }));
     expect(atts).toHaveLength(2);
     expect(atts[0].kind).toBe("image");
     expect(atts[0].workspacePath).toBe("assets/shot.png");
@@ -139,7 +142,19 @@ describe("Python-to-TypeScript Session Inbox wire contract", () => {
     expect(atts[1].workspacePath).toBe("docs/notes.md");
 
     const base = createEmptyEntry(fixtures.projectId, fixtures.sessionId);
-    const next = upsertUserMessageFromFrame(base, fixtures.userMessageWithAttachments as WsFrame);
+    const frame: WsFrame = {
+      type: "user_message",
+      projectId: fixtures.projectId,
+      sessionId: fixtures.sessionId,
+      messageIndex: 1,
+      optimisticId: "opt-att-001",
+      displayContent: "See attached files",
+      content: "See attached files",
+      attachments: atts,
+      skills: [],
+      serverTime: 1700000000,
+    };
+    const next = upsertUserMessageFromFrame(base, frame);
 
     expect(next.messages).toHaveLength(1);
     expect(next.messages[0]).toMatchObject({
@@ -149,6 +164,6 @@ describe("Python-to-TypeScript Session Inbox wire contract", () => {
       optimisticId: "opt-att-001",
       pending: false,
     });
-    expect(next.messages[0].attachments).toEqual(fixtures.hydratedAttachments);
+    expect(next.messages[0].attachments).toEqual(atts);
   });
 });

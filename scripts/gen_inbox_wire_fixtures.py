@@ -243,18 +243,6 @@ def build_fixtures() -> dict[str, object]:
             ),
         )
 
-        user_message_frame: dict[str, object] = {
-            "type": "user_message",
-            "projectId": PROJECT_ID,
-            "sessionId": SESSION_ID,
-            "messageIndex": 1,
-            "optimisticId": "opt-att-001",
-            "displayContent": "See attached files",
-            "content": "See attached files",
-            "attachments": hydrated_attachments,
-            "serverTime": FIXED_TIME,
-        }
-
         return {
             "projectId": PROJECT_ID,
             "sessionId": SESSION_ID,
@@ -343,7 +331,6 @@ def build_fixtures() -> dict[str, object]:
             ),
             "recoveredInbox": recovered_serialized,
             "hydratedAttachments": hydrated_attachments,
-            "userMessageWithAttachments": user_message_frame,
         }
 
 
@@ -386,7 +373,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(rendered, encoding="utf-8")
+    target.write_text(rendered, encoding="utf-8", newline="\n")
     return 0
 
 
