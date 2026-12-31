@@ -278,9 +278,78 @@ def test_build_remote_server_script_compiles_cleanly(tmp_path: Path) -> None:
     script = colab_bench.build_remote_server_script(cfg)
     compile(script, "<colab_remote>", "exec")
     assert "--enable-prefix-caching" in script
+    assert script.count('"--enable-prompt-tokens-details"') == 1
     assert "--tool-call-parser" in script
     assert "--reasoning-parser" in script
     assert "--trust-remote-code" in script
+
+    dedup_cfg = colab_bench.parse_config(
+        [
+            "--model",
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "--vllm-arg=--enable-prompt-tokens-details",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    dedup_script = colab_bench.build_remote_server_script(dedup_cfg)
+    assert dedup_script.count('"--enable-prompt-tokens-details"') == 1
+
+    optout_cfg = colab_bench.parse_config(
+        [
+            "--model",
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "--vllm-arg=--no-enable-prompt-tokens-details",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    optout_script = colab_bench.build_remote_server_script(optout_cfg)
+    assert '"--enable-prompt-tokens-details"' not in optout_script
+    assert '"--no-enable-prompt-tokens-details"' in optout_script
+
+
+def test_redact_cmd_for_log_masks_env_secrets_in_run_checked(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret = "hf_live_super_secret_token_value"
+    cmd = [
+        "colab",
+        "exec",
+        "-s",
+        "penna-eval",
+        "--env",
+        f"HF_TOKEN={secret}",
+        f"--env=OTHER_KEY={secret}",
+        "--",
+        "python3",
+        "-c",
+        "print(1)",
+    ]
+    formatted = colab_bench._redact_cmd_for_log(cmd)
+    assert secret not in formatted
+    assert "--env HF_TOKEN=***" in formatted
+    assert "--env=OTHER_KEY=***" in formatted
+    assert "python3 -c print(1)" in formatted
+
+    class _FakeCompleted:
+        returncode = 0
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kw: object) -> _FakeCompleted:
+        seen_cmds.append(list(argv))
+        return _FakeCompleted()
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    colab_bench._run_checked(cmd, label="Start remote inference server")
+    logged = capsys.readouterr().out
+    assert secret not in logged
+    assert "--env HF_TOKEN=***" in logged
+    assert "--env=OTHER_KEY=***" in logged
+    assert seen_cmds == [cmd]
+    assert f"HF_TOKEN={secret}" in seen_cmds[0]
 
 
 def test_dry_run_exits_zero_without_spawning_subprocesses(

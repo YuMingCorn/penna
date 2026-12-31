@@ -215,6 +215,35 @@ def build_harbor_agent_entry(
     raise ValueError(f"Unsupported Harbor peer agent {peer_name!r}; expected one of {supported}")
 
 
+def _aider_cli_args(
+    *,
+    harbor_model: str,
+    base_url: str,
+    api_key: str,
+    prompt: str,
+) -> list[str]:
+    """Return deterministic non-interactive CLI flags shared by local and uvx aider runs."""
+    return [
+        "--model",
+        harbor_model,
+        "--openai-api-base",
+        base_url,
+        "--openai-api-key",
+        api_key,
+        "--edit-format",
+        "diff",
+        "--yes-always",
+        "--no-auto-commits",
+        "--no-pretty",
+        "--no-stream",
+        "--no-check-update",
+        "--no-show-model-warnings",
+        "--no-show-release-notes",
+        "--message",
+        prompt,
+    ]
+
+
 def build_ephemeral_peer_spec(
     peer_name: str,
     *,
@@ -259,24 +288,17 @@ def build_ephemeral_peer_spec(
     if key == "aider":
         cmd = build_uvx_cmd(
             "aider",
-            [
-                "--model",
-                harbor_model,
-                "--openai-api-base",
-                base_url,
-                "--openai-api-key",
-                api_key,
-                "--yes-always",
-                "--no-auto-commits",
-                "--no-pretty",
-                "--no-stream",
-                "--message",
-                prompt,
-            ],
+            _aider_cli_args(
+                harbor_model=harbor_model,
+                base_url=base_url,
+                api_key=api_key,
+                prompt=prompt,
+            ),
             from_spec="aider-chat",
         )
         env = dict(base_env)
         env["AIDER_ANALYTICS"] = "false"
+        env["UV_PYTHON"] = "3.12"
         return PeerLaunchSpec(
             name="aider",
             mode="ephemeral_uvx",
@@ -411,18 +433,12 @@ def build_local_peer_command(
     if key == "aider":
         cmd = [
             "aider",
-            "--model",
-            harbor_model,
-            "--openai-api-base",
-            base_url,
-            "--openai-api-key",
-            api_key,
-            "--yes-always",
-            "--no-auto-commits",
-            "--no-pretty",
-            "--no-stream",
-            "--message",
-            prompt,
+            *_aider_cli_args(
+                harbor_model=harbor_model,
+                base_url=base_url,
+                api_key=api_key,
+                prompt=prompt,
+            ),
         ]
         env["AIDER_ANALYTICS"] = "false"
         return cmd, env

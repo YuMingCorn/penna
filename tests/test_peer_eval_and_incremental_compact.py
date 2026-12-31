@@ -28,6 +28,7 @@ from benchmarks.harbor import run_harbor
 from benchmarks.runners import (
     RUNNER_REGISTRY,
     ExternalPeerCliRunner,
+    _pin_host_uv_dirs,
     build_runner,
 )
 from benchmarks.tasks import GradeResult, TaskSpec
@@ -282,6 +283,113 @@ def test_external_peer_runner_executes_real_subprocess_stub_and_grades(tmp_path:
     assert plain_metrics.passed is True
     assert plain_metrics.turns == 1
     assert "DONE plain text response" in plain_metrics.final_text
+
+
+def test_external_peer_runner_uvx_fallback_for_aider_and_override_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in STRIPPED_SEARCH_ENV_KEYS:
+        monkeypatch.setenv(key, f"leaked-{key}")
+    monkeypatch.delenv("UV_PYTHON", raising=False)
+
+    bin_dir = tmp_path / "uvx_only_bin"
+    capture_file = tmp_path / "uvx_capture.json"
+    uvx_stub_body = (
+        "import json, os, pathlib, sys\n"
+        f"capture = pathlib.Path({str(capture_file)!r})\n"
+        "capture.write_text(json.dumps({\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'uv_python': os.environ.get('UV_PYTHON'),\n"
+        "    'aider_analytics': os.environ.get('AIDER_ANALYTICS'),\n"
+        "    'home': os.environ.get('HOME'),\n"
+        "    'leaked_keys': [k for k in os.environ if k in "
+        f"{sorted(STRIPPED_SEARCH_ENV_KEYS)!r}],\n"
+        "}), encoding='utf-8')\n"
+        "pathlib.Path('solution.py').write_text('def answer():\\n    return 42\\n', encoding='utf-8')\n"
+        "print('DONE via uvx aider fallback')\n"
+    )
+    _create_peer_stub(bin_dir, "uvx", uvx_stub_body)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    runner = ExternalPeerCliRunner(
+        peer_name="aider",
+        base_url="http://127.0.0.1:8080/v1",
+        model="qwen3-4b",
+        api_key="test-key",
+        timeout_s=30.0,
+        executable_override="   ",
+    )
+    assert runner.executable_override is None
+    metrics = runner.run_task(_make_solution_task("aider_uvx"), artifact_dir=tmp_path / "artifacts")
+    assert metrics.passed is True
+    assert metrics.rc == 0
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv = captured["argv"]
+    assert argv[:3] == ["--from", "aider-chat", "aider"]
+    assert "--edit-format" in argv and argv[argv.index("--edit-format") + 1] == "diff"
+    assert "--no-check-update" in argv
+    assert "--no-show-model-warnings" in argv
+    assert "--no-show-release-notes" in argv
+    assert captured["uv_python"] == "3.12"
+    assert captured["aider_analytics"] == "false"
+    assert captured["leaked_keys"] == []
+    assert captured["home"] and "peer_bench_aider_" in captured["home"]
+
+    # Explicit operator UV_PYTHON must be preserved rather than overwritten by the 3.12 default
+    monkeypatch.setenv("UV_PYTHON", "3.11")
+    custom_py_metrics = runner.run_task(
+        _make_solution_task("aider_uvx_custom_py"), artifact_dir=tmp_path / "artifacts"
+    )
+    assert custom_py_metrics.passed is True
+    assert json.loads(capture_file.read_text(encoding="utf-8"))["uv_python"] == "3.11"
+
+    # POSIX host uv cache/python pinning keeps uvx off disposable iso_home while respecting overrides
+    fake_home = tmp_path / "host_home"
+    linux_env: dict[str, str] = {"XDG_CACHE_HOME": "/tmp/iso/cache", "XDG_DATA_HOME": "/tmp/iso/data"}
+    _pin_host_uv_dirs(linux_env, platform="linux", host_env={}, host_home=fake_home)
+    assert linux_env["UV_CACHE_DIR"] == str(fake_home / ".cache" / "uv")
+    assert linux_env["UV_PYTHON_INSTALL_DIR"] == str(fake_home / ".local" / "share" / "uv" / "python")
+
+    mac_env: dict[str, str] = {}
+    _pin_host_uv_dirs(mac_env, platform="darwin", host_env={}, host_home=fake_home)
+    assert mac_env["UV_CACHE_DIR"] == str(fake_home / "Library" / "Caches" / "uv")
+    assert mac_env["UV_PYTHON_INSTALL_DIR"] == str(fake_home / ".local" / "share" / "uv" / "python")
+
+    preset_env: dict[str, str] = {
+        "UV_CACHE_DIR": "/opt/uv-cache",
+        "UV_PYTHON_INSTALL_DIR": "/opt/uv-pythons",
+    }
+    _pin_host_uv_dirs(preset_env, platform="linux", host_env={}, host_home=fake_home)
+    assert preset_env["UV_CACHE_DIR"] == "/opt/uv-cache"
+    assert preset_env["UV_PYTHON_INSTALL_DIR"] == "/opt/uv-pythons"
+
+    # Explicit executable_override pointing to missing path must NOT fall back to uvx
+    override_runner = ExternalPeerCliRunner(
+        peer_name="aider",
+        base_url="http://127.0.0.1:8080/v1",
+        model="qwen3-4b",
+        api_key="test-key",
+        timeout_s=30.0,
+        executable_override=str(tmp_path / "does_not_exist_aider"),
+    )
+    override_metrics = override_runner.run_task(
+        _make_solution_task("aider_override_missing"), artifact_dir=tmp_path / "artifacts"
+    )
+    assert override_metrics.passed is False
+    assert override_metrics.stop_reason == "binary_missing"
+    assert override_metrics.grade_reason.startswith("peer_binary_missing:")
+
+    # Empty PATH (neither aider nor uvx present) still fails loudly with peer_binary_missing
+    empty_path = tmp_path / "empty_bin"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    missing_metrics = runner.run_task(
+        _make_solution_task("aider_all_missing"), artifact_dir=tmp_path / "artifacts"
+    )
+    assert missing_metrics.passed is False
+    assert missing_metrics.stop_reason == "binary_missing"
+    assert missing_metrics.grade_reason.startswith("peer_binary_missing:")
 
 
 # ---------------------------------------------------------------------------
