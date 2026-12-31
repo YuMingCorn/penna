@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import struct
 import zlib
 from pathlib import Path
@@ -522,6 +523,32 @@ def test_cached_pending_artifacts_tracks_manifest_mtime(tmp_path: Path) -> None:
     assert cached_pending_artifacts(session) == 1
 
     store.set_review_state("a1", "approved")
+    assert cached_pending_artifacts(session) == 0
+
+
+def test_cached_pending_artifacts_invalidates_within_same_mtime_tick(tmp_path: Path) -> None:
+    """Atomic manifest replacement within the same NTFS 15.6ms clock tick must invalidate the cache."""
+    store = ArtifactStore(tmp_path / "artifacts")
+    session = SimpleNamespace(persist=True, layout=SimpleNamespace(artifacts_dir=store.root), ephemeral_root=None)
+    store.write("a1", title="A1", content="# hi", kind="plan", fmt="markdown", request_review=True)
+    before = store.manifest_path.stat()
+    assert cached_pending_artifacts(session) == 1
+
+    # Case 1: review state changes byte size ("pending_review" -> "approved") inside the same mtime tick.
+    store.set_review_state("a1", "approved")
+    os.utime(store.manifest_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert cached_pending_artifacts(session) == 0
+
+    # Case 2: atomic replacement preserves both mtime_ns and exact byte size; st_ino still changes.
+    store.set_review_state("a1", "pending_review", note="")
+    pending_stat = store.manifest_path.stat()
+    assert cached_pending_artifacts(session) == 1
+
+    store.set_review_state("a1", "approved", note="123456")
+    os.utime(store.manifest_path, ns=(pending_stat.st_atime_ns, pending_stat.st_mtime_ns))
+    approved_stat = store.manifest_path.stat()
+    assert approved_stat.st_mtime_ns == pending_stat.st_mtime_ns
+    assert approved_stat.st_size == pending_stat.st_size
     assert cached_pending_artifacts(session) == 0
 
 
