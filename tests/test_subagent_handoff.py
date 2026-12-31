@@ -110,16 +110,19 @@ async def test_empty_wrapup_falls_back_to_deterministic_partial_handoff(tmp_path
         [],  # empty wrap-up output
     )
     session = Session.create(tmp_path, persist=True)
-    parent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
-    parent.enable_subagents(max_turns=1)
+    try:
+        parent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
+        parent.enable_subagents(max_turns=1)
 
-    events_out: list[ev.Event] = []
-    tool = parent.scope.tools.get("Agent")
-    assert tool is not None
-    out = await tool.run(
-        {"description": "write notes", "prompt": "create notes.txt", "background": False, "isolation": "none"},
-        _tool_ctx(parent, events_out),
-    )
+        events_out: list[ev.Event] = []
+        tool = parent.scope.tools.get("Agent")
+        assert tool is not None
+        out = await tool.run(
+            {"description": "write notes", "prompt": "create notes.txt", "background": False, "isolation": "none"},
+            _tool_ctx(parent, events_out),
+        )
+    finally:
+        session.close()
 
     assert len(model.requests) == 2
     assert model.tools[1] == []
@@ -139,23 +142,26 @@ async def test_unrecoverable_token_budget_and_doom_loop_return_zero_llm_partial_
         ]
     )
     session = Session.create(tmp_path, persist=True)
-    parent = make_agent(
-        tmp_path,
-        budget_model,
-        registry=default_tools(),
-        mode="bypassPermissions",
-        token_budget=1000,
-        session=session,
-    )
-    parent.enable_subagents(max_turns=5)
+    try:
+        parent = make_agent(
+            tmp_path,
+            budget_model,
+            registry=default_tools(),
+            mode="bypassPermissions",
+            token_budget=1000,
+            session=session,
+        )
+        parent.enable_subagents(max_turns=5)
 
-    events_out: list[ev.Event] = []
-    tool = parent.scope.tools.get("Agent")
-    assert tool is not None
-    out = await tool.run(
-        {"description": "budget hit", "prompt": "write work.py", "background": False, "isolation": "none"},
-        _tool_ctx(parent, events_out),
-    )
+        events_out: list[ev.Event] = []
+        tool = parent.scope.tools.get("Agent")
+        assert tool is not None
+        out = await tool.run(
+            {"description": "budget hit", "prompt": "write work.py", "background": False, "isolation": "none"},
+            _tool_ctx(parent, events_out),
+        )
+    finally:
+        session.close()
 
     assert len(budget_model.requests) == 1  # ZERO extra wrap-up LLM calls
     assert "Partial Handoff" in out.content
@@ -167,20 +173,24 @@ async def test_unrecoverable_token_budget_and_doom_loop_return_zero_llm_partial_
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
     loop_turns = [call("Read", {"file_path": "a.txt"}, id_=f"r{i}") for i in range(10)]
     loop_model = FakeModel(*loop_turns)
-    loop_parent = make_agent(
-        tmp_path,
-        loop_model,
-        registry=default_tools(),
-        mode="bypassPermissions",
-        guards={"loop_guard_rules": True, "loop_guard_state": True, "loop_guard_llm": False},
-        session=Session.create(tmp_path, persist=True),
-    )
-    loop_parent.enable_subagents(max_turns=15)
-    loop_events: list[ev.Event] = []
-    loop_out = await loop_parent.scope.tools.get("Agent").run(
-        {"description": "looping", "prompt": "read a.txt", "background": False, "isolation": "none"},
-        _tool_ctx(loop_parent, loop_events),
-    )
+    loop_session = Session.create(tmp_path, persist=True)
+    try:
+        loop_parent = make_agent(
+            tmp_path,
+            loop_model,
+            registry=default_tools(),
+            mode="bypassPermissions",
+            guards={"loop_guard_rules": True, "loop_guard_state": True, "loop_guard_llm": False},
+            session=loop_session,
+        )
+        loop_parent.enable_subagents(max_turns=15)
+        loop_events: list[ev.Event] = []
+        loop_out = await loop_parent.scope.tools.get("Agent").run(
+            {"description": "looping", "prompt": "read a.txt", "background": False, "isolation": "none"},
+            _tool_ctx(loop_parent, loop_events),
+        )
+    finally:
+        loop_session.close()
 
     assert loop_out.is_error
     assert "Partial Handoff" in loop_out.content
@@ -226,41 +236,44 @@ async def test_subagent_output_escapes_control_tags(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_monotonic_collision_free_subagent_ids_across_reload_and_existing_files(tmp_path: Path):
     session = Session.create(tmp_path, persist=True)
-    session.layout.subagents_dir.mkdir(parents=True, exist_ok=True)
-    # Pre-seed sub1 and sub2 transcripts on disk (as if /resume loaded an earlier session).
-    (session.layout.subagents_dir / "sub1.jsonl").write_text("{}\n", encoding="utf-8")
-    (session.layout.subagents_dir / "sub2.jsonl").write_text("{}\n", encoding="utf-8")
+    try:
+        session.layout.subagents_dir.mkdir(parents=True, exist_ok=True)
+        # Pre-seed sub1 and sub2 transcripts on disk (as if /resume loaded an earlier session).
+        (session.layout.subagents_dir / "sub1.jsonl").write_text("{}\n", encoding="utf-8")
+        (session.layout.subagents_dir / "sub2.jsonl").write_text("{}\n", encoding="utf-8")
 
-    model = FakeModel(text("first ok"), text("second ok"))
-    parent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
-    parent.enable_subagents(max_turns=3)
-    events_out: list[ev.Event] = []
+        model = FakeModel(text("first ok"), text("second ok"))
+        parent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
+        parent.enable_subagents(max_turns=3)
+        events_out: list[ev.Event] = []
 
-    # Rejected spawns (missing prompt, bad isolation, worktree on non-git dir) MUST NOT consume an ID.
-    bad1 = await parent.scope.tools.get("Agent").run({"prompt": ""}, _tool_ctx(parent, events_out))
-    bad2 = await parent.scope.tools.get("Agent").run({"prompt": "hi", "isolation": "bogus"}, _tool_ctx(parent, events_out))
-    bad3 = await parent.scope.tools.get("Agent").run(
-        {"prompt": "hi", "isolation": "worktree", "background": False},
-        _tool_ctx(parent, events_out),
-    )
-    assert bad1.is_error and bad2.is_error and bad3.is_error
+        # Rejected spawns (missing prompt, bad isolation, worktree on non-git dir) MUST NOT consume an ID.
+        bad1 = await parent.scope.tools.get("Agent").run({"prompt": ""}, _tool_ctx(parent, events_out))
+        bad2 = await parent.scope.tools.get("Agent").run({"prompt": "hi", "isolation": "bogus"}, _tool_ctx(parent, events_out))
+        bad3 = await parent.scope.tools.get("Agent").run(
+            {"prompt": "hi", "isolation": "worktree", "background": False},
+            _tool_ctx(parent, events_out),
+        )
+        assert bad1.is_error and bad2.is_error and bad3.is_error
 
-    # First valid spawn starts at sub3 (preserving sub1 and sub2 untouched).
-    ok1 = await parent.scope.tools.get("Agent").run(
-        {"description": "one", "prompt": "go", "background": False, "isolation": "none"},
-        _tool_ctx(parent, events_out),
-    )
-    assert "[subagent sub3 finished:" in ok1.content
-    assert (session.layout.subagents_dir / "sub1.jsonl").read_text(encoding="utf-8") == "{}\n"
+        # First valid spawn starts at sub3 (preserving sub1 and sub2 untouched).
+        ok1 = await parent.scope.tools.get("Agent").run(
+            {"description": "one", "prompt": "go", "background": False, "isolation": "none"},
+            _tool_ctx(parent, events_out),
+        )
+        assert "[subagent sub3 finished:" in ok1.content
+        assert (session.layout.subagents_dir / "sub1.jsonl").read_text(encoding="utf-8") == "{}\n"
 
-    # Reloading agent defs (like _reload_agent_defs) MUST NOT reset counter to sub1.
-    parent.enable_subagents(max_turns=3)
-    ok2 = await parent.scope.tools.get("Agent").run(
-        {"description": "two", "prompt": "go again", "background": False, "isolation": "none"},
-        _tool_ctx(parent, events_out),
-    )
-    assert "[subagent sub4 finished:" in ok2.content
-    assert next_subagent_id(parent) == "sub5"
+        # Reloading agent defs (like _reload_agent_defs) MUST NOT reset counter to sub1.
+        parent.enable_subagents(max_turns=3)
+        ok2 = await parent.scope.tools.get("Agent").run(
+            {"description": "two", "prompt": "go again", "background": False, "isolation": "none"},
+            _tool_ctx(parent, events_out),
+        )
+        assert "[subagent sub4 finished:" in ok2.content
+        assert next_subagent_id(parent) == "sub5"
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio

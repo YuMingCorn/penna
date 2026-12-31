@@ -303,16 +303,19 @@ async def test_a_background_task_stopped_before_it_started_still_records_its_fin
     from penna.task.runner import BackgroundTaskRunner
 
     s = new_session(tmp_path)
-    s.append({"role": "user", "content": "go"})
-    runner = BackgroundTaskRunner()
+    try:
+        s.append({"role": "user", "content": "go"})
+        runner = BackgroundTaskRunner()
 
-    async def never_runs() -> str:
-        raise AssertionError("the task body ran")
+        async def never_runs() -> str:
+            raise AssertionError("the task body ran")
 
-    rec = await runner.submit("Agent sub1: w", never_runs, wal=s.log)
-    runner.kill(rec.id)                                  # 同一個時間點就停掉：協程還沒開始
-    await wait_task(runner, rec.id, 2)
-    s.record(DONE)
+        rec = await runner.submit("Agent sub1: w", never_runs, wal=s.log)
+        runner.kill(rec.id)                                  # 同一個時間點就停掉：協程還沒開始
+        await wait_task(runner, rec.id, 2)
+        s.record(DONE)
+    finally:
+        s.close()
     monkeypatch.setattr(session_module, "PROCESS_ID", "restarted-process")
     assert Session.load(tmp_path, "s1").recovery.orphans == ()
 
