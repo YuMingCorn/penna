@@ -7,6 +7,26 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-31
+
+### Added
+
+- **Offline KV-Cache Regression Gate & 2×2 Topology Stability Suite (#85, #86)**:
+  - Enabled the zero-GPU 1-slot KV-cache loopback gate (`benchmarks/manifests/harness_gate_v1.json`) in `ci.yml` (`jobs.gates`) and `release.yml` (`jobs.dist`) with per-harness GitHub Step Summary tables.
+  - Added the 2×2 topology stability suite (`1N×1S`, `1N×MS`, `MN×1S`, `MN×MS`) across offline loopback stress tests and live multi-endpoint runner harnesses.
+- **Git-Derived File Ceilings & Architecture Ratchets (#89)**:
+  - Replaced the flat 1,500-LOC cap in `scripts/guard.py` with git-derived non-increasing line ceilings for legacy files, tightened cyclomatic complexity (`<= 25`) and fanout (`<= 15`) caps, and enabled `--strict-stale` baseline validation in CI.
+- **Zero-Debt ACP Typing & Session Inbox Wire Fixtures (#91)**:
+  - Zeroed out `src/penna/cli/acp.py` type debt and pinned deterministic Python-to-TypeScript wire contract fixtures for `SessionInbox` and Web Studio frames.
+
+### Fixed
+
+- **Session WAL Teardown & Zero-Leak Test Enforcement (#81, #94)**: Joined background WAL fsync threads deterministically on `Session.close()`, eliminated fsync owner races, and enforced zero leaked threads or asyncio tasks in pytest teardown.
+- **CI Determinism & Windows Artifact Cache Staleness (#82, #97)**: Widened tight scheduler test timeouts, closed the H6 nested `asyncio.timeout` audit blind spot, and keyed `cached_pending_artifacts()` on `(st_mtime_ns, st_size, st_ino)` to prevent stale counts inside Windows NTFS 15.625 ms timestamp ticks.
+- **Release Gate Integrity (#83)**: Gated `.github/workflows/release.yml` on a passing `master` `ci.yml` run for the exact tagged commit SHA, serialized executable builds behind `dist`, and enforced paired `CHANGELOG.md` headings.
+- **Benchmark Telemetry, Secret Redaction & Peer `uvx` Fallback (#96)**: Enabled vLLM `--enable-prompt-tokens-details` for cached-token telemetry in `scripts/colab_bench.py`, redacted `--env` secrets in failure logs, and hardened `ExternalPeerCliRunner` `uvx` fallback and host cache pinning.
+- **Documentation Governance & Web Envelope Validation (#84, #91)**: Synced `SECURITY.md`, `docs/ARCHITECTURE.md`, and audit range docs with SSOT checks in `tests/test_docs_sync.py`, and enforced strict Web Studio attachment kinds.
+
 ## [0.15.0] - 2026-12-31
 
 ### Added
@@ -353,7 +373,9 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 Initial tracked `0.3.0` release tag in git history. See `git show v0.3.0` for details.
 
-[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/YuMingCorn/penna/compare/v0.15.0...v0.15.1
+[0.15.0]: https://github.com/YuMingCorn/penna/compare/v0.14.2...v0.15.0
 [0.12.0]: https://github.com/YuMingCorn/penna/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/YuMingCorn/penna/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/YuMingCorn/penna/compare/v0.9.0...v0.10.0

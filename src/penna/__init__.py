@@ -1,6 +1,6 @@
 """Top-level Penna package exposing core agent entrypoints and lazy public exports."""
 
-__version__ = "0.15.0"
+__version__ = "0.15.1"
 
 __all__ = ["Agent", "Event", "OutputSchema", "PermissionResult", "__version__", "query"]
 
