@@ -16,13 +16,15 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from penna.config.defaults import int_constant
 from penna.context.compact import content_text, estimate_text, estimate_tokens
+from penna.utils.events import Event
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -35,7 +37,7 @@ class _TaskLike(Protocol):
     status: str
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
-ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
+ReadText = Callable[[AsyncIterator[Event]], Awaitable[str]]
 
 RECAP_TITLE = "對話摘要（Recap）"
 SECTIONS = ("目標與主題", "已完成的動作", "決策與修改的檔案", "未完成任務", "下一步")
@@ -69,10 +71,16 @@ def _one_line(text: str, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def _calls(message: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    out: list[tuple[str, dict[str, Any]]] = []
-    for call in message.get("tool_calls") or ():
-        fn = (call.get("function") or {}) if isinstance(call, dict) else {}
+def _calls(message: Mapping[str, object]) -> list[tuple[str, dict[str, object]]]:
+    out: list[tuple[str, dict[str, object]]] = []
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, (list, tuple)):
+        return out
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        raw_fn = call.get("function")
+        fn = raw_fn if isinstance(raw_fn, dict) else {}
         raw = fn.get("arguments")
         try:
             args = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
@@ -86,7 +94,7 @@ def _task_line(task: _TaskLike) -> str:
     return f"#{task.id} {task.subject}（{task.status}）"
 
 
-def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike] = (), focus: str = "", *,
+def gather(messages: Sequence[Mapping[str, object]], tasks: Iterable[_TaskLike] = (), focus: str = "", *,
            edit_tools: Collection[str]) -> RecapFacts:
     """從訊息與任務整理出確定性的事實；只讀，不改任何輸入。edit_tools 是改檔工具的名稱（kind == "edit"，由呼叫端從工具登錄表取得：
     context 層不往上 import tools），這些工具呼叫過的檔案才列進「改了哪些檔」。"""
@@ -127,7 +135,7 @@ def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike] = (), 
     )
 
 
-def transcript(messages: Sequence[dict[str, Any]], budget: int | None = None) -> str:
+def transcript(messages: Sequence[Mapping[str, object]], budget: int | None = None) -> str:
     """把對話壓成純文字稿（不送 tool_calls 結構，哪個供應商都能讀）；太長時保留第一則使用者訊息與最新的部分。
     budget 沒給時用 RECAP_TRANSCRIPT_BUDGET（字元）。"""
     budget = int_constant("RECAP_TRANSCRIPT_BUDGET") if budget is None else budget
@@ -141,9 +149,11 @@ def transcript(messages: Sequence[dict[str, Any]], budget: int | None = None) ->
         elif role == "assistant":
             if text:
                 rows.append(f"ASSISTANT: {text[:3000]}")
-            for call in m.get("tool_calls") or ():
+            raw_calls = m.get("tool_calls")
+            for call in raw_calls if isinstance(raw_calls, (list, tuple)) else ():
                 if isinstance(call, dict):
-                    fn = call.get("function") or {}
+                    raw_fn = call.get("function")
+                    fn = raw_fn if isinstance(raw_fn, dict) else {}
                     names[str(call.get("id") or "")] = str(fn.get("name") or "?")
                     rows.append(f"TOOL CALL {fn.get('name', '?')}: {_one_line(str(fn.get('arguments') or ''), 300)}")
         elif role == "tool":
@@ -171,8 +181,8 @@ def _facts_block(facts: RecapFacts) -> str:
     return "\n".join(lines)
 
 
-def recap_request(messages: Sequence[dict[str, Any]], facts: RecapFacts, focus: str = "", *,
-                  budget: int | None = None) -> list[dict[str, Any]]:
+def recap_request(messages: Sequence[Mapping[str, object]], facts: RecapFacts, focus: str = "", *,
+                  budget: int | None = None) -> list[dict[str, object]]:
     """新建的請求訊息；不含原本的訊息物件。"""
     ask = "Write the recap now."
     if focus.strip():
@@ -189,8 +199,8 @@ def _recap_window_tokens(model: ModelClient) -> int:
     return tokens if isinstance(tokens, int) and tokens > 0 else 0
 
 
-def _fit_recap_request(model: ModelClient, messages: Sequence[dict[str, Any]], facts: RecapFacts,
-                       focus: str = "") -> list[dict[str, Any]]:
+def _fit_recap_request(model: ModelClient, messages: Sequence[Mapping[str, object]], facts: RecapFacts,
+                       focus: str = "") -> list[dict[str, object]]:
     window = _recap_window_tokens(model)
     if window <= 0:
         return recap_request(messages, facts, focus)
@@ -209,7 +219,7 @@ def _fit_recap_request(model: ModelClient, messages: Sequence[dict[str, Any]], f
     return req
 
 
-async def model_recap(model: ModelClient, messages: Sequence[dict[str, Any]], facts: RecapFacts, read_text: ReadText,
+async def model_recap(model: ModelClient, messages: Sequence[Mapping[str, object]], facts: RecapFacts, read_text: ReadText,
                       focus: str = "") -> str:
     req = _fit_recap_request(model, messages, facts, focus)
     text = (await read_text(model.stream(req, []))).strip()
@@ -285,7 +295,7 @@ class Recap:
     fallback_reason: str = ""
 
 
-async def build_recap(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike], models: Sequence[ModelClient],
+async def build_recap(messages: Sequence[Mapping[str, object]], tasks: Iterable[_TaskLike], models: Sequence[ModelClient],
                       read_text: ReadText, focus: str = "", *, edit_tools: Collection[str]) -> Recap:
     facts = gather(messages, tasks, focus, edit_tools=edit_tools)
     reason = "沒有可用的模型"

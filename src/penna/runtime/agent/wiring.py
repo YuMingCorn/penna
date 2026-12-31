@@ -5,6 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from penna.runtime.agent.defs import AgentDefs, default_agent_defs
+from penna.runtime.subagent.messaging import (
+    cancel_supervision_tree,
+    close_subagent_resources,
+    format_priority_notices,
+    tombstone_worktree_owner,
+)
 from penna.runtime.subagent.runner import agent_tool
 from penna.tools.browser import BrowserSession, browser_tool
 from penna.tools.plan_mode import plan_mode_tools
@@ -34,7 +40,14 @@ def attach_browser(agent: Agent, session: BrowserSession | None = None) -> None:
 
 def attach_worktrees(agent: Agent, manager: WorktreeManager | RemoteWorktreeManager) -> None:
     agent.services.worktrees = manager
-    agent.scope.tools.add(merge_tool(manager, agent.services.tasks), *lead_worktree_tools(manager))
+
+    def _on_merged(wid: str) -> None:
+        tombstone_worktree_owner(agent.services, wid)
+
+    agent.scope.tools.add(
+        merge_tool(manager, agent.services.tasks, on_worktree_merged=_on_merged),
+        *lead_worktree_tools(manager),
+    )
 
 
 def attach_project(agent: Agent, project: ProjectContext) -> None:
@@ -63,4 +76,8 @@ __all__ = [
     "attach_subagents",
     "attach_tasks",
     "attach_worktrees",
+    "cancel_supervision_tree",
+    "close_subagent_resources",
+    "format_priority_notices",
+    "tombstone_worktree_owner",
 ]

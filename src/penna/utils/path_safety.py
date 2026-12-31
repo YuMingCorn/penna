@@ -6,7 +6,6 @@ import os
 import stat
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 _WIN_RESERVED_DEVICE_NAMES = frozenset({
     "con", "prn", "aux", "nul",
@@ -86,7 +85,7 @@ def is_link(path: Path) -> bool:
     return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-def clear_readonly(func: Callable[..., Any], path: str, exc: object) -> None:
+def clear_readonly(func: Callable[..., object], path: str, exc: object) -> None:
     if func not in (os.unlink, os.remove, os.rmdir):
         err = exc[1] if isinstance(exc, tuple) and len(exc) > 1 else exc
         if isinstance(err, BaseException):

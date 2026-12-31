@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.text import Text
 
 from penna.cli.render import Renderer
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from penna.cli.input_layer import InputRouter
     from penna.cli.screen.fullscreen import FullScreen
     from penna.context.config import Config
-    from penna.context.project import ProjectContext
+    from penna.context.project import ProjectContext, Skill
     from penna.context.session import Session
     from penna.runtime.agent.agent import Agent
     from penna.utils.attachments import UserAttachment
@@ -73,7 +73,10 @@ def can_prompt(app: App) -> bool:
         return False
     return bool(getattr(layer, "is_interactive_tty", True))
 
-async def ask(ask_fn, *args, **kwargs) -> str:
+_AskP = ParamSpec("_AskP")
+
+
+async def ask(ask_fn: Callable[_AskP, Awaitable[str]], *args: _AskP.args, **kwargs: _AskP.kwargs) -> str:
     try:
         return (await ask_fn(*args, **kwargs)).strip()
     except EOFError:
@@ -235,17 +238,18 @@ def sync_slash_commands(app: App, project: ProjectContext | None) -> None:
     """把 all_slash_commands 送給有 set_commands 的輸入元件（app.screen、app.input、輸入層與它的全螢幕畫面）。
     清單和上次送的一樣就不送。"""
     layer = getattr(app, "input_layer", None)
-    targets: list[Any] = []
+    targets: list[tuple[object, Callable[[list[tuple[str, str]]], object]]] = []
     for obj in (getattr(app, "screen", None), getattr(app, "input", None), layer, getattr(layer, "screen", None)):
-        if obj is not None and callable(getattr(obj, "set_commands", None)) and all(obj is not t for t in targets):
-            targets.append(obj)
+        setter = getattr(obj, "set_commands", None)
+        if obj is not None and callable(setter) and all(obj is not t for t, _ in targets):
+            targets.append((obj, setter))
     if not targets:
         return
     commands = all_slash_commands(project)
     if commands == getattr(app, "slash_commands", None):
         return
-    for obj in targets:
-        obj.set_commands(list(commands))
+    for _, setter in targets:
+        setter(list(commands))
     app.slash_commands = commands
 
 def _masked(key: str, value: object) -> object:
@@ -262,14 +266,14 @@ def record_setting(app: App, scope: str, key: str, old: object, new: object, sou
     app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
-def mode_changes(current: str, mode: str) -> dict[str, Any]:
+def mode_changes(current: str, mode: str) -> dict[str, object]:
     """換權限模式時 reconfigure 要一起改的欄位：從別的模式進 plan 才記下原本的模式（/build 回得去），
     已經在 plan 就不覆蓋；離開 plan 就清掉。每一條換模式的路（/plan、/mode、/config、Shift+Tab）都走這裡。"""
     if mode == "plan":
         return {} if current == "plan" else {"pre_plan_mode": current}
     return {"pre_plan_mode": None}
 
-def set_mode(app: App, mode: str, source: str, **also: Any) -> None:
+def set_mode(app: App, mode: str, source: str, **also: object) -> None:
     old = app.agent.config.mode
     app.agent.reconfigure(mode=mode, **mode_changes(old, mode), **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
@@ -329,9 +333,9 @@ COMMANDS: list[Cmd] = []
 
 ALIASES: dict[str, str] = {}
 
-HANDLERS: dict[str, Callable[[App, str], Any]] = {}
+HANDLERS: dict[str, Callable[[App, str], Result | None | Awaitable[Result | None]]] = {}
 
-_CmdFnT = TypeVar("_CmdFnT", bound=Callable[[App, str], object])
+_CmdFnT = TypeVar("_CmdFnT", bound=Callable[[App, str], Result | None | Awaitable[Result | None]])
 
 def command(
     name: str,
@@ -360,7 +364,7 @@ KEY_NOTES = (
 
 SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skills 列出可用的）"
 
-def print_all(app: App, renderables: list) -> None:
+def print_all(app: App, renderables: Iterable[RenderableType]) -> None:
     for r in renderables:
         app.console.print(r)
 
@@ -379,9 +383,14 @@ def scope_path(app: App, scope: str) -> Path:
         local = getattr(getattr(app.agent.services, "permissions", None), "local_settings", None)
         if local:
             return Path(local)
-    return settings_path_for_scope(scope, app.agent.scope.workdir)
+        return settings_path_for_scope("local", app.agent.scope.workdir)
+    if scope == "user":
+        return settings_path_for_scope("user", app.agent.scope.workdir)
+    if scope == "project":
+        return settings_path_for_scope("project", app.agent.scope.workdir)
+    raise ValueError(f"Unknown settings scope: {scope!r}")
 
-def short(path, workdir) -> str:
+def short(path: Path | str, workdir: Path | str) -> str:
     s = str(path)
     try:
         return str(Path(s).relative_to(workdir))
@@ -435,7 +444,7 @@ def expand_inline_skills(
     if project.is_stale():
         project = project.reloaded()
 
-    matched_spans: list[tuple[int, int, str, Any]] = []
+    matched_spans: list[tuple[int, int, str, Skill]] = []
     seen_names: set[str] = set()
     for m in _INLINE_SLASH_RX.finditer(line):
         tok = m.group(1)
@@ -524,13 +533,11 @@ async def dispatch(line: str, app: App) -> Result:
         return Result()
     if trace is not None:
         with trace.obs.span("command", "cli", command=cmd):
-            out = fn(app, rest)
-            if hasattr(out, "__await__"):
-                out = await out
+            raw_out = fn(app, rest)
+            out = await raw_out if isinstance(raw_out, Awaitable) else raw_out
     else:
-        out = fn(app, rest)
-        if hasattr(out, "__await__"):
-            out = await out
+        raw_out = fn(app, rest)
+        out = await raw_out if isinstance(raw_out, Awaitable) else raw_out
     return Result() if out is None else out
 
 

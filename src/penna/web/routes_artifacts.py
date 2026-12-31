@@ -25,10 +25,13 @@ from penna.utils.temp_files import write_atomic
 from penna.web.manager import ManagedSession, SessionManager
 from penna.web.projection import (
     serialize_artifact,
-    serialize_controller,
     session_artifact_store,
 )
-from penna.web.routes_core import read_json_body, require_manager
+from penna.web.route_helpers import (
+    controller_conflict_response,
+    read_json_body,
+    require_manager,
+)
 from penna.web.security import (
     PathContainmentError,
     contain_path,
@@ -53,13 +56,6 @@ _ARTIFACT_PREVIEW_HEADERS: dict[str, str] = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
-
-
-def _controller_conflict_response(exc: SessionControllerError) -> JSONResponse:
-    return JSONResponse(
-        {"error": str(exc), "readOnly": True, "controller": serialize_controller(exc.holder)},
-        status_code=409,
-    )
 
 
 def _artifact_error_status(err: ArtifactError) -> int:
@@ -218,7 +214,7 @@ async def review_artifact(request: Request) -> JSONResponse:
         record = await asyncio.to_thread(store.set_review_state, artifact_id, valid_state, note=note)
         pending = await asyncio.to_thread(store.pending_review_count)
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except (KeyError, FileNotFoundError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ArtifactError as exc:
@@ -244,7 +240,7 @@ async def review_artifact(request: Request) -> JSONResponse:
             mgr.start_turn(pid, sid, text=feedback_prompt)
             feedback_queued = True
         except SessionControllerError as exc:
-            return _controller_conflict_response(exc)
+            return controller_conflict_response(exc)
         except (RuntimeError, ValueError) as exc:
             feedback_error = str(exc)
 
@@ -312,7 +308,7 @@ async def export_artifact(request: Request) -> JSONResponse:
             overwrite=raw_overwrite,
         )
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except (KeyError, FileNotFoundError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ArtifactError as exc:
@@ -350,7 +346,7 @@ async def delete_artifact(request: Request) -> JSONResponse:
         deleted = await asyncio.to_thread(store.delete, artifact_id)
         pending = await asyncio.to_thread(store.pending_review_count)
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except (KeyError, FileNotFoundError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ArtifactError as exc:

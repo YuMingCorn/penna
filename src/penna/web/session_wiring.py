@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from penna.config.modes import normalize_mode
 from penna.config.primitives import ChildEnv, user_config_dir
 from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
 from penna.context.session_mode import (
@@ -15,7 +16,16 @@ from penna.context.session_mode import (
     replayed_permission_mode,
     resolve_replayed_permission_mode,
 )
+from penna.context.settings import Settings, local_settings_path
+from penna.permission.checkpoint import CheckpointManager
+from penna.permission.engine import PermissionEngine
 from penna.runtime.core.hooks import HookDispatcher
+from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus, detect_sandbox_status
+from penna.task.runner import NoticePriority
+from penna.task.store import TaskStore
+from penna.task.worktree import WorktreeManager
+from penna.tools import ToolRegistry, default_tools
+from penna.tools.bash import JobManager
 from penna.tools.mcp import MCPManager
 from penna.tools.mcp.oauth import OAuthTokenStore
 from penna.utils.remote import is_remote_uri
@@ -24,16 +34,19 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from penna.context.project import ProjectContext
-    from penna.context.settings import RiskItem, Settings
+    from penna.context.session import Session
+    from penna.context.settings import RiskItem
     from penna.runtime.agent.agent import RuntimeServices
-    from penna.sandbox.sandbox import SandboxPolicy
     from penna.tools.remote.backend import RemoteWorkspace
 
 __all__ = [
     "IDLE_WAKE_DEBOUNCE_S",
     "MAX_AUTO_WAKES",
+    "NoticePriority",
+    "SessionToolsBundle",
     "WebIdleWake",
     "build_session_hooks_and_mcp",
+    "build_session_tools_and_sandbox",
     "build_trust_downgrade_payload",
     "replay_session_permission_mode",
     "wire_session_hooks_and_mcp",
@@ -53,6 +66,7 @@ class WebIdleWake:
     can_wake: Callable[[], bool]
     on_wake: Callable[[], None]
     on_cap_reached: Callable[[str], None]
+    notice_priority: Callable[[], NoticePriority | None] | None = None
     limit: int = MAX_AUTO_WAKES
     debounce_s: float = IDLE_WAKE_DEBOUNCE_S
     settle_wait_s: float = IDLE_WAKE_SETTLE_WAIT_S
@@ -60,6 +74,7 @@ class WebIdleWake:
     streak: int = 0
     capped: bool = False
     _task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _urgent: bool = field(default=False, init=False, repr=False)
 
     def reset(self) -> None:
         """Reset auto-wake streak when a real user turn is submitted."""
@@ -70,23 +85,53 @@ class WebIdleWake:
         """Cancel any pending debounced wakeup timer."""
         task = self._task
         self._task = None
+        self._urgent = False
         if task is not None and not task.done():
             task.cancel()
 
-    def schedule(self, *, wait_for_settle: bool = False) -> None:
-        """Schedule a single debounced wakeup check on the active event loop."""
+    def _effective_priority(self, explicit: NoticePriority | None) -> NoticePriority | None:
+        if explicit is not None:
+            return explicit
+        if self.notice_priority is not None:
+            return self.notice_priority()
+        return None
+
+    def schedule(
+        self,
+        *,
+        wait_for_settle: bool = False,
+        priority: NoticePriority | None = None,
+    ) -> None:
+        """Schedule a debounced wakeup check; P2+ urgent notices preempt pending P3 waits."""
+        is_urgent = priority is not None and priority <= NoticePriority.P2_QUESTION
         if self._task is not None and not self._task.done():
-            return
+            if is_urgent and not self._urgent:
+                self._task.cancel()
+                self._task = None
+            else:
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._task = loop.create_task(self._run_check(wait_for_settle=wait_for_settle))
+        self._urgent = is_urgent
+        self._task = loop.create_task(
+            self._run_check(
+                wait_for_settle=False if is_urgent else wait_for_settle,
+                priority=priority,
+            )
+        )
 
-    async def _run_check(self, *, wait_for_settle: bool) -> None:
+    async def _run_check(
+        self,
+        *,
+        wait_for_settle: bool,
+        priority: NoticePriority | None = None,
+    ) -> None:
         current = asyncio.current_task()
         try:
-            await asyncio.sleep(self.debounce_s)
+            delay = min(self.debounce_s, 0.02) if (priority is not None and priority <= NoticePriority.P2_QUESTION) else self.debounce_s
+            await asyncio.sleep(delay)
             if wait_for_settle and not self.has_notices() and self.settle_wait_s > 0:
                 waited = 0.0
                 while waited < self.settle_wait_s and not self.has_notices():
@@ -96,6 +141,10 @@ class WebIdleWake:
                     await asyncio.sleep(step)
                     waited += step
             if not self.has_notices() or not self.can_wake():
+                return
+            eff_prio = self._effective_priority(priority)
+            if eff_prio is not None and eff_prio <= NoticePriority.P2_QUESTION:
+                self.on_wake()
                 return
             if self.streak >= self.limit:
                 if not self.capped:
@@ -111,6 +160,7 @@ class WebIdleWake:
         finally:
             if self._task is current:
                 self._task = None
+                self._urgent = False
 
 
 def replay_session_permission_mode(
@@ -141,6 +191,65 @@ def build_trust_downgrade_payload(
         clamped_session_mode=clamped_session_mode,
     )
     return info.to_payload() if info.downgraded else None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionToolsBundle:
+    """Constructed sandbox, permission, checkpoint, job, tool, task, and worktree components."""
+
+    sandbox_policy: SandboxPolicy
+    sandbox_status: SandboxStatus
+    permissions: PermissionEngine
+    checkpoints: CheckpointManager
+    jobs: JobManager
+    tools: ToolRegistry
+    tasks: TaskStore
+    worktrees: WorktreeManager
+    effective_mode: str
+    clamped_session_mode: str | None
+
+
+def build_session_tools_and_sandbox(
+    workdir: Path,
+    settings: Settings,
+    session: Session,
+    *,
+    configured_mode: str,
+    restricted: bool,
+    replay_mode: bool,
+    edit_reindent: bool,
+) -> SessionToolsBundle:
+    """Assemble sandbox, permission engine, checkpoints, jobs, tools, tasks, and worktree manager."""
+    sandbox_policy = SandboxPolicy(workspace_root=workdir)
+    sandbox_status = detect_sandbox_status(sandbox_policy)
+    perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
+    perms.local_settings = local_settings_path(workdir)
+    perms.sandbox_status = sandbox_status
+
+    checkpoints = CheckpointManager(workdir)
+    checkpoints.adopt(session.checkpoint_records())
+
+    if replay_mode:
+        effective_mode, clamped_session_mode = replay_session_permission_mode(
+            session.path,
+            configured_mode=configured_mode,
+            restricted=restricted,
+        )
+    else:
+        effective_mode, clamped_session_mode = normalize_mode(configured_mode), None
+
+    return SessionToolsBundle(
+        sandbox_policy=sandbox_policy,
+        sandbox_status=sandbox_status,
+        permissions=perms,
+        checkpoints=checkpoints,
+        jobs=JobManager(sandbox_policy=sandbox_policy),
+        tools=default_tools(edit_reindent=edit_reindent),
+        tasks=TaskStore.for_workdir(workdir, session.id),
+        worktrees=WorktreeManager(workdir),
+        effective_mode=effective_mode,
+        clamped_session_mode=clamped_session_mode,
+    )
 
 
 def build_session_hooks_and_mcp(

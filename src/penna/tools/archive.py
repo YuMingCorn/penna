@@ -38,6 +38,10 @@ _SYNTHETIC_NOTE_TAGS = (
     "repetition-warning",
     "convergence-mode",
     "task-reminder",
+    "subagent-question",
+    "barrier-resolved",
+    "subagent-escalation",
+    "lead-message",
 )
 _SYNTHETIC_NOTE_BLOCK_RX = re.compile(
     r"<(" + "|".join(_SYNTHETIC_NOTE_TAGS) + r")\b[^>]*>.*?</\1>",

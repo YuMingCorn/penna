@@ -6,6 +6,7 @@ import asyncio
 import shlex
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rich.console import Console, Group
 from rich.text import Text
@@ -56,6 +57,10 @@ from penna.context.project import safe_resolve, skill_dirs, skill_unmet, user_ho
 from penna.context.settings import load_settings
 from penna.context.skills.install import SkillInstallError, install_skills, remove_skill
 
+if TYPE_CHECKING:
+    from penna.context.project import ProjectContext, Skill
+    from penna.context.skills.usage import SkillUse
+
 _SOURCE_LABELS = {
     "project": "專案端",
     "personal": "個人端",
@@ -74,7 +79,7 @@ SKILL_PATH_UNKNOWN = "（未設定）"
 
 SKILL_PATH_MISSING = "（找不到 skill 路徑）"
 
-def _skill_path(path, project) -> str:
+def _skill_path(path: Path | str | None, project: ProjectContext | None) -> str:
     """Skill 路徑的顯示文字：在專案裡就給相對路徑，在家目錄裡就用 ~ 開頭；路徑不明時回 SKILL_PATH_UNKNOWN，絕不丟例外。"""
     if path is None or not str(path).strip():
         return SKILL_PATH_UNKNOWN
@@ -92,11 +97,11 @@ def _skill_path(path, project) -> str:
             continue
     return str(path)
 
-def _skill_status(sk, tool_names: list[str]) -> Text:
+def _skill_status(sk: Skill, tool_names: list[str]) -> Text:
     unmet = skill_unmet(sk, tool_names=tool_names)
     return Text("不可用：" + "；".join(unmet), style="yellow") if unmet else Text("可用", style="green")
 
-def _skill_detail(app: App, sk, use) -> Result:
+def _skill_detail(app: App, sk: Skill, use: SkillUse | None) -> Result:
     c, p = app.console, app.agent.services.project
     has_path = sk.path is not None and bool(str(sk.path).strip())
     rows = [("來源", _SOURCE_LABELS.get(sk.source, sk.source)),
@@ -139,7 +144,8 @@ def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
             words.append(t)
     if scope not in ("user", "project"):
         raise ValueError(f"Skill 只有 user 與 project 兩個範圍，收到 {scope!r}")
-    user_dir, project_dir = skill_dirs(app.agent.scope.workdir, app.agent.services.project.home)
+    project = app.agent.services.project
+    user_dir, project_dir = skill_dirs(app.agent.scope.workdir, project.home if project is not None else None)
     return words, user_dir if scope == "user" else project_dir, force
 
 async def _skills_add(app: App, rest: str) -> Result:
@@ -171,7 +177,8 @@ def _skills_remove(app: App, rest: str) -> Result:
         words, dest, _ = _skills_target(app, rest)
         if len(words) != 1:
             raise ValueError(SKILLS_USAGE)
-        sk = app.agent.services.project.find_skill(words[0])
+        project = app.agent.services.project
+        sk = project.find_skill(words[0]) if project is not None else None
         folder = words[0]
         if sk is not None and sk.path is not None and str(sk.path).strip():
             skill_root, dest_root = safe_resolve(Path(sk.path).parent.parent), safe_resolve(dest)
@@ -233,6 +240,7 @@ async def cmd_skills(app: App, args: str) -> Result | None:
                              data_table(["名稱", "來源", "路徑", "取代者"], replaced, align="left",
                                         wrap_columns=(2, 3))))
     print_all(app, parts)
+    return Result()
 
 PLUGINS_USAGE = "用法：/plugin(s) [list | add|install <來源> [--scope user|project] [--force] | update [<前綴>|--all] [--scope user|project] [--source <來源>] | remove <前綴> | enable|disable <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
 

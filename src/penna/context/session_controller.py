@@ -14,13 +14,20 @@ import ctypes
 import os
 import socket
 import sys
+import threading
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from penna.context.session_layout import CONTROLLER_LEASE_FILENAME, SessionLayout
+from penna.context.session_layout import (
+    BUNDLE_WAL_NAME,
+    CONTROLLER_LEASE_FILENAME,
+    SessionLayout,
+)
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
 from penna.utils.temp_files import write_atomic
@@ -130,11 +137,36 @@ def controller_lease_path(target: Path | SessionLayout) -> Path:
     return layout.wal_path.with_name(f"{layout.session_id}.{CONTROLLER_LEASE_FILENAME}")
 
 
-def _is_pid_alive_win32(pid: int) -> bool:
-    if sys.platform == "win32":
+def lead_wal_path_for(target: Path | SessionLayout) -> Path:
+    """Resolve the owning lead WAL path for a lead or subagent session target."""
+    layout = _to_layout(target)
+    if layout.is_bundle and layout.bundle_dir is not None:
+        return layout.bundle_dir / BUNDLE_WAL_NAME
+    if layout.is_subagent:
+        parent_sid = layout.session_id.split(".", 1)[0]
+        return layout.sessions_root / f"{parent_sid}.jsonl"
+    return layout.wal_path
+
+
+class _Win32OpenProcess(Protocol):
+    def __call__(self, desired_access: int, inherit_handle: int, process_id: int) -> int | None: ...
+
+
+class _Win32GetExitCode(Protocol):
+    def __call__(self, handle: int, exit_code_ptr: object) -> int: ...
+
+
+class _Win32CloseHandle(Protocol):
+    def __call__(self, handle: int) -> int: ...
+
+
+if sys.platform == "win32":
+
+    @lru_cache(maxsize=1)
+    def _win32_kernel32_fns() -> tuple[_Win32OpenProcess, _Win32GetExitCode, _Win32CloseHandle] | None:
         windll = getattr(ctypes, "WinDLL", None)
         if windll is None:
-            return True
+            return None
         kernel32 = windll("kernel32", use_last_error=True)
         open_process = kernel32.OpenProcess
         open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
@@ -145,7 +177,13 @@ def _is_pid_alive_win32(pid: int) -> bool:
         close_handle = kernel32.CloseHandle
         close_handle.argtypes = [ctypes.c_void_p]
         close_handle.restype = ctypes.c_int
+        return open_process, get_exit_code, close_handle
 
+    def _is_pid_alive_win32(pid: int) -> bool:
+        fns = _win32_kernel32_fns()
+        if fns is None:
+            return True
+        open_process, get_exit_code, close_handle = fns
         handle = open_process(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if not handle:
             err = int(ctypes.get_last_error())
@@ -159,8 +197,6 @@ def _is_pid_alive_win32(pid: int) -> bool:
             return int(exit_code.value) == _WIN_STILL_ACTIVE
         finally:
             close_handle(handle)
-    else:
-        return True
 
 
 def is_controller_pid_alive(pid: int, hostname: str = "") -> bool:
@@ -217,17 +253,18 @@ def acquire_controller(
     target: Path | SessionLayout,
     interface: ControllerInterface,
     *,
-    lease_id: str = "",
+    lease_id: str | None = None,
     lock_timeout_s: float = DEFAULT_CONTROLLER_LOCK_SECONDS,
 ) -> ControllerAcquireResult:
     """Atomically acquire the session controller lease, reclaiming stale dead-PID leases."""
     layout = _to_layout(target)
     layout.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_lease_id = (lease_id or "").strip()
     with file_lock(layout.lock_path, lock_timeout_s):
         path = controller_lease_path(layout)
         existing = _read_raw_lease(path)
         if existing is not None and is_controller_pid_alive(existing.pid, existing.hostname):
-            if lease_id and existing.lease_id == lease_id:
+            if clean_lease_id and existing.lease_id == clean_lease_id:
                 return ControllerAcquireResult(
                     acquired=True,
                     lease=existing,
@@ -244,7 +281,7 @@ def acquire_controller(
         new_lease = ControllerLease(
             interface=interface,
             pid=os.getpid(),
-            lease_id=lease_id.strip() or uuid.uuid4().hex,
+            lease_id=clean_lease_id or uuid.uuid4().hex,
             acquired_at=_utc_now_iso(),
             epoch=new_epoch,
             hostname=socket.gethostname(),
@@ -300,6 +337,46 @@ def verify_controller_lease(
     return False, on_disk
 
 
+def verify_lead_controller(
+    target: Path | SessionLayout,
+    expected_lease_id: str,
+) -> tuple[bool, ControllerLease | None]:
+    """Check whether a subagent's expected lead controller lease still authorizes writes."""
+    lead_wal = lead_wal_path_for(target)
+    if expected_lease_id:
+        return verify_controller_lease(lead_wal, expected_lease_id)
+    holder = inspect_controller(lead_wal)
+    return (holder is None, holder)
+
+
+def _controller_displaced_error(
+    target: Path | SessionLayout,
+    expected_lease_id: str,
+    holder: ControllerLease | None,
+) -> SessionControllerError:
+    lead_sid = _to_layout(lead_wal_path_for(target)).session_id
+    if holder is not None:
+        return SessionControllerError(
+            f"Lead session {lead_sid} controller was taken over by {holder.display_label()}",
+            holder=holder,
+        )
+    return SessionControllerError(
+        f"Lead session {lead_sid} controller lease {expected_lease_id!r} is no longer held",
+        holder=None,
+    )
+
+
+def ensure_lead_controller_writable(
+    target: Path | SessionLayout,
+    expected_lease_id: str,
+) -> None:
+    """Raise SessionControllerError when the lead controller lease no longer authorizes writes."""
+    ok, holder = verify_lead_controller(target, expected_lease_id)
+    if ok:
+        return
+    raise _controller_displaced_error(target, expected_lease_id, holder)
+
+
 def release_controller(
     target: Path | SessionLayout,
     lease_id: str,
@@ -322,6 +399,118 @@ def release_controller(
         return True
 
 
+class SessionControllerMixin:
+    """Controller-lease and displaced-subagent write-gate methods shared by Session."""
+
+    layout: SessionLayout
+    persist: bool
+    controller_lease: ControllerLease | None
+    controller_read_only: bool
+    controller_holder: ControllerLease | None
+    _read_only_for_controller: bool
+    lead_wal_path: Path | None
+    lead_controller_lease_id: str
+    _controller_displaced: bool
+    _io_lock: threading.Lock
+    _pending_disk: list[dict[str, object]]
+    _wal_cond: threading.Condition
+    _wal_queue: deque[dict[str, object]]
+
+    if TYPE_CHECKING:
+        def reload_from_disk(self) -> None: ...
+
+    def acquire_controller(self, interface: ControllerInterface) -> ControllerAcquireResult:
+        """Acquire or renew the Session Controller Lock for this session."""
+        existing_id = self.controller_lease.lease_id if self.controller_lease is not None else None
+        res = acquire_controller(self.layout, interface, lease_id=existing_id)
+        if res.acquired:
+            self.controller_lease = res.lease
+            self.controller_holder = res.lease
+            self.controller_read_only = False
+            if self._read_only_for_controller:
+                self._read_only_for_controller = False
+                self.persist = True
+                self.reload_from_disk()
+        else:
+            self.controller_lease = None
+            self.controller_holder = res.holder
+            self.controller_read_only = True
+            self._read_only_for_controller = True
+            self.persist = False
+        return res
+
+    def takeover_controller(self, interface: ControllerInterface) -> ControllerLease:
+        """Explicitly take over write control, bump epoch, and reload latest WAL from disk."""
+        lease = takeover_controller(self.layout, interface)
+        self.controller_lease = lease
+        self.controller_holder = lease
+        self.controller_read_only = False
+        if self._read_only_for_controller:
+            self._read_only_for_controller = False
+            self.persist = True
+        self.reload_from_disk()
+        return lease
+
+    def verify_controller(self) -> tuple[bool, ControllerLease | None]:
+        """Verify this handle still owns the live controller lease; flip read-only if displaced."""
+        if self.controller_lease is None:
+            holder = inspect_controller(self.layout)
+            self.controller_holder = holder
+            return False, holder
+        valid, holder = verify_controller_lease(self.layout, self.controller_lease.lease_id)
+        if not valid:
+            self.controller_lease = None
+            self.controller_holder = holder
+            self.controller_read_only = True
+            self._read_only_for_controller = True
+            self.persist = False
+        return valid, holder
+
+    def release_controller(self) -> bool:
+        """Release this handle's controller lease if currently owned."""
+        lease = self.controller_lease
+        if lease is None:
+            return False
+        released = release_controller(self.layout, lease.lease_id)
+        self.controller_lease = None
+        return released
+
+    def _drop_writes_on_displacement(self, holder: ControllerLease | None) -> None:
+        self._controller_displaced = True
+        self.controller_holder = holder
+        self.controller_read_only = True
+        self._read_only_for_controller = True
+        self.persist = False
+        with self._io_lock:
+            self._pending_disk.clear()
+        with self._wal_cond:
+            self._wal_queue.clear()
+            self._wal_cond.notify_all()
+
+    def check_lead_controller(self) -> bool:
+        """Return False and disable writes if a subagent's lead controller lease was displaced."""
+        if self.lead_wal_path is None:
+            return True
+        if self._controller_displaced:
+            return False
+        ok, holder = verify_lead_controller(self.lead_wal_path, self.lead_controller_lease_id)
+        if not ok:
+            self._drop_writes_on_displacement(holder)
+            return False
+        return True
+
+    def ensure_lead_controller_writable(self) -> None:
+        """Raise SessionControllerError if this subagent's lead controller lease is no longer valid."""
+        if self.lead_wal_path is None:
+            return
+        if not self.check_lead_controller():
+            raise _controller_displaced_error(
+                self.lead_wal_path,
+                self.lead_controller_lease_id,
+                self.controller_holder,
+            )
+
+
 __all__ = [
     "CONTROLLER_LEASE_FILENAME",
     "DEFAULT_CONTROLLER_LOCK_SECONDS",
@@ -329,11 +518,15 @@ __all__ = [
     "ControllerInterface",
     "ControllerLease",
     "SessionControllerError",
+    "SessionControllerMixin",
     "acquire_controller",
     "controller_lease_path",
+    "ensure_lead_controller_writable",
     "inspect_controller",
     "is_controller_pid_alive",
+    "lead_wal_path_for",
     "release_controller",
     "takeover_controller",
     "verify_controller_lease",
+    "verify_lead_controller",
 ]

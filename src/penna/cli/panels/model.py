@@ -1,4 +1,4 @@
-"""Model node form, draft state, and provider templates for /settings and /model add.
+"""Model node form widget for /settings and /model add, re-exporting draft state and templates.
 
 /settings Models 分頁與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
 
@@ -11,14 +11,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
-from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, NoReturn
+from collections.abc import Callable, Collection
+from dataclasses import replace
+from typing import TYPE_CHECKING, Literal
 
 from prompt_toolkit.utils import get_cwidth
-
-logger = logging.getLogger(__name__)
 
 from penna.cli.keymap import (
     CURSOR_MARK,
@@ -32,7 +29,6 @@ from penna.cli.panels.common import (
     MUTED,
     OK,
     PROBING,
-    UI_SCOPE_CYCLE,
     WARN,
     Fragments,
     config_fingerprint,
@@ -41,6 +37,62 @@ from penna.cli.panels.common import (
     probe_detail,
     probe_status,
     selected_view,
+)
+from penna.cli.panels.model_draft import (
+    AUTH_MODES,
+    CANCEL_ACTION,
+    CHOICES,
+    CTX_CUSTOM,
+    CTX_PRESETS,
+    CTX_SLIDER,
+    DECODING_PARAM_ORDER,
+    DECODING_TOGGLE,
+    DISCARD_FORM_PROMPT,
+    DISCARD_FORM_PROMPT_STANDALONE,
+    EXTRA_BODY_KEY,
+    MAX_TOKENS_SLIDER,
+    MIN_P_SLIDER,
+    PARAM_HELP,
+    PRESENCE_PENALTY_SLIDER,
+    PROVIDER_TEMPLATES,
+    REP_PENALTY_SLIDER,
+    SAVE,
+    SCOPE_ROW,
+    SCOPES,
+    SECRET_DOT,
+    SLOTS_SLIDER,
+    STATIC_SLIDERS,
+    TEMP_SLIDER,
+    TEMPLATE_ACTION,
+    TEST_ACTION,
+    TIERS,
+    TIMEOUT_KEY,
+    TIMEOUT_SLIDER,
+    TOP_K_SLIDER,
+    TOP_P_SLIDER,
+    NodeDraft,
+    ProbeConfig,
+    ProviderTemplate,
+    apply_template,
+    blank_node_draft,
+    build_node_config,
+    ctx_label,
+    decoding_summary,
+    draft_from_node,
+    fmt_default,
+    format_tokens_short,
+    get_draft_field,
+    key_envs,
+    node_dialect,
+    override_count,
+    param_keys,
+    parse_extra_body,
+    parse_max_tokens,
+    parse_optional_float,
+    parse_optional_int,
+    parse_slots,
+    provider_hint,
+    set_draft_field,
 )
 from penna.cli.panels.widgets import (
     ActionButton,
@@ -54,7 +106,6 @@ from penna.cli.panels.widgets import (
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
     SliderSpec,
-    numeric_slider,
     preset_slider,
     slider_index,
     slider_value_label,
@@ -64,587 +115,95 @@ from penna.config.primitives import (
     LOCAL_PROVIDER,
     PLACEHOLDER_LAN_BASE_URL,
     PLACEHOLDER_LOCAL_BASE_URL,
-    PROVIDER_NAMES,
     mask_api_key,
     mask_url_password,
     parse_token_count,
     valid_env_name,
 )
-from penna.config.specs import SAMPLING_SPECS, mask_extra_body
+from penna.config.specs import mask_extra_body
 from penna.model.capabilities import ServerCapabilities, capabilities_for_node
 from penna.model.dialect import EngineProbe
-from penna.model.sampling import Sampling
-from penna.model.tiers import MODEL_TIERS, normalize_tier
+from penna.model.tiers import normalize_tier
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from prompt_toolkit.buffer import Buffer
 
-    from penna.model.pool import ModelNodeConfig
+    from penna.model.node_config import ModelNodeConfig
 
-TIERS = MODEL_TIERS
-AUTH_MODES = ("env", "api_key", "none")
-CTX_PRESETS = (("auto", 0), ("32k", 32 * 1024), ("64k", 64 * 1024), ("128k", 128 * 1024), ("256k", 256 * 1024),
-               ("1M", 1024 * 1024))
-CTX_CUSTOM = "custom"
-DECODING_TOGGLE = "decoding_toggle"
-TIMEOUT_KEY = "timeout_s"
-EXTRA_BODY_KEY = "extra_body"
-DECODING_PARAM_ORDER: tuple[str, ...] = (
-    "effort",
-    "temperature",
-    "top_p",
-    "min_p",
-    "presence_penalty",
-    "repetition_penalty",
-    "top_k",
-    "max_tokens",
-    "seed",
-)
-SCOPE_ROW = "scope"
-SCOPES = UI_SCOPE_CYCLE
-CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
-                                       SCOPE_ROW: SCOPES}
+logger = logging.getLogger(__name__)
 
-CTX_SLIDER = preset_slider(
-    tuple((n, label) for label, n in CTX_PRESETS),
-    allow_custom=True,
-    show_bar=True,
-)
-SLOTS_SLIDER = preset_slider(
-    ((None, "auto"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (6, "6"), (8, "8"), (12, "12"), (16, "16")),
-    allow_custom=True,
-    show_bar=False,
-)
-TEMP_SLIDER = numeric_slider(0.0, 2.0, 0.1, include_auto=True, show_bar=True)
-TOP_P_SLIDER = numeric_slider(0.0, 1.0, 0.05, include_auto=True, show_bar=True)
-MIN_P_SLIDER = numeric_slider(0.0, 1.0, 0.05, include_auto=True, show_bar=True)
-PRESENCE_PENALTY_SLIDER = numeric_slider(-2.0, 2.0, 0.1, include_auto=True, show_bar=True)
-REP_PENALTY_SLIDER = numeric_slider(0.8, 2.0, 0.05, include_auto=True, allow_custom=True, show_bar=True)
-TOP_K_SLIDER = preset_slider(
-    ((None, "auto"), (0, "0"), (10, "10"), (20, "20"), (40, "40"), (50, "50"), (80, "80"), (100, "100"), (150, "150"),
-     (200, "200")),
-    allow_custom=True,
-    show_bar=False,
-)
-MAX_TOKENS_SLIDER = preset_slider(
-    ((None, "auto"), (2048, "2k"), (4096, "4k"), (8192, "8k"), (16384, "16k"), (32768, "32k"), (65536, "64k")),
-    allow_custom=True,
-    show_bar=True,
-)
-TIMEOUT_SLIDER = preset_slider(
-    ((None, "auto"), (30.0, "30s"), (60.0, "60s"), (120.0, "120s"), (300.0, "300s"), (600.0, "600s")),
-    allow_custom=True,
-    show_bar=True,
-)
-STATIC_SLIDERS: dict[str, SliderSpec] = {
-    "context_tokens": CTX_SLIDER,
-    "slots": SLOTS_SLIDER,
-    "temperature": TEMP_SLIDER,
-    "top_p": TOP_P_SLIDER,
-    "min_p": MIN_P_SLIDER,
-    "presence_penalty": PRESENCE_PENALTY_SLIDER,
-    "repetition_penalty": REP_PENALTY_SLIDER,
-    "top_k": TOP_K_SLIDER,
-    "max_tokens": MAX_TOKENS_SLIDER,
-    TIMEOUT_KEY: TIMEOUT_SLIDER,
-}
+# Private compatibility aliases bound via assignment (never `as _x` imports).
+_node_dialect = node_dialect
+_fmt_default = fmt_default
+_override_count = override_count
+_decoding_summary = decoding_summary
+_parse_max_tokens = parse_max_tokens
+_parse_optional_int = parse_optional_int
+_parse_optional_float = parse_optional_float
+_parse_extra_body = parse_extra_body
+_format_tokens_short = format_tokens_short
+_provider_hint = provider_hint
+_key_envs = key_envs
 
-SAVE = "[儲存]"
-TEST_ACTION = "[測試]"
-TEMPLATE_ACTION = "[從範本填入…]"
-CANCEL_ACTION = "[返回]"
-SECRET_DOT = "•"
-DISCARD_FORM_PROMPT = "表單有未儲存變更，請選擇上方按鈕"
-DISCARD_FORM_PROMPT_STANDALONE = "表單有未儲存變更，請選擇上方按鈕"
-
-ProbeConfig = Callable[[Any], Awaitable[Any]]
-
-PARAM_HELP = {
-    "name": "節點名稱：/model use 和 /model route 用它來指定；不能有空白或冒號",
-    "provider": "openai＝本機或 OpenAI 相容端點；anthropic、gemini、codex＝雲端原生 API",
-    "base_url": (
-        f"服務位址（例：{PLACEHOLDER_LOCAL_BASE_URL} 或 {PLACEHOLDER_LAN_BASE_URL}）；"
-        "雲端留空就用官方端點，本機或自訂位址（含相容 Anthropic 端點）可免填 API key"
-    ),
-    "model": "模型名稱；若已探測到模型可用選單選取或選自訂…輸入，留空則自動偵測或用預設",
-    "tier": "層級：tier1 主力優先節點、tier2 輕量／輔助溢流節點（舊稱 primary/fast/low 會自動轉換）",
-    "slots": "並行槽數（max_concurrency）：按 Enter 用步進器選擇或自訂，auto 表示自動",
-    SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用（local 範圍由執行期與 CLI 管理）",
-    "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
-    "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
-    "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",
-    "context_tokens": "上下文視窗：按 Enter 用滑桿選取預設值；選自訂…後可直接輸入 tokens 數（例如 200k）",
-    DECODING_TOGGLE: "按 Enter 展開或收合此節點支援的解碼參數覆寫（auto 不寫入設定檔）",
-    "effort": "推論程度：auto 由模型預設，依供應商與模型支援層級提供滑桿",
-    "temperature": "取樣溫度（0.0–2.0）：auto 使用伺服器預設",
-    "top_p": "nucleus 取樣機率門檻（0.0–1.0）：auto 使用伺服器預設",
-    "min_p": "相對最高機率的最小機率門檻（0.0–1.0）：auto 使用伺服器預設",
-    "presence_penalty": "已出現 token 的懲罰（-2.0–2.0）：auto 使用伺服器預設",
-    "repetition_penalty": "重複 token 的乘法懲罰（1＝不懲罰）：auto 使用伺服器預設，可選自訂…輸入",
-    "top_k": "只從機率最高的 k 個 token 取樣（0＝停用）：auto 使用伺服器預設",
-    "max_tokens": "單次回覆最大輸出 token 數：auto 使用伺服器預設",
-    "seed": "取樣亂數種子（整數）：留空或 auto 表示不固定",
-    TIMEOUT_KEY: "單次請求逾時秒數：auto 使用預設",
-    EXTRA_BODY_KEY: "原樣附加的 JSON 物件（例如 {\"mirostat\": 2}）：留空表示不附加",
-    TEST_ACTION: "先探測目前表單設定的連線與可用模型（不寫入磁碟）",
-    SAVE: "驗證並立即原子儲存這個節點；同名的節點會被取代",
-    TEMPLATE_ACTION: "選用常見供應商範本快速填入欄位（Ollama、vLLM、Anthropic、Gemini、OpenAI/Codex）",
-    CANCEL_ACTION: "返回上一層（若有未儲存變更會先確認）",
-}
-
-
-@dataclass(frozen=True)
-class ProviderTemplate:
-    """可主動選用的供應商範本：預設不會自動套用，只有使用者從範本選單選擇時才填入表單。"""
-    key: str
-    label: str
-    note: str
-    provider: str
-    base_url: str
-    model: str
-    tier: str
-    auth_mode: str
-    api_key_env: str
-    default_name: str
-    example: str = ""
-
-    @property
-    def cloud(self) -> bool:
-        return self.provider != LOCAL_PROVIDER
-
-
-PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
-    ProviderTemplate(
-        key="ollama",
-        label="Ollama (本機)",
-        note="本機 Ollama，預設位址 http://127.0.0.1:11434/v1",
-        provider=LOCAL_PROVIDER,
-        base_url="http://127.0.0.1:11434/v1",
-        model="",
-        tier="tier2",
-        auth_mode="none",
-        api_key_env="",
-        default_name="ollama",
-        example="qwen2.5-coder:32b",
-    ),
-    ProviderTemplate(
-        key="vllm",
-        label="vLLM / LM Studio / llama.cpp",
-        note="本機 OpenAI 相容伺服器，預設位址 http://127.0.0.1:8000/v1",
-        provider=LOCAL_PROVIDER,
-        base_url="http://127.0.0.1:8000/v1",
-        model="",
-        tier="tier1",
-        auth_mode="none",
-        api_key_env="",
-        default_name="local",
-        example="Qwen/Qwen2.5-Coder-32B-Instruct",
-    ),
-    ProviderTemplate(
-        key="anthropic",
-        label="Anthropic (Claude)",
-        note="官方 API；金鑰讀自環境變數 ANTHROPIC_API_KEY",
-        provider="anthropic",
-        base_url="",
-        model="",
-        tier="tier1",
-        auth_mode="env",
-        api_key_env="ANTHROPIC_API_KEY",
-        default_name="claude",
-        example="claude-sonnet-4-5",
-    ),
-    ProviderTemplate(
-        key="gemini",
-        label="Google Gemini",
-        note="官方 API；金鑰讀自環境變數 GEMINI_API_KEY",
-        provider="gemini",
-        base_url="",
-        model="",
-        tier="tier1",
-        auth_mode="env",
-        api_key_env="GEMINI_API_KEY",
-        default_name="gemini",
-        example="gemini-2.5-pro",
-    ),
-    ProviderTemplate(
-        key="openai",
-        label="OpenAI / Codex",
-        note="官方 API（Responses）；金鑰讀自環境變數 OPENAI_API_KEY",
-        provider="codex",
-        base_url="",
-        model="",
-        tier="tier1",
-        auth_mode="env",
-        api_key_env="OPENAI_API_KEY",
-        default_name="openai",
-        example="gpt-5",
-    ),
-)
-
-
-@dataclass
-class NodeDraft:
-    """面板上正在編輯的節點。base 是既有節點的原設定：面板沒列出的欄位（engine…）儲存時照舊保留。"""
-    name: str = ""
-    provider: str = LOCAL_PROVIDER
-    base_url: str = ""
-    model: str = ""
-    tier: str = "tier1"
-    auth_mode: str = "none"
-    api_key_env: str = ""
-    api_key: str = ""
-    context_tokens: int = 0
-    custom_ctx: bool = False
-    max_concurrency: int | None = None
-    decoding_expanded: bool = False
-    timeout_s: float | None = None
-    effort: str | None = None
-    temperature: float | None = None
-    top_p: float | None = None
-    top_k: int | None = None
-    min_p: float | None = None
-    presence_penalty: float | None = None
-    repetition_penalty: float | None = None
-    max_tokens: int | None = None
-    seed: int | None = None
-    extra_body: str = ""
-    base: ModelNodeConfig | None = None
-
-    def __post_init__(self) -> None:
-        self.tier = normalize_tier(self.tier)
-
-
-def blank_node_draft() -> NodeDraft:
-    """回傳完全空白的新增節點草稿：不預填任何網址、埠號、模型或金鑰。"""
-    return NodeDraft(
-        name="",
-        provider=LOCAL_PROVIDER,
-        base_url="",
-        model="",
-        tier="tier1",
-        auth_mode="none",
-        api_key_env="",
-        api_key="",
-        context_tokens=0,
-        custom_ctx=False,
-        max_concurrency=None,
-        base=None,
-    )
-
-
-def apply_template(draft: NodeDraft, template: ProviderTemplate, *, existing: Collection[str] = ()) -> NodeDraft:
-    """把使用者主動挑選的供應商範本套用到草稿；名稱若仍是空白則建議不重複的名稱。"""
-    name = draft.name.strip()
-    if not name:
-        taken = set(existing)
-        candidate, suffix = template.default_name, 2
-        while candidate in taken:
-            candidate, suffix = f"{template.default_name}-{suffix}", suffix + 1
-        name = candidate
-    return replace(
-        draft,
-        name=name,
-        provider=template.provider,
-        base_url=template.base_url,
-        model=template.model,
-        tier=normalize_tier(template.tier),
-        auth_mode=template.auth_mode,
-        api_key_env=template.api_key_env,
-        api_key="" if template.auth_mode != "api_key" else draft.api_key,
-    )
-
-
-def _node_dialect(d: NodeDraft) -> str:
-    raw = getattr(d.base, "engine", "") if d.base is not None else ""
-    text = str(raw or "").strip().lower()
-    return text if text and text != "auto" else "generic"
-
-
-def _fmt_default(value: object) -> str:
-    if isinstance(value, float):
-        text = f"{value:.6f}".rstrip("0").rstrip(".")
-        return "0" if text == "-0" else text
-    return str(value)
-
-
-def _override_count(d: NodeDraft) -> int:
-    count = sum(1 for k in DECODING_PARAM_ORDER if getattr(d, k) is not None)
-    if d.timeout_s is not None:
-        count += 1
-    if d.extra_body.strip():
-        count += 1
-    return count
-
-
-def _decoding_summary(d: NodeDraft, caps: ServerCapabilities) -> tuple[str, str]:
-    n = _override_count(d)
-    if d.decoding_expanded:
-        text = f"已自訂 {n} 項 · 按 Enter 收合" if n else "auto · 按 Enter 收合"
-        return text, DIM
-    if n:
-        return f"已自訂 {n} 項", ""
-    if "temperature" in caps.server_defaults:
-        return f"auto（伺服器預設：temp={_fmt_default(caps.server_defaults['temperature'])}）", DIM
-    for k in DECODING_PARAM_ORDER:
-        if k in caps.supported_decoding_params and k in caps.server_defaults:
-            return f"auto（伺服器預設：{k}={_fmt_default(caps.server_defaults[k])}）", DIM
-    return "auto", DIM
-
-
-def draft_from_node(cfg: ModelNodeConfig) -> NodeDraft:
-    literal = mask_api_key(getattr(cfg, "api_key", "")) != ""
-    env = getattr(cfg, "api_key_env", "") or ""
-    mode = "env" if env else ("api_key" if literal else "none")
-    ctx = int(getattr(cfg, "context_tokens", 0) or 0)
-    raw_slots = getattr(cfg, "max_concurrency", None)
-    slots = int(raw_slots) if isinstance(raw_slots, int) and not isinstance(raw_slots, bool) and raw_slots >= 1 else None
-    raw_timeout = getattr(cfg, "timeout_s", None)
-    timeout_s = (
-        float(raw_timeout)
-        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
-        and math.isfinite(raw_timeout) and raw_timeout > 0
-        else None
-    )
-    sampling = getattr(cfg, "sampling", None)
-    raw_extra = getattr(sampling, "extra_body", None) if sampling is not None else None
-    extra_body = (
-        json.dumps(dict(raw_extra), ensure_ascii=False, sort_keys=True)
-        if isinstance(raw_extra, Mapping) and raw_extra
-        else ""
-    )
-    # ModelNodeConfig stores loaded JSON temperature in cfg.temperature (default 0.0)
-    # and strips sampling.temperature to None; only non-zero cfg.temperature or explicit
-    # sampling.temperature counts as a user override.
-    raw_temp = getattr(sampling, "temperature", None) if sampling is not None else None
-    if raw_temp is None:
-        cfg_temp = getattr(cfg, "temperature", 0.0)
-        if (
-            isinstance(cfg_temp, (int, float))
-            and not isinstance(cfg_temp, bool)
-            and math.isfinite(cfg_temp)
-            and cfg_temp != 0.0
-        ):
-            raw_temp = float(cfg_temp)
-    return NodeDraft(
-        name=cfg.name,
-        provider=cfg.provider,
-        base_url=cfg.base_url,
-        model=cfg.model,
-        tier=normalize_tier(getattr(cfg, "tier", "tier1")),
-        auth_mode=mode,
-        api_key_env=env,
-        api_key=cfg.api_key if literal else "",
-        context_tokens=ctx,
-        custom_ctx=ctx not in dict(CTX_PRESETS).values(),
-        max_concurrency=slots,
-        decoding_expanded=False,
-        timeout_s=timeout_s,
-        effort=getattr(sampling, "effort", None) if sampling is not None else None,
-        temperature=float(raw_temp) if raw_temp is not None else None,
-        top_p=getattr(sampling, "top_p", None) if sampling is not None else None,
-        top_k=getattr(sampling, "top_k", None) if sampling is not None else None,
-        min_p=getattr(sampling, "min_p", None) if sampling is not None else None,
-        presence_penalty=getattr(sampling, "presence_penalty", None) if sampling is not None else None,
-        repetition_penalty=getattr(sampling, "repetition_penalty", None) if sampling is not None else None,
-        max_tokens=getattr(sampling, "max_tokens", None) if sampling is not None else None,
-        seed=getattr(sampling, "seed", None) if sampling is not None else None,
-        extra_body=extra_body,
-        base=cfg,
-    )
-
-
-def ctx_label(d: NodeDraft) -> str:
-    if d.custom_ctx:
-        return CTX_CUSTOM
-    return next((label for label, n in CTX_PRESETS if n == d.context_tokens), CTX_CUSTOM)
-
-
-def param_keys(d: NodeDraft, capabilities: ServerCapabilities | None = None) -> list[str]:
-    keys = ["name", "provider", "base_url", "model", "tier", "auth_mode"]
-    if d.auth_mode == "env":
-        keys.append("api_key_env")
-    elif d.auth_mode == "api_key":
-        keys.append("api_key")
-    keys.append("context_tokens")
-    keys.append("slots")
-    keys.append(DECODING_TOGGLE)
-    if d.decoding_expanded:
-        caps = capabilities if capabilities is not None else capabilities_for_node(
-            d.provider, dialect=_node_dialect(d), model_name=d.model,
-        )
-        for k in DECODING_PARAM_ORDER:
-            if k in caps.supported_decoding_params and (k != "effort" or caps.effort_levels):
-                keys.append(k)
-        keys.append(TIMEOUT_KEY)
-        keys.append(EXTRA_BODY_KEY)
-    return keys
-
-
-def parse_slots(raw: str) -> tuple[bool, int | None]:
-    """Parse `slots` (`max_concurrency`): blank or `auto` -> `(True, None)`, integer >= 1 -> `(True, n)`."""
-    text = raw.strip().lower()
-    if text in ("", "auto", "-"):
-        return True, None
-    try:
-        n = int(text)
-    except ValueError:
-        return False, None
-    if n < 1:
-        return False, None
-    return True, n
-
-
-def _parse_max_tokens(raw: str) -> tuple[bool, int | None]:
-    text = raw.strip().lower()
-    if text in ("", "auto", "-"):
-        return True, None
-    mult = 1
-    if text.endswith("k"):
-        mult, text = 1024, text[:-1].strip()
-    elif text.endswith("m"):
-        mult, text = 1024 * 1024, text[:-1].strip()
-    try:
-        n = float(text) * mult if "." in text else int(text) * mult
-    except ValueError:
-        return False, None
-    if isinstance(n, float):
-        if not math.isfinite(n) or not n.is_integer():
-            return False, None
-        n = int(n)
-    if n < 1:
-        return False, None
-    return True, n
-
-
-def _parse_optional_int(raw: str, *, min_value: int | None = None) -> tuple[bool, int | None]:
-    text = raw.strip().lower()
-    if text in ("", "auto", "-"):
-        return True, None
-    try:
-        n = int(text)
-    except ValueError:
-        return False, None
-    return (False, None) if (min_value is not None and n < min_value) else (True, n)
-
-
-def _parse_optional_float(
-    raw: str,
-    *,
-    min_value: float | None = None,
-    max_value: float | None = None,
-    positive_only: bool = False,
-    strip_suffix: str = "",
-) -> tuple[bool, float | None]:
-    text = raw.strip().lower()
-    if strip_suffix and text.endswith(strip_suffix):
-        text = text[:-len(strip_suffix)].strip()
-    if text in ("", "auto", "-"):
-        return True, None
-    try:
-        val = float(text)
-    except ValueError:
-        return False, None
-    if not math.isfinite(val) or (positive_only and val <= 0):
-        return False, None
-    if (min_value is not None and val < min_value) or (max_value is not None and val > max_value):
-        return False, None
-    return True, val
-
-
-def _reject_json_constant(token: str) -> NoReturn:
-    raise ValueError(f"JSON 不可包含非有限常數 {token!r}")
-
-
-def _parse_extra_body(raw: str) -> tuple[bool, dict[str, Any] | None]:
-    text = raw.strip()
-    if not text:
-        return True, None
-    try:
-        coerced = SAMPLING_SPECS["extra_body"].coerce(json.loads(text, parse_constant=_reject_json_constant))
-    except ValueError:
-        return False, None
-    return (True, coerced) if isinstance(coerced, dict) else (False, None)
-
-
-def _format_tokens_short(n: int) -> str:
-    if n >= 1024 * 1024 and n % (1024 * 1024) == 0:
-        return f"{n // (1024 * 1024)}M"
-    if n >= 1024 and n % 1024 == 0:
-        return f"{n // 1024}k"
-    return f"{n:,}"
-
-
-def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
-    """驗證並建出 (ModelNodeConfig, 錯誤訊息, 出錯的參數)。成功時錯誤訊息是空字串。"""
-    from penna.model.pool import ModelNodeConfig
-
-    if not d.name or any(ch.isspace() or ch == ":" for ch in d.name):
-        return None, "節點名稱不能空白，也不能有空白或冒號", "name"
-    if d.provider == LOCAL_PROVIDER and not d.base_url:
-        return None, "provider 是 openai 時一定要填服務位址（base_url）", "base_url"
-    if d.auth_mode == "env" and not d.api_key_env and d.provider == LOCAL_PROVIDER:
-        return None, "請填環境變數名稱，或把 auth_mode 改成 none", "api_key_env"
-    if d.auth_mode == "api_key" and not d.api_key:
-        return None, "請輸入 API key，或把 auth_mode 改成 env 或 none", "api_key"
-    if d.custom_ctx and not d.context_tokens:
-        return None, "請輸入上下文視窗的 tokens 數（例如 200k），或改回 auto", "context_tokens"
-    if d.max_concurrency is not None and (
-        isinstance(d.max_concurrency, bool) or not isinstance(d.max_concurrency, int) or d.max_concurrency < 1
-    ):
-        return None, "slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", "slots"
-    if d.timeout_s is not None and (
-        isinstance(d.timeout_s, bool)
-        or not isinstance(d.timeout_s, (int, float))
-        or not math.isfinite(d.timeout_s)
-        or d.timeout_s <= 0
-    ):
-        return None, "timeout_s 必須是大於 0 的秒數，或 auto", TIMEOUT_KEY
-    ok_extra, parsed_extra = _parse_extra_body(d.extra_body)
-    if not ok_extra:
-        return None, "extra_body 必須是 JSON 物件（例如 {\"mirostat\": 2}）", EXTRA_BODY_KEY
-    sampling_kwargs: dict[str, Any] = {}
-    for k in DECODING_PARAM_ORDER:
-        val = getattr(d, k)
-        if val is None:
-            continue
-        try:
-            sampling_kwargs[k] = SAMPLING_SPECS[k].coerce(val)
-        except ValueError as exc:
-            return None, f"{k} 無效：{exc}", k
-    if parsed_extra:
-        sampling_kwargs["extra_body"] = parsed_extra
-    sampling = Sampling(**sampling_kwargs)
-    temp_float = float(sampling_kwargs["temperature"]) if "temperature" in sampling_kwargs else 0.0
-    fields: dict[str, Any] = {
-        "name": d.name,
-        "provider": d.provider,
-        "base_url": d.base_url,
-        "model": d.model,
-        "tier": normalize_tier(d.tier),
-        "api_key_env": d.api_key_env if d.auth_mode == "env" else "",
-        "api_key": d.api_key if d.auth_mode == "api_key" else "local",
-        "context_tokens": d.context_tokens,
-        "max_concurrency": d.max_concurrency,
-        "timeout_s": float(d.timeout_s) if d.timeout_s is not None else None,
-        "temperature": temp_float,
-        "sampling": sampling,
-    }
-    cfg = replace(d.base, **fields) if d.base is not None else ModelNodeConfig(**fields)
-    return cfg, "", ""
-
-
-def _provider_hint(provider: str, attr: str) -> str:
-    from penna.model.pool import provider_default
-
-    return provider_default(provider, attr)
-
-
-def _key_envs(provider: str) -> tuple[str, ...]:
-    from penna.model.providers import PROVIDERS
-
-    return tuple(getattr(PROVIDERS[provider], "key_envs", ()))
+__all__ = [
+    "AUTH_MODES",
+    "CANCEL_ACTION",
+    "CHOICES",
+    "CTX_CUSTOM",
+    "CTX_PRESETS",
+    "CTX_SLIDER",
+    "DECODING_PARAM_ORDER",
+    "DECODING_TOGGLE",
+    "DISCARD_FORM_PROMPT",
+    "DISCARD_FORM_PROMPT_STANDALONE",
+    "EXTRA_BODY_KEY",
+    "MAX_TOKENS_SLIDER",
+    "MIN_P_SLIDER",
+    "PARAM_HELP",
+    "PRESENCE_PENALTY_SLIDER",
+    "PROVIDER_TEMPLATES",
+    "REP_PENALTY_SLIDER",
+    "SAVE",
+    "SCOPES",
+    "SCOPE_ROW",
+    "SECRET_DOT",
+    "SLOTS_SLIDER",
+    "STATIC_SLIDERS",
+    "TEMPLATE_ACTION",
+    "TEMP_SLIDER",
+    "TEST_ACTION",
+    "TIERS",
+    "TIMEOUT_KEY",
+    "TIMEOUT_SLIDER",
+    "TOP_K_SLIDER",
+    "TOP_P_SLIDER",
+    "NodeDraft",
+    "NodeForm",
+    "ProbeConfig",
+    "ProviderTemplate",
+    "apply_template",
+    "blank_node_draft",
+    "build_node_config",
+    "ctx_label",
+    "decoding_summary",
+    "draft_from_node",
+    "fmt_default",
+    "format_tokens_short",
+    "get_draft_field",
+    "key_envs",
+    "node_dialect",
+    "override_count",
+    "param_keys",
+    "parse_extra_body",
+    "parse_max_tokens",
+    "parse_optional_float",
+    "parse_optional_int",
+    "parse_slots",
+    "provider_hint",
+    "set_draft_field",
+]
 
 
 def _render_edit_fragments(field: Buffer, editing_key: str, width: int) -> Fragments:
@@ -656,8 +215,13 @@ def _render_edit_fragments(field: Buffer, editing_key: str, width: int) -> Fragm
         return selected_view(text, span, field.cursor_position, width)
     before, at, after = cursor_view(text, field.cursor_position, width)
     used = get_cwidth(before) + get_cwidth(at) + get_cwidth(after)
-    return [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
-            ("", " " * max(0, width - used))]
+    return [
+        ("underline", before),
+        (CURSOR_MARK, ""),
+        ("reverse", at),
+        ("underline", after),
+        ("", " " * max(0, width - used)),
+    ]
 
 
 def _shown_param(
@@ -680,7 +244,7 @@ def _shown_param(
             return mask_url_password(d.base_url), ""
         if cloud:
             return (
-                f"(官方端點) {_provider_hint(d.provider, 'default_base_url')}"
+                f"(官方端點) {provider_hint(d.provider, 'default_base_url')}"
                 f" · 本機/自訂例：{PLACEHOLDER_LOCAL_BASE_URL}",
                 DIM,
             )
@@ -688,14 +252,14 @@ def _shown_param(
     if key == "model":
         if d.model:
             return d.model, ""
-        base_text = f"(預設 {_provider_hint(d.provider, 'default_model')})" if cloud else "(自動偵測)"
+        base_text = f"(預設 {provider_hint(d.provider, 'default_model')})" if cloud else "(自動偵測)"
         if probed_models:
             return f"{base_text} · 可選 {len(probed_models)} 個", DIM
         return base_text, DIM
     if key == "api_key_env":
         if d.api_key_env:
             return d.api_key_env, ""
-        names = "、".join(_key_envs(d.provider)) if cloud else ""
+        names = "、".join(key_envs(d.provider)) if cloud else ""
         return (f"(預設 {names})" if names else "(必填)"), DIM if names else ERROR
     if key == "api_key":
         return (mask_api_key(d.api_key), "") if d.api_key else ("(必填，按 Enter 輸入)", ERROR)
@@ -704,11 +268,11 @@ def _shown_param(
     if key == EXTRA_BODY_KEY:
         if not d.extra_body.strip():
             return "(無)", DIM
-        ok, parsed = _parse_extra_body(d.extra_body)
+        ok, parsed = parse_extra_body(d.extra_body)
         if ok and parsed is not None:
             return json.dumps(mask_extra_body(parsed), ensure_ascii=False, sort_keys=True), ""
         return d.extra_body, ERROR
-    return str(getattr(d, key, "")), ""
+    return str(get_draft_field(d, key, "")), ""
 
 
 class NodeForm:
@@ -814,7 +378,7 @@ class NodeForm:
             return self._capabilities
         return capabilities_for_node(
             self.draft.provider,
-            dialect=_node_dialect(self.draft),
+            dialect=node_dialect(self.draft),
             model_name=self.draft.model,
         )
 
@@ -841,7 +405,7 @@ class NodeForm:
             return self.draft.max_concurrency
         if key == "context_tokens":
             return self.draft.context_tokens
-        return getattr(self.draft, key)
+        return get_draft_field(self.draft, key)
 
     def _slider_start_index(self, key: str, spec: SliderSpec) -> int:
         if key == "model":
@@ -860,7 +424,7 @@ class NodeForm:
         if task is not None:
             try:
                 task.cancel()
-            except Exception:  # noqa: BLE001 - ignore cancel failures on closing loop
+            except RuntimeError:
                 logger.debug("probe task cancel failed", exc_info=True)
 
     def _keys(self) -> list[str]:
@@ -882,7 +446,7 @@ class NodeForm:
     def current_choice(self, key: str) -> str:
         if key == SCOPE_ROW:
             return self.scope
-        return ctx_label(self.draft) if key == "context_tokens" else str(getattr(self.draft, key))
+        return ctx_label(self.draft) if key == "context_tokens" else str(get_draft_field(self.draft, key))
 
     def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
         btns: list[ActionButton] = []
@@ -1059,11 +623,11 @@ class NodeForm:
                 self.draft.model = str(chosen)
             elif field_key == "context_tokens":
                 self.draft.custom_ctx = False
-                self.draft.context_tokens = int(chosen)
+                self.draft.context_tokens = 0 if chosen is None else int(chosen)
             elif field_key == "slots":
                 self.draft.max_concurrency = None if chosen is None else int(chosen)
             else:
-                setattr(self.draft, field_key, chosen)
+                set_draft_field(self.draft, field_key, chosen)
             self.cancel_probe()
             self.cursor = min(self.cursor, len(self.rows()) - 1)
             self.message = (WARN, f"{field_key} 已改為 {label}（暫存，尚未寫入）")
@@ -1094,7 +658,7 @@ class NodeForm:
                 self.target_scope = chosen
                 self.message = (WARN, f"寫入範圍已改為 {chosen}（暫存，尚未寫入）")
             else:
-                setattr(self.draft, field_key, chosen)
+                set_draft_field(self.draft, field_key, chosen)
                 self.cancel_probe()
                 self.cursor = min(self.cursor, len(self.rows()) - 1)
                 self.message = (WARN, f"{field_key} 已改為 {chosen}（暫存，尚未寫入）")
@@ -1125,9 +689,9 @@ class NodeForm:
         if key == EXTRA_BODY_KEY:
             return self.draft.extra_body
         if key in DECODING_PARAM_ORDER:
-            val = getattr(self.draft, key)
+            val = get_draft_field(self.draft, key)
             return "" if val is None else str(val)
-        return str(getattr(self.draft, key))
+        return str(get_draft_field(self.draft, key))
 
     def _start_edit(self, key: str) -> None:
         from prompt_toolkit.document import Document
@@ -1183,34 +747,34 @@ class NodeForm:
                 return self._fail("slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", key, keep_editing=True)
             d.max_concurrency = parsed
         elif key == "top_k":
-            ok, parsed_int = _parse_optional_int(value, min_value=0)
+            ok, parsed_int = parse_optional_int(value, min_value=0)
             if not ok:
                 return self._fail("top_k 必須是大於等於 0 的整數，或留空 / auto", key, keep_editing=True)
             d.top_k = parsed_int
         elif key == "max_tokens":
-            ok, parsed_int = _parse_max_tokens(value)
+            ok, parsed_int = parse_max_tokens(value)
             if not ok:
                 return self._fail("max_tokens 必須是大於等於 1 的整數（如 4096 或 8k），或留空 / auto", key, keep_editing=True)
             d.max_tokens = parsed_int
         elif key == "repetition_penalty":
-            ok, parsed_float = _parse_optional_float(value, min_value=0.0, max_value=10.0)
+            ok, parsed_float = parse_optional_float(value, min_value=0.0, max_value=10.0)
             if not ok:
                 return self._fail("repetition_penalty 必須在 0.0 到 10.0 之間，或留空 / auto", key, keep_editing=True)
             d.repetition_penalty = parsed_float
         elif key == TIMEOUT_KEY:
-            ok, parsed_float = _parse_optional_float(value, positive_only=True, strip_suffix="s")
+            ok, parsed_float = parse_optional_float(value, positive_only=True, strip_suffix="s")
             if not ok:
                 return self._fail("timeout_s 必須是大於 0 的秒數，或留空 / auto", key, keep_editing=True)
             d.timeout_s = parsed_float
         elif key == "seed":
-            ok, parsed_int = _parse_optional_int(value)
+            ok, parsed_int = parse_optional_int(value)
             if not ok:
                 return self._fail("seed 必須是整數，或留空 / auto", key, keep_editing=True)
             d.seed = parsed_int
         elif key == EXTRA_BODY_KEY:
-            ok, parsed_dict = _parse_extra_body(value)
+            ok, parsed_dict = parse_extra_body(value)
             if not ok:
-                return self._fail("extra_body 必須是 JSON 物件（例如 {\"mirostat\": 2}）", key, keep_editing=True)
+                return self._fail('extra_body 必須是 JSON 物件（例如 {"mirostat": 2}）', key, keep_editing=True)
             d.extra_body = (
                 json.dumps(parsed_dict, ensure_ascii=False, sort_keys=True) if parsed_dict else ""
             )
@@ -1231,7 +795,7 @@ class NodeForm:
 
     def run_test_probe(self) -> None:
         cfg, error, key = build_node_config(self.draft)
-        if error:
+        if error or cfg is None:
             self._fail(error, key)
             return
         if self.probe_config is None:
@@ -1258,19 +822,19 @@ class NodeForm:
         else:
             self._probe_task = asyncio.run_coroutine_threadsafe(coro, loop)
 
-    async def _execute_test_probe(self, cfg: object, gen: int, fp: tuple[object, ...]) -> None:
+    async def _execute_test_probe(self, cfg: ModelNodeConfig, gen: int, fp: tuple[object, ...]) -> None:
         if self.probe_config is None:
             raise RuntimeError("probe_config is not configured")
         try:
-            info = await self.probe_config(cfg)
+            info: object = await self.probe_config(cfg)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - isolate arbitrary probe_config provider errors
             info = exc
         if self.done or self._probe_gen != gen:
             return
         cur_cfg, err, _ = build_node_config(self.draft)
-        if err or config_fingerprint(cur_cfg) != fp:
+        if err or cur_cfg is None or config_fingerprint(cur_cfg) != fp:
             return
         if isinstance(info, Exception):
             self.message = (ERROR, f"探測失敗：{str(info)[:60]}")
@@ -1278,7 +842,7 @@ class NodeForm:
             if isinstance(info, EngineProbe):
                 new_caps = capabilities_for_node(
                     provider=cur_cfg.provider,
-                    dialect=info.dialect or _node_dialect(self.draft),
+                    dialect=info.dialect or node_dialect(self.draft),
                     model_name=cur_cfg.model,
                     probe=info,
                 )
@@ -1294,7 +858,7 @@ class NodeForm:
 
     def submit(self) -> bool:
         cfg, error, key = build_node_config(self.draft)
-        if error:
+        if error or cfg is None:
             self._fail(error, key)
             return False
         self.cancel_probe()
@@ -1316,7 +880,7 @@ class NodeForm:
             body, cursor_line = self._template_body(width)
             top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
             self._top = top = max(0, min(top, max(0, len(body) - body_h)))
-            shown_body = body[top:top + body_h]
+            shown_body = body[top : top + body_h]
             toolbar: Fragments | None = None
         else:
             body_h = max(1, height - 4 - toast_h)
@@ -1339,7 +903,7 @@ class NodeForm:
             else:
                 top = self._top
             self._top = top = max(0, min(top, max(0, len(param_lines) - body_h)))
-            shown_body = param_lines[top:top + body_h]
+            shown_body = param_lines[top : top + body_h]
         return render_panel_frame(
             title,
             shown_body,
@@ -1418,7 +982,7 @@ class NodeForm:
         if on and self.editing:
             return _render_edit_fragments(self.field, self.editing_key, width)
         if key == DECODING_TOGGLE:
-            text, style = _decoding_summary(self.draft, caps)
+            text, style = decoding_summary(self.draft, caps)
             return [(style + (" bold" if on else ""), fit(text, width))]
         if key in CHOICES:
             return self._choices(key, width, on)
@@ -1426,7 +990,10 @@ class NodeForm:
         if spec is not None:
             return self._slider_value(key, spec, width, on, caps)
         text, style = _shown_param(
-            self.draft, key, self.existing, original_name=self.original_name,
+            self.draft,
+            key,
+            self.existing,
+            original_name=self.original_name,
             probed_models=self._effective_probed_models(),
         )
         return [(style + (" bold" if on else ""), fit(text, width))]
@@ -1443,11 +1010,17 @@ class NodeForm:
         picking = on and self.picking_slider is not None and self.picking_slider[0] == key
         if picking and self.picking_slider is not None:
             return SliderControl(spec, self.picking_slider[1]).render(
-                width, reverse=True, padded=True, accent=accent,
+                width,
+                reverse=True,
+                padded=True,
+                accent=accent,
             )
         if key == "model":
             text, style = _shown_param(
-                self.draft, key, self.existing, original_name=self.original_name,
+                self.draft,
+                key,
+                self.existing,
+                original_name=self.original_name,
                 probed_models=self._effective_probed_models(),
             )
             return [(style + (" bold" if on else ""), fit(text, width))]
@@ -1469,12 +1042,12 @@ class NodeForm:
                 text, style = str(cur), ""
         elif cur is None:
             if key in caps.server_defaults:
-                text = f"auto（伺服器預設：{_fmt_default(caps.server_defaults[key])}）"
+                text = f"auto（伺服器預設：{fmt_default(caps.server_defaults[key])}）"
             else:
                 text = "auto"
             style = DIM
         else:
-            fmt = _format_tokens_short if key == "max_tokens" else None
+            fmt = format_tokens_short if key == "max_tokens" else None
             text, style = slider_value_label(spec, cur, format_custom=fmt), ""
         style_str = (style + (" bold" if on else "")).strip()
         is_custom_ctx = key == "context_tokens" and self.draft.custom_ctx

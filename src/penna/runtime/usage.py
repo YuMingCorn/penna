@@ -2,8 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TypedDict
+
+
+class LastRequest(TypedDict, total=False):
+    agent: str
+    prompt_tokens: int
+    completion_tokens: int
+    last_prompt_tokens: int
+    turns: int
+    stop_reason: str
+    duration_s: float
+
+
+def _empty_last_request() -> LastRequest:
+    return {}
 
 
 @dataclass
@@ -31,7 +46,7 @@ class UsageTracker:
     total: AgentUsage = field(default_factory=AgentUsage)
     children: dict[str, UsageTracker] = field(default_factory=dict, repr=False)
     telemetry: dict[str, int] = field(default_factory=dict)
-    last_request: dict[str, Any] = field(default_factory=dict)
+    last_request: LastRequest = field(default_factory=_empty_last_request)
     last_prompt_tokens: int = 0
     compactions: int = 0
     truncation_warned: set[str] = field(default_factory=set)
@@ -87,7 +102,7 @@ class UsageTracker:
         for node in self._chain():
             node.telemetry[key] = node.telemetry.get(key, 0) + n
 
-    def request(self, usage: dict[str, Any], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
+    def request(self, usage: Mapping[str, int], turns: int, stop_reason: str, *, duration_s: float = 0.0) -> None:
         self.own.requests += 1
         self.own.turns += turns
         for node in self._chain():
@@ -128,8 +143,8 @@ class UsageTracker:
             stack.extend(node.children.values())
         return sorted(rows, key=lambda r: r[0])
 
-    def snapshot(self) -> dict[str, Any]:
-        out: dict[str, Any] = dict(self.totals())
+    def snapshot(self) -> dict[str, int | float]:
+        out: dict[str, int | float] = dict(self.totals())
         if self.total.cost_usd > 0:
             out["cost_usd"] = round(self.total.cost_usd, 6)
         out["last_prompt_tokens"] = self.last_prompt_tokens

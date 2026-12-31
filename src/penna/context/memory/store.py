@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_copy, user_config_dir
@@ -884,7 +884,7 @@ async def select_relevant_memories(
             act_id = f"recall-{next(_RECALL_ACTIVITY_IDS)}"
             cur_task = asyncio.current_task()
 
-            def _cancel_recall(t: asyncio.Task[Any] | None = cur_task) -> None:
+            def _cancel_recall(t: asyncio.Task[object] | None = cur_task) -> None:
                 if t is not None and not t.done():
                     t.cancel()
 
@@ -902,7 +902,7 @@ async def select_relevant_memories(
             if activity_registry is not None and act_id:
                 activity_registry.finish_activity(act_id, status="stopped", summary="已取消")
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - fall back to keyword recall on any model/transport failure
             if activity_registry is not None and act_id:
                 activity_registry.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
         else:
@@ -976,7 +976,8 @@ def render_selected_memories(
             path_only.extend((rh, rp) for rh, _, rp, _, _ in items[idx:])
             break
         full = len(body)
-        cut_body = shorten_message({"content": body}, head=keep * 2 // 3)["content"]
+        cut_raw = shorten_message({"content": body}, head=keep * 2 // 3).get("content")
+        cut_body = cut_raw if isinstance(cut_raw, str) else body[: max(0, keep)]
         cut_body += f"\n[已截短：全文 {full} 字，需要時用 Read 讀 {shown_path}]"
         element = f"{open_tag}\n{cut_body}\n</memory>"
         shown.append(element)

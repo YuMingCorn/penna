@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -35,6 +36,8 @@ __all__ = [
 
 _REGISTRY_FILENAME = "web_projects.json"
 _MAX_SCAN_BYTES = 128 * 1024
+_MSG_PREFIX_SPACED = b'{"kind": "message", "message": {'
+_MSG_PREFIX_COMPACT = b'{"kind":"message","message":{'
 _SESSION_SUMMARY_CACHE_MAX = 2048
 _SESSION_SUMMARY_CACHE_LOCK = threading.Lock()
 _SESSION_SUMMARY_CACHE: OrderedDict[tuple[str, int, int], SessionSummary] = OrderedDict()
@@ -98,7 +101,8 @@ _SYNTHETIC_TITLE_TAGS = (
     "selected-memories|rehydrated-files|memory-extracted|session-start-hook|"
     "user-prompt-submit-hook|system-reminder|stop-hook-feedback|"
     "completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
-    "repetition-warning|convergence-mode|task-reminder"
+    "repetition-warning|convergence-mode|task-reminder|user-shell-command|"
+    "subagent-question|barrier-resolved|subagent-escalation|lead-message"
 )
 _SYNTHETIC_TITLE_BLOCK_RE = re.compile(
     rf"<({_SYNTHETIC_TITLE_TAGS})\b[^>]*>.*?</\1>",
@@ -150,6 +154,31 @@ def _extract_preview_text(content: object) -> str:
     return ""
 
 
+def _apply_wal_record_line(raw_line: bytes, title: str, msg_count: int) -> tuple[str, int]:
+    if not raw_line:
+        return title, msg_count
+    try:
+        rec = loads_untrusted(raw_line.decode("utf-8", errors="replace"))
+    except ValueError:
+        return title, msg_count
+    if not isinstance(rec, dict):
+        return title, msg_count
+    kind = rec.get("kind")
+    if kind == "message":
+        msg = rec.get("message")
+        if isinstance(msg, dict):
+            msg_count += 1
+            if not title and msg.get("role") == "user":
+                cand = _extract_preview_text(msg.get("content"))
+                if cand:
+                    title = cand
+    elif kind in {"compact", "rewind"}:
+        msgs = rec.get("messages")
+        if isinstance(msgs, list):
+            msg_count = len(msgs)
+    return title, msg_count
+
+
 def _scan_one_session_stat(
     project_id: str,
     session_id: str,
@@ -168,46 +197,71 @@ def _scan_one_session_stat(
             return cached
     title = ""
     msg_count = 0
-    bytes_read = 0
     try:
         fh = wal_path.open("rb") if wal_path is not None else open(wal_path_str, "rb")
         with fh:
-            while bytes_read < _MAX_SCAN_BYTES:
-                raw_line = fh.readline(_MAX_SCAN_BYTES - bytes_read)
-                if not raw_line:
-                    break
-                bytes_read += len(raw_line)
-                raw_line = raw_line.strip()
-                if not raw_line:
-                    continue
-                if (
-                    b'"message"' not in raw_line
-                    and b'"compact"' not in raw_line
-                    and b'"rewind"' not in raw_line
-                    and b"\\u" not in raw_line
-                ):
-                    continue
-                try:
-                    rec = loads_untrusted(raw_line.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                kind = rec.get("kind")
-                if kind == "message":
-                    msg = rec.get("message")
-                    if isinstance(msg, dict):
-                        msg_count += 1
-                        if not title and msg.get("role") == "user":
-                            cand = _extract_preview_text(msg.get("content"))
-                            if cand:
-                                title = cand
-                elif kind in {"compact", "rewind"}:
-                    msgs = rec.get("messages")
-                    if isinstance(msgs, list):
-                        msg_count = len(msgs)
+            chunk = fh.read(_MAX_SCAN_BYTES)
     except OSError:
         return None
+
+    chunk_len = len(chunk)
+    truncated_tail = chunk_len == _MAX_SCAN_BYTES and not chunk.endswith(b"\n")
+    has_special = b'"compact"' in chunk or b'"rewind"' in chunk or b"\\u" in chunk
+    pos = 0
+    while pos < chunk_len:
+        nl = chunk.find(b"\n", pos)
+        if nl == -1:
+            end = chunk_len
+            is_last = True
+            next_pos = chunk_len
+        else:
+            end = nl
+            is_last = nl == chunk_len - 1
+            next_pos = nl + 1
+
+        if end > pos and chunk[end - 1] == 13:
+            end -= 1
+        if pos >= end:
+            pos = next_pos
+            continue
+        if (
+            title
+            and not (truncated_tail and is_last)
+            and chunk[pos] == 123
+            and chunk[end - 1] == 125
+            and (
+                chunk.startswith(_MSG_PREFIX_SPACED, pos, end)
+                or chunk.startswith(_MSG_PREFIX_COMPACT, pos, end)
+            )
+            and (
+                not has_special
+                or (
+                    chunk.find(b'"compact"', pos, end) == -1
+                    and chunk.find(b'"rewind"', pos, end) == -1
+                    and chunk.find(b"\\u", pos, end) == -1
+                )
+            )
+            and chunk.find(b'"kind"', pos + 10, end) == -1
+        ):
+            msg_count += 1
+            pos = next_pos
+            continue
+        if (
+            chunk.find(b'"message"', pos, end) == -1
+            and (
+                not has_special
+                or (
+                    chunk.find(b'"compact"', pos, end) == -1
+                    and chunk.find(b'"rewind"', pos, end) == -1
+                    and chunk.find(b"\\u", pos, end) == -1
+                )
+            )
+        ):
+            pos = next_pos
+            continue
+        raw_line = chunk[pos:end].strip()
+        pos = next_pos
+        title, msg_count = _apply_wal_record_line(raw_line, title, msg_count)
 
     summary = SessionSummary(
         id=session_id,
@@ -291,13 +345,22 @@ def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) 
                 except OSError:
                     continue
                 discovered[stem] = (st.st_mtime_ns, st.st_mtime, st.st_size, entry.path)
-    ordered = sorted(
-        discovered.items(),
-        key=lambda item: (item[1][0], item[0]),
-        reverse=True,
-    )
+    if limit <= 0:
+        return []
+    if len(discovered) > limit:
+        top_items = heapq.nlargest(
+            limit,
+            discovered.items(),
+            key=lambda item: (item[1][0], item[0]),
+        )
+    else:
+        top_items = sorted(
+            discovered.items(),
+            key=lambda item: (item[1][0], item[0]),
+            reverse=True,
+        )
     summaries: list[SessionSummary] = []
-    for session_id, (mtime_ns, mtime, size_bytes, wal_path_str) in ordered[:limit]:
+    for session_id, (mtime_ns, mtime, size_bytes, wal_path_str) in top_items:
         summary = _scan_one_session_stat(
             project_id,
             session_id,

@@ -10,7 +10,7 @@ import re
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal
 
 from penna.config.defaults import float_constant, int_constant
 from penna.tools.files import READ_DEDUP_PREFIX
@@ -60,7 +60,15 @@ def _summarize_output(text: str, limit: int) -> str:
     return f"{cleaned[:limit]}...[truncated]"
 
 
-def _brief_args(args: Mapping[str, Any], limit: int = 80) -> str:
+def _int_arg(value: object, default: int) -> int:
+    if not value:
+        return default
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    return default
+
+
+def _brief_args(args: Mapping[str, object], limit: int = 80) -> str:
     parts: list[str] = []
     for k in sorted(args):
         val = args[k]
@@ -72,10 +80,10 @@ def _brief_args(args: Mapping[str, Any], limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _extract_read_interval(args: Mapping[str, Any], output_text: str) -> tuple[int, int]:
+def _extract_read_interval(args: Mapping[str, object], output_text: str) -> tuple[int, int]:
     """Derive the inclusive 1-based line interval covered by a Read call."""
-    offset = max(1, int(args.get("offset") or 1))
-    limit = max(1, int(args.get("limit") or 2000))
+    offset = max(1, _int_arg(args.get("offset"), 1))
+    limit = max(1, _int_arg(args.get("limit"), 2000))
     if output_text.startswith(_DEDUP_PREFIX):
         if m := _DEDUP_LINES_RE.search(output_text):
             start, end = int(m.group(1)), int(m.group(2))
@@ -161,7 +169,7 @@ class LoopGuardConfig:
     llm_timeout_s: float | None = None
 
     @classmethod
-    def from_guards(cls, guards: Mapping[str, Any] | None) -> LoopGuardConfig:
+    def from_guards(cls, guards: Mapping[str, object] | None) -> LoopGuardConfig:
         if not guards:
             return cls()
         return cls(
@@ -243,8 +251,8 @@ class CompactionBreak:
 
 def build_llm_judge_prompt(
     goal: str,
-    recent_steps: Sequence[StepDigest | Mapping[str, Any]],
-) -> list[dict[str, str]]:
+    recent_steps: Sequence[StepDigest | Mapping[str, object]],
+) -> list[dict[str, object]]:
     """Build a compact (~500 token) system+user message pair for the Tier 3 semantic loop judge."""
     clean_goal = _summarize_output(goal or "(unspecified goal)", 280)
     tail = list(recent_steps)[-10:]
@@ -257,7 +265,8 @@ def build_llm_judge_prompt(
             digest = _summarize_output(item.digest, 90) or "(empty)"
             progress = "novel" if item.novel else ("redundant" if item.redundant else "unchanged")
         else:
-            step = int(item.get("step", idx))
+            raw_step = item.get("step", idx)
+            step = int(raw_step) if isinstance(raw_step, (int, float, str)) else idx
             tool_name = str(item.get("tool_name") or item.get("tool") or "unknown")
             args_brief = str(item.get("args_brief") or item.get("args") or "")
             if len(args_brief) > 80:
@@ -379,24 +388,21 @@ class LoopGuard:
         llm: bool | None = None,
     ) -> None:
         base = config if config is not None else LoopGuardConfig()
-        overrides: dict[str, Any] = {}
-        if rules is not None:
-            overrides["rules"] = bool(rules)
-        if state is not None:
-            overrides["state"] = bool(state)
-        if llm is not None:
-            overrides["llm"] = bool(llm)
-        if window_size is not None:
-            overrides["window_size"] = window_size
-        if max_identical_calls is not None:
-            overrides["max_identical_calls"] = max_identical_calls
-        if max_compactions_without_progress is not None:
-            overrides["max_compactions_without_progress"] = max_compactions_without_progress
-        if cache_summary_chars is not None:
-            overrides["cache_summary_chars"] = cache_summary_chars
-        if max_loop_intercepts is not None:
-            overrides["max_loop_intercepts"] = max_loop_intercepts
-        self.config: LoopGuardConfig = replace(base, **overrides) if overrides else base
+        self.config: LoopGuardConfig = replace(
+            base,
+            rules=base.rules if rules is None else bool(rules),
+            state=base.state if state is None else bool(state),
+            llm=base.llm if llm is None else bool(llm),
+            window_size=base.window_size if window_size is None else window_size,
+            max_identical_calls=base.max_identical_calls if max_identical_calls is None else max_identical_calls,
+            max_compactions_without_progress=(
+                base.max_compactions_without_progress
+                if max_compactions_without_progress is None
+                else max_compactions_without_progress
+            ),
+            cache_summary_chars=base.cache_summary_chars if cache_summary_chars is None else cache_summary_chars,
+            max_loop_intercepts=base.max_loop_intercepts if max_loop_intercepts is None else max_loop_intercepts,
+        )
 
         self.window_size = max(
             1,
@@ -407,7 +413,7 @@ class LoopGuard:
         self._seen_fingerprints: set[tuple[str, str, str]] = set()
         # (tool_name, args_hash) -> (initial_result_hash, initial_summary, norm_target_path)
         self._canonical_read_cache: dict[tuple[str, str], tuple[str, str, str]] = {}
-        self._last_norm: tuple[str, dict[str, Any], str, str] | None = None
+        self._last_norm: tuple[str, dict[str, object], str, str] | None = None
 
         # Tier 2 state ledger
         self._read_intervals: dict[str, list[tuple[int, int]]] = {}
@@ -430,7 +436,7 @@ class LoopGuard:
         self.consecutive_hook_denials: int = 0
         self.consecutive_format_errors: int = 0
 
-    def update_toggles(self, guards: Mapping[str, Any] | None) -> None:
+    def update_toggles(self, guards: Mapping[str, object] | None) -> None:
         """Refresh the 3 peelable layer toggles from live runtime config."""
         if not guards:
             return
@@ -512,18 +518,21 @@ class LoopGuard:
         return {k: list(v) for k, v in self._read_intervals.items()}
 
     @staticmethod
-    def normalize_args(args: dict[str, Any], tool_name: str = "") -> str:
-        canonical = dict(args)
+    def normalize_args(args: Mapping[str, object], tool_name: str = "") -> str:
+        canonical: dict[str, object] = dict(args)
         if tool_name == "Read":
-            if "file_path" in canonical and isinstance(canonical["file_path"], str):
-                canonical["file_path"] = _norm_path(canonical["file_path"])
-            canonical["offset"] = int(canonical.get("offset") or 1)
-            canonical["limit"] = int(canonical.get("limit") or 2000)
-        elif tool_name in _SEARCH_TOOLS and isinstance(canonical.get("path"), str):
-            canonical["path"] = _norm_path(canonical["path"])
+            file_path = canonical.get("file_path")
+            if isinstance(file_path, str):
+                canonical["file_path"] = _norm_path(file_path)
+            canonical["offset"] = _int_arg(canonical.get("offset"), 1)
+            canonical["limit"] = _int_arg(canonical.get("limit"), 2000)
+        elif tool_name in _SEARCH_TOOLS:
+            search_path = canonical.get("path")
+            if isinstance(search_path, str):
+                canonical["path"] = _norm_path(search_path)
         return json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
-    def _norm_and_hash(self, tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
+    def _norm_and_hash(self, tool_name: str, args: Mapping[str, object]) -> tuple[str, str]:
         cached = self._last_norm
         if cached is not None and cached[0] == tool_name and cached[1] == args:
             return cached[2], cached[3]
@@ -535,7 +544,7 @@ class LoopGuard:
 
     # ---- Tier 1: Deterministic rule checks -------------------------------------------------------
 
-    def check_before_call(self, tool_name: str, args: dict[str, Any]) -> LoopIntercept | None:
+    def check_before_call(self, tool_name: str, args: Mapping[str, object]) -> LoopIntercept | None:
         """Pure speculative Tier 1 check for identical repeats, repeated errors, and k=2..6 cycles."""
         if not self.config.rules:
             return None
@@ -973,7 +982,7 @@ class LoopGuard:
             single_slot_interval=self.config.llm_single_slot_interval,
         )
 
-    def build_llm_judge_prompt(self, goal: str) -> list[dict[str, str]]:
+    def build_llm_judge_prompt(self, goal: str) -> list[dict[str, object]]:
         return build_llm_judge_prompt(goal, list(self._recent_steps))
 
     def record_llm_judge_run(self) -> None:
@@ -1022,7 +1031,7 @@ class LoopGuard:
     def _record_error_call(
         self,
         tool_name: str,
-        args: dict[str, Any],
+        args: Mapping[str, object],
         output_text: str,
         *,
         args_hash: str,
@@ -1082,7 +1091,7 @@ class LoopGuard:
     def _classify_redundancy(
         self,
         tool_name: str,
-        args: dict[str, Any],
+        args: Mapping[str, object],
         output_text: str,
         *,
         norm_target: str,
@@ -1160,7 +1169,7 @@ class LoopGuard:
     def record_call(
         self,
         tool_name: str,
-        args: dict[str, Any],
+        args: Mapping[str, object],
         output_text: str,
         *,
         is_error: bool = False,
@@ -1221,7 +1230,7 @@ class LoopGuard:
     def record_outcome(
         self,
         tool_name: str,
-        args: dict[str, Any],
+        args: Mapping[str, object],
         output_text: str,
         *,
         is_error: bool = False,
@@ -1230,7 +1239,7 @@ class LoopGuard:
         """Alias for `record_call` matching ADR 0002 terminology."""
         self.record_call(tool_name, args, output_text, is_error=is_error, mutates=mutates)
 
-    def record_error(self, tool_name: str, args: dict[str, Any], error_text: str) -> None:
+    def record_error(self, tool_name: str, args: Mapping[str, object], error_text: str) -> None:
         """Record a failed tool call for Tier 1 error-streak and Tier 3 stagnation tracking."""
         self.record_call(tool_name, args, error_text, is_error=True, mutates=False)
 
@@ -1328,8 +1337,14 @@ class LoopGuard:
             convergence_note=convergence_note,
         )
 
-    def reset_progress_on_steering(self) -> None:
-        """Reset stuck state when the user injects steering input or approves continuing past doom_loop."""
+    def reset_progress_on_steering(self, *, preserve_cross_wake: bool = False) -> None:
+        """Reset stuck state when the user injects steering input or approves continuing past doom_loop.
+
+        When ``preserve_cross_wake`` is True (subagent wake/steer), keep cumulative loop-guard
+        history so cross-wake doom-loop ceilings remain effective.
+        """
+        if preserve_cross_wake:
+            return
         self._window.clear()
         self._error_window.clear()
         self._seen_fingerprints.clear()
@@ -1349,3 +1364,83 @@ class LoopGuard:
         self._has_run_llm_judge = False
         self.consecutive_hook_denials = 0
         self.consecutive_format_errors = 0
+
+    def export_state(self) -> dict[str, object]:
+        """Serialize mutable loop-guard state into plain structures for cross-wake persistence."""
+        def _dump_d(d: StepDigest) -> tuple[object, ...]:
+            sk = list(d.search_key) if d.search_key is not None else None
+            return (d.step, d.tool_name, d.args_brief, d.status, d.digest, d.novel, d.redundant, d.mutates, d.target_path, sk, d.result_hash)
+
+        return {
+            "window": [(f.tool_name, f.normalized_args, f.args_hash, f.result_hash, f.step, f.summary, f.target_path) for f in self._window],
+            "error_window": [(e.tool_name, e.args_hash, e.error_hash, e.step, e.summary) for e in self._error_window],
+            "seen_fingerprints": [list(x) for x in sorted(self._seen_fingerprints)],
+            "canonical_read_cache": [[k[0], k[1], *v] for k, v in sorted(self._canonical_read_cache.items())],
+            "read_intervals": {k: [[lo, hi] for lo, hi in v] for k, v in self._read_intervals.items()},
+            "search_seen": [[*k, v] for k, v in sorted(self._search_seen.items())],
+            "state_window": [_dump_d(d) for d in self._state_window],
+            "recent_steps": [_dump_d(d) for d in self._recent_steps],
+            "ints": {
+                "step": self._step, "novel": self._novel_calls_since_compaction,
+                "comp_noprogress": self._consecutive_compactions_without_progress,
+                "intercepts": self._consecutive_intercepts, "consec_novel": self._consecutive_novel_calls,
+                "turns_noprogress": self._turns_without_progress, "turns_judge": self._turns_since_llm_judge,
+                "hook_denials": self.consecutive_hook_denials, "format_errors": self.consecutive_format_errors,
+            },
+            "bools": {
+                "prog_comp": self._progress_since_compaction, "turn_prog": self._turn_had_progress,
+                "ran_judge": self._has_run_llm_judge,
+            },
+        }
+
+    def import_state(self, state: Mapping[str, object]) -> None:
+        """Restore mutable loop-guard state produced by :meth:`export_state`."""
+        def _seq(val: object) -> list[object]:
+            return list(val) if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) else []
+
+        def _i(v: object) -> int:
+            return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+        def _s(v: object) -> str:
+            return v if isinstance(v, str) else ""
+
+        def _sk(v: object) -> tuple[str, str, str] | None:
+            p = _seq(v)
+            return (_s(p[0]), _s(p[1]), _s(p[2])) if len(p) == 3 else None
+
+        def _digests(raw: object) -> list[StepDigest]:
+            return [StepDigest(_i(x[0]), _s(x[1]), _s(x[2]), _s(x[3]), _s(x[4]), bool(x[5]), bool(x[6]), bool(x[7]), _s(x[8]), _sk(x[9]), _s(x[10]))
+                    for item in _seq(raw) if len(x := _seq(item)) == 11]
+
+        self._window.clear()
+        self._window.extend(ToolCallFingerprint(_s(x[0]), _s(x[1]), _s(x[2]), _s(x[3]), _i(x[4]), _s(x[5]), _s(x[6]))
+                            for item in _seq(state.get("window")) if len(x := _seq(item)) == 7)
+        self._error_window.clear()
+        self._error_window.extend(_ErrorRecord(_s(x[0]), _s(x[1]), _s(x[2]), _i(x[3]), _s(x[4]))
+                                  for item in _seq(state.get("error_window")) if len(x := _seq(item)) == 5)
+        self._seen_fingerprints = {(_s(x[0]), _s(x[1]), _s(x[2])) for item in _seq(state.get("seen_fingerprints")) if len(x := _seq(item)) == 3}
+        self._canonical_read_cache = {(_s(x[0]), _s(x[1])): (_s(x[2]), _s(x[3]), _s(x[4])) for item in _seq(state.get("canonical_read_cache")) if len(x := _seq(item)) == 5}
+        raw_ri = state.get("read_intervals")
+        self._read_intervals = {k: [(_i(p[0]), _i(p[1])) for it in _seq(v) if len(p := _seq(it)) == 2]
+                                for k, v in raw_ri.items() if isinstance(k, str)} if isinstance(raw_ri, Mapping) else {}
+        self._search_seen = {(_s(x[0]), _s(x[1]), _s(x[2])): _s(x[3]) for item in _seq(state.get("search_seen")) if len(x := _seq(item)) == 4}
+        self._state_window.clear()
+        self._state_window.extend(_digests(state.get("state_window")))
+        self._recent_steps.clear()
+        self._recent_steps.extend(_digests(state.get("recent_steps")))
+        raw_ints = state.get("ints")
+        raw_bools = state.get("bools")
+        ints: Mapping[str, object] = raw_ints if isinstance(raw_ints, Mapping) else {}
+        bools: Mapping[str, object] = raw_bools if isinstance(raw_bools, Mapping) else {}
+        self._step = _i(ints.get("step"))
+        self._novel_calls_since_compaction = _i(ints.get("novel"))
+        self._consecutive_compactions_without_progress = _i(ints.get("comp_noprogress"))
+        self._consecutive_intercepts = _i(ints.get("intercepts"))
+        self._consecutive_novel_calls = _i(ints.get("consec_novel"))
+        self._turns_without_progress = _i(ints.get("turns_noprogress"))
+        self._turns_since_llm_judge = _i(ints.get("turns_judge"))
+        self.consecutive_hook_denials = _i(ints.get("hook_denials"))
+        self.consecutive_format_errors = _i(ints.get("format_errors"))
+        self._progress_since_compaction = bool(bools.get("prog_comp", False))
+        self._turn_had_progress = bool(bools.get("turn_prog", False))
+        self._has_run_llm_judge = bool(bools.get("ran_judge", False))

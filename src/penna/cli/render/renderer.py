@@ -7,7 +7,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TypeVar
 
 from rich.console import Console
 from rich.text import Text
@@ -54,6 +54,7 @@ from penna.cli.tui_state import (
     MAX_CARDS,
     Activity,
     AgentCard,
+    AgentState,
     AppState,
     AppStateStore,
     ArtifactCard,
@@ -127,7 +128,7 @@ def _doing(
 
 class Renderer:
     def __init__(self, console: Console | None = None, *,
-                 window: int | Callable[[], int] = 0, context_fn=None,
+                 window: int | Callable[[], int] = 0, context_fn: Callable[[], int] | None = None,
                  thresholds_fn: Callable[[], tuple[int, int] | None] | None = None,
                  status_fn: Callable[[], Text | None] | None = None,
                  on_event: Callable[[ev.Event], None] | None = None,
@@ -254,7 +255,12 @@ class Renderer:
             return
         if status == "running" and not blocked_reason:
             new_meta = self._strip_queued_meta_note(card.meta_note)
-            new_activity = activity or ("思考中" if card.activity == "排隊中" else card.activity)
+            new_activity = activity or ("思考中" if card.activity in ("排隊中", "待機中", "等待主代理回覆") else card.activity)
+            if new_meta != card.meta_note or new_activity != card.activity:
+                self._set_card(replace(card, activity=new_activity, meta_note=new_meta))
+        elif status == "idle":
+            new_meta = self._strip_queued_meta_note(card.meta_note)
+            new_activity = activity or "待機中"
             if new_meta != card.meta_note or new_activity != card.activity:
                 self._set_card(replace(card, activity=new_activity, meta_note=new_meta))
         elif status == "queued":
@@ -436,6 +442,8 @@ class Renderer:
         return glyph(self.console, ch)
 
     def _show_card(self, card: Card) -> None:
+        if self.card_sink is None:
+            return
         expanded = self.ui_store.get().expand_all
         if isinstance(card, ThinkingCard):
             text = thinking_text(self.console, card, expanded, mode=self.thinking_display)
@@ -542,7 +550,7 @@ class Renderer:
                 if mapped_id == prev.id:
                     self._card_id_by_call_id.pop(call_id, None)
                     self._read_call_sub_id[call_id] = (prev.id, prev_sub.id)
-            subs = (prev_sub, new_sub)
+            subs: tuple[ToolCard, ...] = (prev_sub, new_sub)
         else:
             subs = (*prev.coalesced, new_sub)
         self._read_call_sub_id[e.id] = (prev.id, new_sub.id)
@@ -709,7 +717,7 @@ class Renderer:
         if e.stopped_jobs:
             meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
         ok = e.stop_reason == "end_turn"
-        status = "done" if ok else "stopped" if e.stop_reason in ("interrupted", "killed") else "failed"
+        status: AgentState = "done" if ok else "stopped" if e.stop_reason in ("interrupted", "killed") else "failed"
         label = STOP_LABELS.get(e.stop_reason, e.stop_reason) if not ok else "完成"
         result = card.result or e.result_preview
         spill_path = card.spill_path
@@ -964,15 +972,28 @@ class Renderer:
                         acard.title or acard.name, full_body, False, output_path=e.output_path
                     ) or acard.spill_path
                     preview, r_chars, r_lines = compact_spilled_preview(full_body, False, spill_path, keep_tail=True)
-                    updates: dict[str, Any] = {
-                        "result": preview, "spill_path": spill_path, "meta_note": meta_note,
-                        "result_total_chars": r_chars, "result_total_lines": r_lines,
-                    }
                     if acard.status == "running":
-                        updates["status"] = "failed" if e.is_error else "done"
-                        updates["activity"] = ""
-                        updates["label"] = "失敗" if e.is_error else "完成"
-                    self._set_card(replace(acard, **updates))
+                        updated_card = replace(
+                            acard,
+                            result=preview,
+                            spill_path=spill_path,
+                            meta_note=meta_note,
+                            result_total_chars=r_chars,
+                            result_total_lines=r_lines,
+                            status="failed" if e.is_error else "done",
+                            activity="",
+                            label="失敗" if e.is_error else "完成",
+                        )
+                    else:
+                        updated_card = replace(
+                            acard,
+                            result=preview,
+                            spill_path=spill_path,
+                            meta_note=meta_note,
+                            result_total_chars=r_chars,
+                            result_total_lines=r_lines,
+                        )
+                    self._set_card(updated_card)
             return
         content, is_diff = classify_result(e)
         state: CardState = "error" if e.is_error else "success"
@@ -1269,6 +1290,36 @@ class Renderer:
         preview = e.text.replace("\n", " ")[:80]
         self._line(f"· 已注入你的中途指示：{preview}", "cyan")
 
+    def _on_inbox_updated(self, _e: ev.InboxUpdated) -> None:
+        return
+
+    def _on_subagent_idle(self, e: ev.SubagentIdle) -> None:
+        if e.reason == "question":
+            label = "等待主代理回覆"
+        elif e.reason == "waiting":
+            label = "等待中"
+        else:
+            label = "待機中"
+        self.sync_agent_card_status(e.name, "idle", activity=label)
+        wt = f" · worktree={e.worktree_id}" if e.worktree_id else ""
+        self._line(f"◇ 子 agent {e.name} {label}（{e.turns} 輪{wt}）", "dim")
+        self._status_stale()
+
+    def _on_subagent_question(self, e: ev.SubagentQuestion) -> None:
+        preview = " ".join(e.question.split())[:100]
+        self.sync_agent_card_status(e.name, "idle", activity="等待主代理回覆")
+        self._line(f"? 子 agent {e.name} 提問：{preview}", "yellow")
+        self._status_stale()
+
+    def _on_barrier_registered(self, e: ev.BarrierRegistered) -> None:
+        targets = ", ".join(e.targets) if e.targets else e.barrier_id
+        self._line(f"· 等待屏障已建立：{e.barrier_id}（{targets}）", "dim")
+
+    def _on_barrier_resolved(self, e: ev.BarrierResolved) -> None:
+        state = "已取消" if e.cancelled else "已完成"
+        detail = f"：{e.summary.splitlines()[0][:80]}" if e.summary else ""
+        self._line(f"· 等待屏障 {e.barrier_id} {state}{detail}", "dim" if e.cancelled else "cyan")
+
     def _on_artifact_written(self, e: ev.ArtifactWritten) -> None:
         self._last_read_card_id = None
         self._reset_task_batch()
@@ -1377,41 +1428,60 @@ class Renderer:
         self.print_status(inline=self.console.is_terminal)
 
 
-_EVENT_HANDLERS: dict[type[ev.Event], Callable[[Renderer, Any], None]] = {
-    ev.ThinkingDelta: Renderer._on_thinking_delta,
-    ev.TextDelta: Renderer._on_text_delta,
-    ev.ToolCall: Renderer._on_tool_call,
-    ev.ToolResult: Renderer._on_tool_result,
-    ev.PermissionRequest: Renderer._on_permission_request,
-    ev.PermissionDecision: Renderer._on_permission_decision,
-    ev.ToolProgress: Renderer._on_tool_progress,
-    ev.RepetitionWarning: Renderer._on_repetition_warning,
-    ev.BackgroundJobDone: Renderer._on_background_job_done,
-    ev.MonitorEvent: Renderer._on_monitor_event,
-    ev.CompactionStarted: Renderer._on_compaction_started,
-    ev.CompactionDone: Renderer._on_compaction_done,
-    ev.SidecarStarted: Renderer._on_sidecar_started,
-    ev.SidecarReady: Renderer._on_sidecar_ready,
-    ev.SidecarFailed: Renderer._on_sidecar_failed,
-    ev.SidecarWaiting: Renderer._on_sidecar_waiting,
-    ev.HookRan: Renderer._on_hook_ran,
-    ev.TaskChanged: Renderer._on_task_changed,
-    ev.SubagentSpawned: Renderer._on_subagent_spawned,
-    ev.SubagentBackgrounded: Renderer._on_subagent_backgrounded,
-    ev.SubagentFinished: Renderer._on_subagent_finished,
-    ev.WorktreeCreated: Renderer._on_worktree_created,
-    ev.WorktreeRemoved: Renderer._on_worktree_removed,
-    ev.ModelRetry: Renderer._on_model_retry,
-    ev.StreamRestart: Renderer._on_stream_restart,
-    ev.SteeringInjected: Renderer._on_steering_injected,
-    ev.ArtifactWritten: Renderer._on_artifact_written,
-    ev.ArtifactUpdated: Renderer._on_artifact_updated,
-    ev.MemorySelected: Renderer._on_memory_selected,
-    ev.MemoryExtracted: Renderer._on_memory_extracted,
-    ev.MemoryConsolidated: Renderer._on_memory_consolidated,
-    ev.Notice: Renderer._on_notice,
-    ev.TurnStart: Renderer._on_turn_start,
-    ev.TurnEnd: Renderer._on_turn_end,
-    ev.Error: Renderer._on_error,
-    ev.Done: Renderer._on_done,
-}
+_EventT = TypeVar("_EventT", bound=ev.Event)
+
+
+def _handler_entry(
+    event_type: type[_EventT],
+    fn: Callable[[Renderer, _EventT], None],
+) -> tuple[type[ev.Event], Callable[[Renderer, ev.Event], None]]:
+    def _dispatch(renderer: Renderer, event: ev.Event) -> None:
+        if isinstance(event, event_type):
+            fn(renderer, event)
+
+    return event_type, _dispatch
+
+
+_EVENT_HANDLERS: dict[type[ev.Event], Callable[[Renderer, ev.Event], None]] = dict([
+    _handler_entry(ev.ThinkingDelta, Renderer._on_thinking_delta),
+    _handler_entry(ev.TextDelta, Renderer._on_text_delta),
+    _handler_entry(ev.ToolCall, Renderer._on_tool_call),
+    _handler_entry(ev.ToolResult, Renderer._on_tool_result),
+    _handler_entry(ev.PermissionRequest, Renderer._on_permission_request),
+    _handler_entry(ev.PermissionDecision, Renderer._on_permission_decision),
+    _handler_entry(ev.ToolProgress, Renderer._on_tool_progress),
+    _handler_entry(ev.RepetitionWarning, Renderer._on_repetition_warning),
+    _handler_entry(ev.BackgroundJobDone, Renderer._on_background_job_done),
+    _handler_entry(ev.MonitorEvent, Renderer._on_monitor_event),
+    _handler_entry(ev.CompactionStarted, Renderer._on_compaction_started),
+    _handler_entry(ev.CompactionDone, Renderer._on_compaction_done),
+    _handler_entry(ev.SidecarStarted, Renderer._on_sidecar_started),
+    _handler_entry(ev.SidecarReady, Renderer._on_sidecar_ready),
+    _handler_entry(ev.SidecarFailed, Renderer._on_sidecar_failed),
+    _handler_entry(ev.SidecarWaiting, Renderer._on_sidecar_waiting),
+    _handler_entry(ev.HookRan, Renderer._on_hook_ran),
+    _handler_entry(ev.TaskChanged, Renderer._on_task_changed),
+    _handler_entry(ev.SubagentSpawned, Renderer._on_subagent_spawned),
+    _handler_entry(ev.SubagentBackgrounded, Renderer._on_subagent_backgrounded),
+    _handler_entry(ev.SubagentFinished, Renderer._on_subagent_finished),
+    _handler_entry(ev.WorktreeCreated, Renderer._on_worktree_created),
+    _handler_entry(ev.WorktreeRemoved, Renderer._on_worktree_removed),
+    _handler_entry(ev.ModelRetry, Renderer._on_model_retry),
+    _handler_entry(ev.StreamRestart, Renderer._on_stream_restart),
+    _handler_entry(ev.SteeringInjected, Renderer._on_steering_injected),
+    _handler_entry(ev.InboxUpdated, Renderer._on_inbox_updated),
+    _handler_entry(ev.SubagentIdle, Renderer._on_subagent_idle),
+    _handler_entry(ev.SubagentQuestion, Renderer._on_subagent_question),
+    _handler_entry(ev.BarrierRegistered, Renderer._on_barrier_registered),
+    _handler_entry(ev.BarrierResolved, Renderer._on_barrier_resolved),
+    _handler_entry(ev.ArtifactWritten, Renderer._on_artifact_written),
+    _handler_entry(ev.ArtifactUpdated, Renderer._on_artifact_updated),
+    _handler_entry(ev.MemorySelected, Renderer._on_memory_selected),
+    _handler_entry(ev.MemoryExtracted, Renderer._on_memory_extracted),
+    _handler_entry(ev.MemoryConsolidated, Renderer._on_memory_consolidated),
+    _handler_entry(ev.Notice, Renderer._on_notice),
+    _handler_entry(ev.TurnStart, Renderer._on_turn_start),
+    _handler_entry(ev.TurnEnd, Renderer._on_turn_end),
+    _handler_entry(ev.Error, Renderer._on_error),
+    _handler_entry(ev.Done, Renderer._on_done),
+])

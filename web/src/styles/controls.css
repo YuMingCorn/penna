@@ -61,7 +61,7 @@
 
 .btn-term:disabled,
 .btn:disabled {
-  opacity: 0.42;
+  opacity: 0.58;
   cursor: not-allowed;
 }
 
@@ -77,6 +77,13 @@
 .btn-primary:hover:not(:disabled) {
   background: #ffffff;
   border-color: #ffffff;
+}
+
+.btn-primary:disabled {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border);
+  color: var(--text-secondary);
 }
 
 .btn-term.primary .kbd,

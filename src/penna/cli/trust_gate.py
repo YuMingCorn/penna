@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from penna.config.primitives import env_str
 from penna.permission.trust import (
@@ -19,16 +19,22 @@ from penna.utils.gitroot import project_trust_root
 from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 
 if TYPE_CHECKING:
-    from rich.console import Console
     from rich.text import Text
 
     from penna.cli.theme import Theme
 
 
-def _safe(console: Console, text: str) -> str:
+class ConsoleLike(Protocol):
+    @property
+    def encoding(self) -> str: ...
+    def print(self, *objects: object, end: str = "\n") -> None: ...
+
+
+def _safe(console: ConsoleLike, text: str) -> str:
     from penna.cli.render import safe
 
-    return safe(console, text)
+    enc = getattr(console, "encoding", None)
+    return safe(enc if isinstance(enc, str) else None, text)
 
 
 def _theme() -> Theme:
@@ -37,7 +43,7 @@ def _theme() -> Theme:
     return current_theme()
 
 
-def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
+def _risk_lines(console: ConsoleLike, risks: WorkspaceRiskSummary) -> Text:
     from rich.text import Text
 
     out = Text()
@@ -46,7 +52,7 @@ def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
     return out
 
 
-def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
+def _restricted_notice(console: ConsoleLike, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
     from rich.text import Text
 
     note = Text(f"受限模式：{_safe(console, str(root))}\n這個資料夾還沒有信任，已略過它會自動執行的內容與端點設定：\n",
@@ -56,7 +62,12 @@ def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary
     console.print(note)
 
 
-def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_fn) -> str:
+def _ask_trust(
+    console: ConsoleLike,
+    root: Path,
+    risks: WorkspaceRiskSummary,
+    input_fn: Callable[[], str] | None,
+) -> str:
     from rich.panel import Panel
     from rich.text import Text
 
@@ -79,7 +90,7 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
         raise
 
 
-def _ask_remote_trust(console: Console, canonical_uri: str, input_fn: Callable[[], str] | None) -> str:
+def _ask_remote_trust(console: ConsoleLike, canonical_uri: str, input_fn: Callable[[], str] | None) -> str:
     from rich.panel import Panel
     from rich.text import Text
 
@@ -106,7 +117,7 @@ def _ask_remote_trust(console: Console, canonical_uri: str, input_fn: Callable[[
 
 def ensure_remote_workspace_trust(
     canonical_uri: str,
-    console: Console,
+    console: ConsoleLike,
     *,
     store: TrustStore | None = None,
     explicit_trust: bool = False,
@@ -140,9 +151,16 @@ def ensure_remote_workspace_trust(
     return TrustDecision(Trust.RESTRICTED, risks)
 
 
-def ensure_workspace_trust(workdir: Path | str, console: Console, *, store=None,
-                           explicit_trust: bool = False, interactive: bool | None = None,
-                           input_fn=None, home: Path | None = None) -> TrustDecision:
+def ensure_workspace_trust(
+    workdir: Path | str,
+    console: ConsoleLike,
+    *,
+    store: TrustStore | None = None,
+    explicit_trust: bool = False,
+    interactive: bool | None = None,
+    input_fn: Callable[[], str] | None = None,
+    home: Path | None = None,
+) -> TrustDecision:
     if isinstance(workdir, str) and is_remote_uri(workdir):
         return ensure_remote_workspace_trust(
             workdir,

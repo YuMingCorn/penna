@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import ChildEnv
@@ -113,7 +113,7 @@ class ToolContext:
             self.emit(event)
 
 
-Runner = Callable[[dict[str, Any], ToolContext], Awaitable["str | ToolOutput"]]
+Runner = Callable[[dict[str, object], ToolContext], Awaitable["str | ToolOutput"]]
 
 
 ToolKind = Literal["bash", "read", "edit", "web", "browser", "git_merge", "other"]
@@ -123,27 +123,27 @@ ToolKind = Literal["bash", "read", "edit", "web", "browser", "git_merge", "other
 class Tool:
     name: str
     description: str
-    parameters: dict[str, Any]
+    parameters: dict[str, object]
     run: Runner
     kind: ToolKind = "other"
     read_only: bool = False
     auto_allow: bool = False
     path_arg: str | None = None
     read_path_arg: str | None = None
-    read_only_fn: Callable[[dict[str, Any]], bool] | None = None
-    parallel_safe_fn: Callable[[dict[str, Any]], bool] | None = None
-    target_host: Callable[[dict[str, Any]], str] | None = None
+    read_only_fn: Callable[[dict[str, object]], bool] | None = None
+    parallel_safe_fn: Callable[[dict[str, object]], bool] | None = None
+    target_host: Callable[[dict[str, object]], str] | None = None
     defer: bool = False
     needs: str | None = None
     needs_user: bool = False
     max_output: int = 0                       # 0 = 用 max_output_constant 指定的常數（執行時查詢）
     max_output_constant: str = "TOOL_MAX_OUTPUT"
-    changes_files_fn: Callable[[dict[str, Any], str], bool] | None = None
+    changes_files_fn: Callable[[dict[str, object], str], bool] | None = None
     timeout_s: float | None = None
-    normalize_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-    validate_args: Callable[[dict[str, Any]], str | None] | None = None
-    example_args: dict[str, Any] | None = None
-    target_path_fn: Callable[[dict[str, Any], Path], Path | None] | None = None   # 要檢查的目標路徑不只是 path_arg 時用（Glob 的樣式前綴）
+    normalize_args: Callable[[dict[str, object]], dict[str, object]] | None = None
+    validate_args: Callable[[dict[str, object]], str | None] | None = None
+    example_args: dict[str, object] | None = None
+    target_path_fn: Callable[[dict[str, object], Path], Path | None] | None = None   # 要檢查的目標路徑不只是 path_arg 時用（Glob 的樣式前綴）
 
     def __post_init__(self) -> None:
         max_timeout = float_constant("MAX_TOOL_TIMEOUT")
@@ -158,22 +158,22 @@ class Tool:
     def is_mcp(self) -> bool:
         return self.name.startswith(MCP_TOOL_PREFIX)
 
-    def is_read_only(self, args: dict[str, Any]) -> bool:
+    def is_read_only(self, args: dict[str, object]) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
 
-    def is_parallel_safe(self, args: dict[str, Any]) -> bool:
+    def is_parallel_safe(self, args: dict[str, object]) -> bool:
         return bool(self.parallel_safe_fn(args)) if self.parallel_safe_fn is not None else self.is_read_only(args)
 
-    def changes_files(self, args: dict[str, Any], mode: str = "default") -> bool:
+    def changes_files(self, args: dict[str, object], mode: str = "default") -> bool:
         if self.changes_files_fn is not None:
             return bool(self.changes_files_fn(args, mode))
         return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
 
-    def schema(self) -> dict[str, Any]:
+    def schema(self) -> dict[str, object]:
         return {"type": "function", "function": {
             "name": self.name, "description": self.description, "parameters": self.parameters}}
 
-    def target_path(self, args: dict[str, Any], workdir: Path) -> Path | None:
+    def target_path(self, args: dict[str, object], workdir: Path) -> Path | None:
         try:
             if self.target_path_fn is not None:
                 return self.target_path_fn(args, workdir)
@@ -219,8 +219,8 @@ def limit_output(text: str, limit: int | None = None, full_path: str = "") -> st
     return f"{text[:head]}\n\n{marker}\n\n{text[-tail:]}"
 
 
-def obj(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
-    return {"type": "object", "properties": properties, "required": required or []}
+def obj(properties: Mapping[str, object], required: Sequence[str] | None = None) -> dict[str, object]:
+    return {"type": "object", "properties": dict(properties), "required": list(required) if required else []}
 
 
 DEFERRED_CATALOG_MAX_ENTRIES = 64
@@ -328,7 +328,7 @@ class ToolRegistry:
             body = f"{body}, {note}" if body else note
         return f"{prefix}{body}{suffix}"
 
-    def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict[str, Any]]:
+    def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict[str, object]]:
         hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
         has_visible_deferred = any(
             t.defer and t.name not in hidden and t.needs not in hidden
@@ -362,7 +362,7 @@ def _match_deferred(registry: ToolRegistry, query: str) -> list[Tool]:
 
 
 def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10) -> Tool:
-    async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
         agent = ctx.agent
         reg = agent.scope.tools if agent is not None else registry
         if reg is None:
@@ -370,7 +370,16 @@ def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10
         query = str(args.get("query") or "").strip()
         if not query:
             return ToolOutput("Error: query is required", is_error=True)
-        limit = int(args.get("max_results") or max_results)
+        raw_limit = args.get("max_results")
+        if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool):
+            limit = int(raw_limit) or max_results
+        elif isinstance(raw_limit, str) and raw_limit.strip():
+            try:
+                limit = int(raw_limit) or max_results
+            except ValueError:
+                limit = max_results
+        else:
+            limit = max_results
         hide = agent.services.permissions.hidden_from_model if agent is not None else None
         found = [t for t in _match_deferred(reg, query) if hide is None or not hide(t)][:max(1, limit)]
         if not found:

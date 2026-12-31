@@ -9,41 +9,15 @@ import logging
 import sys
 import threading
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
-
-if TYPE_CHECKING:
-    from typing import TextIO
-
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.buffer import Buffer
-    from prompt_toolkit.formatted_text import AnyFormattedText
-    from prompt_toolkit.history import History
-    from prompt_toolkit.input import Input
-    from prompt_toolkit.key_binding import KeyBindings
-    from prompt_toolkit.output import Output
-
-    from penna.cli.history import PennaHistory
-    from penna.cli.screen.fullscreen import FullScreen
-
-_T = TypeVar("_T")
-
-
-class _PanelProto(Protocol):
-    editing: bool
-    field: Buffer
-    redraw: Callable[[], None]
-
-    def render(self, width: int, height: int) -> AnyFormattedText: ...
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 from rich.console import Console
 from rich.text import Text
-
-logger = logging.getLogger(__name__)
 
 from penna.cli.ask_form import (
     QuestionForm,
@@ -52,7 +26,9 @@ from penna.cli.ask_form import (
     print_question,
     skipped_answer,
 )
-from penna.cli.history import make_history
+from penna.cli.completion import make_completer
+from penna.cli.history import PennaHistory, make_history
+from penna.cli.inbox_wiring import hydrate_inbox_item
 from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     add_edit_bindings,
@@ -67,17 +43,77 @@ from penna.cli.keymap import (
     install_vt_parser_guard,
     strip_continuation,
 )
+from penna.cli.panels.panel import ModelsCallbacks, SettingsPanel, add_panel_bindings
+from penna.cli.screen.controls import DeferredEchoLine, DeferredEchoPrompt, PanelLike
 from penna.cli.steering import InputGuard, SteerInput
 from penna.cli.tui_state import Choice
+from penna.context.session import SessionControllerError
+from penna.context.session_inbox import InboxBackpressureError
 from penna.utils import events as ev
 from penna.utils.attachments import PromptInput
+
+if TYPE_CHECKING:
+    from typing import TextIO
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import History
+    from prompt_toolkit.input import Input
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+    from prompt_toolkit.output import Output
+
+    from penna.cli.screen.fullscreen import FullScreen
+    from penna.context.session import Session
+
+_T = TypeVar("_T")
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _MarshalPanel(Protocol):
+    on_set: Callable[[str, object, str], object]
+    on_constant: Callable[[str, str | None, str], object] | None
+
+    def get_models(self) -> object: ...
+
+
+@dataclass
+class _ChoiceState:
+    idx: int
+    free_mode: bool = False
+    result: str | None = None
+    cancelled: bool = False
+
+
+def _as_pt_history(history: PennaHistory) -> History:
+    from prompt_toolkit.history import History
+
+    class _PromptHistoryAdapter(History):
+        def __init__(self, inner: PennaHistory) -> None:
+            super().__init__()
+            self._inner = inner
+
+        async def load(self) -> AsyncGenerator[str, None]:
+            async for item in self._inner.load():
+                yield item
+
+        def get_strings(self) -> list[str]: return self._inner.get_strings()
+        def load_history_strings(self) -> Iterable[str]: return self._inner.load_history_strings()
+        def append_string(self, string: str) -> None: self._inner.append_string(string)
+        def store_string(self, string: str) -> None: self._inner.store_string(string)
+        def record(self, text: str) -> None: self._inner.record(text)
+
+        @property
+        def count(self) -> int: return self._inner.count
+
+        @property
+        def limit(self) -> int: return self._inner.limit
+
+    return _PromptHistoryAdapter(history)
 
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
 CHOICE_HINT_FREE = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消"
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
-
-
 PANEL_MAX_ROWS = 32
 
 
@@ -132,24 +168,14 @@ def parse_btw_command(line: str) -> tuple[bool, str]:
     return True, parts[1].strip() if len(parts) > 1 else ""
 
 
-from penna.cli.screen.controls import DeferredEchoLine, DeferredEchoPrompt
-
 QueueItem = str | PromptInput | DeferredEchoPrompt
 
 
 def _item_has_attachments(item: QueueItem) -> bool:
-    if isinstance(item, DeferredEchoPrompt):
-        return bool(item.attachments)
-    if isinstance(item, str):
-        return False
-    return bool(item.attachments)
-
+    return False if isinstance(item, str) else bool(item.attachments)
 
 def _item_text(item: QueueItem) -> str:
-    if isinstance(item, str):
-        return str(item)
-    return item.text
-
+    return str(item) if isinstance(item, str) else item.text
 
 def _item_display(item: QueueItem) -> str:
     if isinstance(item, DeferredEchoPrompt):
@@ -164,23 +190,24 @@ def _item_display(item: QueueItem) -> str:
         return f"{chips} {item.text}".strip() if item.text else chips
     return item.text
 
-
 def _item_is_blank(item: QueueItem) -> bool:
     return not _item_has_attachments(item) and not _item_text(item).strip()
-
 
 def _item_is_command(item: QueueItem) -> bool:
     return not _item_has_attachments(item) and _is_command(_item_text(item))
 
-
 _UNSET = object()
-
 
 @dataclass(frozen=True)
 class _HeldItem:
     seq: int
     line: QueueItem
 
+@dataclass(frozen=True)
+class _ClaimedHeld:
+    queue_seq: int
+    inbox_seq: int
+    line: QueueItem
 
 @dataclass(frozen=True)
 class _DrainedMeta:
@@ -188,13 +215,14 @@ class _DrainedMeta:
     key: str
     raw: QueueItem
     deferred: bool
+    inbox_seq: int | None = None
 
+class WaitingLines(asyncio.Queue["QueueItem | None"]):
+    def _init(self, maxsize: int) -> None:
+        self._queue: deque[QueueItem | None] = deque()
 
-class WaitingLines(asyncio.Queue):
     def __init__(
-        self,
-        on_change: Callable[[], None] | None = None,
-        alloc_seq: Callable[[], int] | None = None,
+        self, on_change: Callable[[], None] | None = None, alloc_seq: Callable[[], int] | None = None,
     ) -> None:
         super().__init__()
         self._on_change = on_change
@@ -214,12 +242,7 @@ class WaitingLines(asyncio.Queue):
 
     def _put(self, item: QueueItem | None) -> None:
         raw_seq = self._pending_seq
-        if raw_seq is _UNSET:
-            seq: int | None = None if item is None else self._alloc_seq()
-        elif raw_seq is None or isinstance(raw_seq, int):
-            seq = raw_seq
-        else:
-            seq = None
+        seq = (None if item is None else self._alloc_seq()) if raw_seq is _UNSET else (raw_seq if isinstance(raw_seq, int) else None)
         super()._put(item)
         self._seqs.append(seq)
         self._changed()
@@ -245,11 +268,7 @@ class WaitingLines(asyncio.Queue):
         return [line for line in self._queue if line is not None]
 
     def snapshot_with_seq(self) -> list[tuple[int, QueueItem]]:
-        return [
-            (seq if seq is not None else 0, line)
-            for line, seq in zip(self._queue, self._seqs)
-            if line is not None
-        ]
+        return [(seq if seq is not None else 0, line) for line, seq in zip(self._queue, self._seqs) if line is not None]
 
     def earliest_seq(self) -> int | None:
         seqs = [seq for line, seq in zip(self._queue, self._seqs) if line is not None and seq is not None]
@@ -262,8 +281,7 @@ class WaitingLines(asyncio.Queue):
             if line is not None and accept(line):
                 s = seq if seq is not None else -1
                 if best_i is None or s >= best_seq:
-                    best_i = i
-                    best_seq = s
+                    best_i, best_seq = i, s
         return None if best_i is None else (best_seq, best_i)
 
     def pop_at(self, index: int) -> QueueItem:
@@ -271,6 +289,8 @@ class WaitingLines(asyncio.Queue):
         del self._queue[index]
         del self._seqs[index]
         self._changed()
+        if line is None:
+            raise ValueError("Cannot pop EOF sentinel from WaitingLines")
         return line
 
 
@@ -287,6 +307,7 @@ class InputRouter:
         pt_output: Output | None = None,
         read_denied: Callable[[], Callable[[Path], bool] | None] | None = None,
         is_remote: bool = False,
+        session: Session | None = None,
     ) -> None:
         self.console = console
         self.read_denied = read_denied      # @ 補全不列出讀取被拒絕的檔案
@@ -297,13 +318,16 @@ class InputRouter:
         self.on_cycle_mode: Callable[[], str] | None = None
         self._toolbar_text = ""
         self._seq = 0
+        self._session: Session | None = session
+        self._inbox_seq_by_queue_seq: dict[int, int] = {}
+        self._claimed_held: dict[int, _ClaimedHeld] = {}
         self.prompts = WaitingLines(self._waiting_changed, alloc_seq=self._next_seq)  # 單一佇列：執行中 Enter 排入，於下個回合邊界溫和注入
         self._waiters: list[asyncio.Future[str]] = []
         self._held: list[_HeldItem] = []
         self._drained_meta: list[_DrainedMeta] = []   # drain_steer 交出項目的原序號與回顯屬性，交還時還原 FIFO 順序與 DeferredEchoLine
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
-        self.on_interrupt: Callable[[], Any] | None = None
+        self.on_interrupt: Callable[[], object] | None = None
         self.on_btw: Callable[[str], object] | None = None
         self._commands: list[tuple[str, str]] = list(commands or [])
         self._force_fallback = force_fallback
@@ -331,10 +355,17 @@ class InputRouter:
         self._seq += 1
         return self._seq
 
+    def set_session(self, session: Session | None) -> None:
+        """Bind or switch the Lead Session backing conversational inbox durability."""
+        if session is not self._session:
+            self._inbox_seq_by_queue_seq.clear()
+            self._claimed_held.clear()
+        self._session = session
+
     def mark_interrupted(self) -> None:
         self._steer.mark_interrupted()
 
-    def restore_draft_or_notice(self, drained: list[str]) -> None:
+    def restore_draft_or_notice(self, drained: Sequence[QueueItem]) -> None:
         self._steer.restore_draft_or_notice(drained)
 
     @asynccontextmanager
@@ -415,7 +446,7 @@ class InputRouter:
             return None
         kb = KeyBindings()
 
-        def _cycle_mode(event):
+        def _cycle_mode(event: KeyPressEvent) -> None:
             text = self._cycle_mode_from_prompt_thread()
             if text is not None:
                 self._toolbar_text = text
@@ -433,7 +464,7 @@ class InputRouter:
         def _run() -> None:
             try:
                 done.set_result(str(hook() or ""))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - report mode cycle failure back to prompt thread
                 done.set_result(f"切換失敗：{exc}")
 
         try:
@@ -445,12 +476,11 @@ class InputRouter:
     def _build_prompt_session(self) -> PromptSession[str]:
         from prompt_toolkit import PromptSession
 
-        from penna.cli.completion import make_completer
-
         install_vt_parser_guard()
-        self._history = make_history()
+        hist = make_history()
+        self._history = hist
         return PromptSession(
-            history=self._history,
+            history=_as_pt_history(hist),
             completer=make_completer(lambda: self._commands, self.workdir, self.read_denied, is_remote=self.is_remote),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
@@ -458,20 +488,22 @@ class InputRouter:
         )
 
     def _reader(self) -> None:
+        loop = self._loop
+        if loop is None:
+            return
         while True:
             try:
                 line: str | None = input()
             except (EOFError, KeyboardInterrupt):
                 line = None
             try:
-                self._loop.call_soon_threadsafe(self._deliver, line)
+                loop.call_soon_threadsafe(self._deliver, line)
             except RuntimeError:
                 return
             if line is None:
                 return
 
-    def _emit_btw_usage(self) -> None:
-        msg = "用法：/btw <問題>"
+    def _emit_notice_msg(self, msg: str) -> None:
         if self.screen is not None:
             self.screen.notice = msg
             self.screen.app.invalidate()
@@ -480,15 +512,35 @@ class InputRouter:
         elif self.console is not None:
             self.console.print(Text(msg, style="yellow"))
 
+    def _emit_btw_usage(self) -> None:
+        self._emit_notice_msg("用法：/btw <問題>")
+
+    def _session_writable(self) -> Session | None:
+        sess = self._session
+        if sess is None or getattr(sess, "controller_read_only", False):
+            return None
+        return sess
+
+    def _enqueue_to_inbox(self, line: QueueItem, queue_seq: int) -> bool:
+        if _item_is_blank(line) or _item_is_command(line) or (sess := self._session_writable()) is None:
+            return True
+        atts = () if isinstance(line, str) else line.attachments
+        try:
+            item = sess.enqueue_inbox(_item_text(line), attachments=atts, source="user", sender="user")
+        except InboxBackpressureError as err:
+            self._emit_notice_msg(f"待處理佇列已滿（{err.pending}/{err.limit}），請先等待或中斷後再送出")
+            return False
+        except (SessionControllerError, RuntimeError) as err:
+            self._emit_notice_msg(f"無法寫入待處理佇列：{err}")
+            return False
+        self._inbox_seq_by_queue_seq[queue_seq] = item.seq
+        return True
+
     def _try_handle_btw(self, line: str) -> bool:
         is_btw, question = parse_btw_command(line)
         if not is_btw or self.on_btw is None or self._waiters:
             return False
-        running = (
-            self._steering_depth > 0
-            or self._steer.live
-            or (self.screen is not None and not self.screen.is_idle())
-        )
+        running = self._steering_depth > 0 or self._steer.live or (self.screen is not None and not self.screen.is_idle())
         if not running:
             return False
         if not question:
@@ -513,7 +565,10 @@ class InputRouter:
             if not fut.done():
                 fut.set_result(_item_text(line))
                 return
-        self.prompts.put_nowait(line)
+        queue_seq = self._next_seq()
+        if not self._enqueue_to_inbox(line, queue_seq):
+            return
+        self.prompts.put_with_seq(line, queue_seq)
 
     def close(self) -> None:
         executor, self._tty_executor = self._tty_executor, None
@@ -558,16 +613,20 @@ class InputRouter:
 
     def _prompt_line_sync(self, prompt_text: str, *, default: str = "", use_completer: bool = False) -> str:
         session = self._tty_session if use_completer else self._ask_prompt_session()
-        kwargs: dict[str, Any] = {"default": default}
-        if not use_completer:
-            kwargs["completer"] = None
+        if session is None:
+            raise RuntimeError("TTY prompt session not started")
+        cur_default = default
+        cur_use_completer = use_completer
         lines: list[str] = []
         current_prompt = prompt_text
         while True:
-            part = session.prompt(current_prompt, **kwargs)
+            if cur_use_completer:
+                part = session.prompt(current_prompt, default=cur_default)
+            else:
+                part = session.prompt(current_prompt, default=cur_default, completer=None)
             self._toolbar_text = ""
-            kwargs["default"] = ""
-            kwargs["completer"] = None
+            cur_default = ""
+            cur_use_completer = False
             continued = strip_continuation(part) if use_completer else None
             if continued is not None:
                 lines.append(continued)
@@ -596,7 +655,7 @@ class InputRouter:
                 raise
         if self.console is not None:
             self.console.print(prompt, end="")
-        fut = asyncio.get_running_loop().create_future()
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._waiters.append(fut)
         return await fut
 
@@ -634,6 +693,7 @@ class InputRouter:
         from prompt_toolkit.application import Application
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.filters import Condition
+        from prompt_toolkit.formatted_text import FormattedText
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.controls import FormattedTextControl
@@ -647,32 +707,32 @@ class InputRouter:
                     idx = i
                     break
 
-        state: dict[str, Any] = {"idx": idx, "free_mode": False, "result": None, "cancelled": False}
+        state = _ChoiceState(idx=idx)
         free = Buffer(multiline=False)
-        free_mode = Condition(lambda: state["free_mode"])
+        free_mode = Condition(lambda: state.free_mode)
 
-        def render_text():
+        def render_text() -> FormattedText:
             frags: list[tuple[str, str]] = [("bold", f"{prompt}\n")]
             for i, ch in enumerate(choices):
-                pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
-                style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
+                pointer = "❯ " if i == state.idx and not state.free_mode else "  "
+                style = "reverse" if i == state.idx and not state.free_mode else ""
                 desc = f" — {ch.description}" if ch.description else ""
                 prefix = format_choice_prefix(i + 1, ch.key)
                 frags.append((style, f"{pointer}{prefix} {ch.label}{desc}\n"))
             if allow_free_text:
-                if state["free_mode"]:
+                if state.free_mode:
                     frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER, caret=True)]
                 else:
                     frags.append(("fg:#888888" if not free.text else "", f"  {free.text or CHOICE_PLACEHOLDER}"))
                 frags.append(("", "\n"))
             frags.append(("fg:#888888", CHOICE_HINT_FREE if allow_free_text else CHOICE_HINT))
-            return frags
+            return FormattedText(frags)
 
         free_window, free_row = hidden_field(free)
-        options = caret_window(FormattedTextControl(render_text), lambda: free_window if state["free_mode"] else None)
+        options = caret_window(FormattedTextControl(render_text), lambda: free_window if state.free_mode else None)
 
-        def enter_free(event, text: str = "") -> None:
-            state["free_mode"] = True
+        def enter_free(event: KeyPressEvent, text: str = "") -> None:
+            state.free_mode = True
             focus_window(event.app, free_window)
             if text:
                 free.save_to_undo_stack()
@@ -687,63 +747,63 @@ class InputRouter:
 
         def highlight() -> None:
             if on_highlight is not None:
-                self._call_on_loop(on_highlight, choices[state["idx"]])
+                self._call_on_loop(on_highlight, choices[state.idx])
 
         @kb.add("up")
-        def _up(event):
-            if state["free_mode"]:
-                state["free_mode"] = False
-                state["idx"] = len(choices) - 1
+        def _up(event: KeyPressEvent) -> None:
+            if state.free_mode:
+                state.free_mode = False
+                state.idx = len(choices) - 1
                 focus_window(event.app, options)
             else:
-                state["idx"] = (state["idx"] - 1) % len(choices)
+                state.idx = (state.idx - 1) % len(choices)
             highlight()
 
         @kb.add("down")
-        def _down(event):
-            if state["free_mode"]:
+        def _down(event: KeyPressEvent) -> None:
+            if state.free_mode:
                 return
-            if allow_free_text and state["idx"] == len(choices) - 1:
+            if allow_free_text and state.idx == len(choices) - 1:
                 enter_free(event)
             else:
-                state["idx"] = (state["idx"] + 1) % len(choices)
+                state.idx = (state.idx + 1) % len(choices)
                 highlight()
 
         @kb.add("enter")
-        def _enter(event):
+        def _enter(event: KeyPressEvent) -> None:
             if held("\r"):
                 return
-            if state["free_mode"]:
-                state["result"] = free.text.strip()
+            if state.free_mode:
+                state.result = free.text.strip()
             else:
-                state["result"] = choices[state["idx"]].resolved_value()
+                state.result = choices[state.idx].resolved_value()
             event.app.exit()
 
         @kb.add("c-c")
         @kb.add("c-d")
-        def _cancel(event):
-            state["cancelled"] = True
+        def _cancel(event: KeyPressEvent) -> None:
+            state.cancelled = True
             event.app.exit()
 
         @kb.add("c-i", filter=~free_mode & Condition(lambda: allow_free_text))
-        def _free_text(event):
+        def _free_text(event: KeyPressEvent) -> None:
             if not held("\t"):
                 enter_free(event)
 
         @kb.add("escape")
-        def _esc(event):
-            if state["free_mode"]:
-                state["free_mode"] = False
+        def _esc(event: KeyPressEvent) -> None:
+            if state.free_mode:
+                state.free_mode = False
                 free.reset()
                 focus_window(event.app, options)
             else:
-                state["cancelled"] = True
+                state.cancelled = True
                 event.app.exit()
 
         @kb.add("<any>")
-        def _any(event):
+        def _any(event: KeyPressEvent) -> None:
             data = event.data
-            if state["free_mode"]:
+            if state.free_mode:
                 if data and data.isprintable() and not held(data):
                     enter_free(event, data)
                 return
@@ -758,7 +818,7 @@ class InputRouter:
                 return
             matched = _match_choice(data, choices, default=None, allow_free_text=False)
             if matched is not None:
-                state["result"] = matched
+                state.result = matched
                 event.app.exit()
             elif allow_free_text and data.isprintable():
                 enter_free(event, data)       # 不是選項鍵：直接跳到 (type something) 那一列開始打字
@@ -766,7 +826,7 @@ class InputRouter:
         add_edit_bindings(kb, filter=free_mode)
         add_single_line_paste(kb, filter=free_mode)
         add_ignore_alt_chords(kb)
-        app = Application(
+        app: Application[None] = Application(
             layout=Layout(HSplit([options, free_row]), focused_element=options),
             key_bindings=kb,
             full_screen=False,
@@ -774,9 +834,9 @@ class InputRouter:
         )
         app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         app.run()
-        if state["cancelled"]:
+        if state.cancelled:
             raise EOFError
-        return str(state["result"] if state["result"] is not None else "")
+        return str(state.result if state.result is not None else "")
 
     async def wait_for_approval_slot(self, *, defer_when_drafting: bool = False) -> None:
         if self.screen is not None:
@@ -838,6 +898,7 @@ class InputRouter:
 
     def _tty_form_sync(self, form: QuestionForm) -> list[ev.QuestionAnswer]:
         from prompt_toolkit.application import Application
+        from prompt_toolkit.formatted_text import FormattedText
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.controls import FormattedTextControl
@@ -846,24 +907,24 @@ class InputRouter:
         kb = KeyBindings()
         guard = self._active_guard
         hidden = [hidden_field(field) for field in form.fields]
-        page = caret_window(FormattedTextControl(form.render, show_cursor=False),
+        page = caret_window(FormattedTextControl(lambda: FormattedText(form.render()), show_cursor=False),
                             lambda: hidden[form.tab][0] if form.tab < len(hidden) else None, wrap_lines=True)
 
-        def sync(event) -> None:
+        def sync(event: KeyPressEvent) -> None:
             target = hidden[form.tab][0] if form.on_text_row and not form.done else page
             focus_window(event.app, target)
 
         def held(data: str) -> bool:
             return guard is not None and not guard.accept(data)
 
-        def after(event, _form) -> None:
+        def after(event: KeyPressEvent, _form: QuestionForm) -> None:
             if form.done:
                 event.app.exit()
             else:
                 sync(event)
 
         add_form_bindings(kb, lambda: form, after, held=held)
-        app = Application(
+        app: Application[None] = Application(
             layout=Layout(HSplit([page, *(container for _, container in hidden)]),
                           focused_element=hidden[form.tab][0] if form.on_text_row else page),
             key_bindings=kb, full_screen=False, erase_when_done=True,
@@ -901,71 +962,92 @@ class InputRouter:
             answers.append(parse_reply(raw, q))
         return answers
 
-    async def open_panel(self, panel: _PanelProto) -> bool:
+    def _marshal_models_callbacks(self, models_cb: ModelsCallbacks) -> Callable[[], None]:
+        orig_snapshot, orig_save = models_cb.snapshot, models_cb.on_save_node
+        orig_delete, orig_route, orig_inspect = models_cb.on_delete_node, models_cb.on_set_route, models_cb.inspect_delete
+        models_cb.snapshot = lambda: self._call_on_loop(orig_snapshot)
+        models_cb.on_save_node = lambda cfg, scope, orig_name: self._call_on_loop(orig_save, cfg, scope, orig_name)
+        models_cb.on_delete_node = lambda name: self._call_on_loop(orig_delete, name)
+        models_cb.on_set_route = lambda role, node_name, scope: self._call_on_loop(orig_route, role, node_name, scope)
+        if orig_inspect is not None:
+            models_cb.inspect_delete = lambda name: self._call_on_loop(orig_inspect, name)
+
+        def _restore() -> None:
+            models_cb.snapshot, models_cb.on_save_node = orig_snapshot, orig_save
+            models_cb.on_delete_node, models_cb.on_set_route, models_cb.inspect_delete = orig_delete, orig_route, orig_inspect
+
+        return _restore
+
+    def _marshal_panel_callbacks(self, panel: PanelLike) -> list[Callable[[], None]]:
+        if not isinstance(panel, _MarshalPanel):
+            return []
+        orig_on_set, orig_on_const = panel.on_set, panel.on_constant
+        panel.on_set = lambda key, val, scope: self._call_on_loop(orig_on_set, key, val, scope)
+        if orig_on_const is not None:
+            panel.on_constant = lambda name, raw, scope: self._call_on_loop(orig_on_const, name, raw, scope)
+
+        def _restore_panel() -> None:
+            panel.on_set = orig_on_set
+            if orig_on_const is not None:
+                panel.on_constant = orig_on_const
+
+        restorers: list[Callable[[], None]] = [_restore_panel]
+        models_cb = panel._models if isinstance(panel, SettingsPanel) else panel.get_models()
+        if isinstance(models_cb, ModelsCallbacks):
+            restorers.append(self._marshal_models_callbacks(models_cb))
+        return restorers
+
+    async def open_panel(self, panel: PanelLike) -> bool:
         if self.eof:
             return False
         if self.screen is not None:
             return await self.screen.open_panel(panel)
         if not (self.is_interactive_tty and self._started):
             return False
-        wrapped: list[tuple[object, str, object]] = []
-
-        def _marshal(obj: object, attr: str) -> None:
-            fn = getattr(obj, attr, None)
-            if callable(fn):
-                wrapped.append((obj, attr, fn))
-                setattr(obj, attr, lambda *args, _fn=fn: self._call_on_loop(_fn, *args))
-
-        _marshal(panel, "on_set")
-        _marshal(panel, "on_constant")
-        models_cb = getattr(panel, "_models", None)
-        if models_cb is not None:
-            for attr in ("snapshot", "on_save_node", "on_delete_node", "on_set_route", "inspect_delete"):
-                _marshal(models_cb, attr)
+        restorers = self._marshal_panel_callbacks(panel)
         try:
             await self._run_tty(lambda: self._tty_panel_sync(panel))
         finally:
-            for obj, attr, orig in wrapped:
-                setattr(obj, attr, orig)
+            for restore in restorers:
+                restore()
         return True
 
-    def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> object:
+    def _call_on_loop(self, fn: Callable[..., _T], *args: object, timeout: float = 30.0) -> _T:
         loop = self._loop
         if loop is None or not loop.is_running():
             return fn(*args)
-        done: concurrent.futures.Future[object] = concurrent.futures.Future()
+        done: concurrent.futures.Future[_T] = concurrent.futures.Future()
 
         def _run() -> None:
             try:
                 done.set_result(fn(*args))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - marshal exception back to calling thread
                 done.set_exception(exc)
 
         loop.call_soon_threadsafe(_run)
         return done.result(timeout)
 
-    def _tty_panel_sync(self, panel: _PanelProto) -> None:
+    def _tty_panel_sync(self, panel: PanelLike) -> None:
         from prompt_toolkit.application import Application
+        from prompt_toolkit.formatted_text import FormattedText
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.controls import FormattedTextControl
 
-        from penna.cli.panels.panel import add_panel_bindings
-
         install_vt_parser_guard()
 
-        def render():
+        def render() -> FormattedText:
             size = app.output.get_size()
-            return panel.render(size.columns - 1, min(PANEL_MAX_ROWS, max(8, size.rows - 2)))
+            return FormattedText(panel.render(size.columns - 1, min(PANEL_MAX_ROWS, max(8, size.rows - 2))))
 
         field_window, field_container = hidden_field(panel.field)
         page = caret_window(FormattedTextControl(render, show_cursor=False), lambda: field_window)
         kb = KeyBindings()
         add_panel_bindings(kb, lambda: panel, lambda event: event.app.exit(),
                            on_edit_change=lambda event, editing: focus_window(event.app, field_window if editing else page))
-        app = Application(layout=Layout(HSplit([page, field_container]), focused_element=page),
-                          key_bindings=kb, full_screen=False, erase_when_done=True,
-                          input=self._pt_input, output=self._pt_output)
+        app: Application[None] = Application(layout=Layout(HSplit([page, field_container]), focused_element=page),
+                                             key_bindings=kb, full_screen=False, erase_when_done=True,
+                                             input=self._pt_input, output=self._pt_output)
         app.timeoutlen = app.ttimeoutlen = ESC_TIMEOUT_S
         if hasattr(panel, "redraw"):                # 背景更新（探測結果）從事件迴圈那條執行緒呼叫；invalidate 可以跨執行緒
             panel.redraw = app.invalidate
@@ -990,9 +1072,10 @@ class InputRouter:
     async def next_prompt(self) -> str | PromptInput:
         self._drained_meta.clear()
         if not self.prompts.empty():
-            line = self.prompts.get_nowait()
+            line, q_seq = self.prompts.get_nowait_with_seq()
             if line is None:
                 raise EOFError
+            self._ack_queue_seq(q_seq)
             return self.show_consumed(line)
         if self.screen is None and self.is_interactive_tty and self._started:
             if self.eof:
@@ -1002,10 +1085,35 @@ class InputRouter:
             except EOFError:
                 self.eof = True
                 raise
-        line = await self.prompts.get()
+        line, q_seq = await self._get_prompt_with_seq()
         if line is None:
             raise EOFError
+        self._ack_queue_seq(q_seq)
         return self.show_consumed(line)
+
+    async def _get_prompt_with_seq(self) -> tuple[QueueItem | None, int | None]:
+        line = await self.prompts.get()
+        return line, self.prompts._last_get_seq
+
+    def _ack_queue_seq(self, q_seq: int | None) -> None:
+        if q_seq is None or (inbox_seq := self._inbox_seq_by_queue_seq.pop(q_seq, None)) is None:
+            return
+        if (sess := self._session_writable()) is None:
+            return
+        try:
+            sess.ack_inbox([inbox_seq])
+        except (SessionControllerError, RuntimeError):
+            logger.debug("ack_inbox failed for seq=%s", inbox_seq, exc_info=True)
+
+    def _cancel_queue_seq(self, q_seq: int | None, *, reason: str) -> None:
+        if q_seq is None or (inbox_seq := self._inbox_seq_by_queue_seq.pop(q_seq, None)) is None:
+            return
+        if (sess := self._session_writable()) is None:
+            return
+        try:
+            sess.cancel_inbox([inbox_seq], reason=reason)
+        except (SessionControllerError, RuntimeError):
+            logger.debug("cancel_inbox failed for seq=%s", inbox_seq, exc_info=True)
 
     def show_consumed(self, line: QueueItem) -> str | PromptInput:
         if isinstance(line, DeferredEchoPrompt):
@@ -1050,34 +1158,68 @@ class InputRouter:
         existing.extend((h.seq, h.line) for h in later)
         self._rebuild_prompts(existing, eof_count)
 
+    def ack_steers(self, lines: list[str]) -> None:
+        """Mark delivered mid-turn steered items as acked in the Lead Session Inbox."""
+        if not lines:
+            return
+        meta = self._drained_meta
+        inbox_seqs: list[int] = []
+        matched_indices: set[int] = set()
+        for line in lines:
+            key = line.strip()
+            for idx, entry in enumerate(meta):
+                if idx not in matched_indices and entry.key == key:
+                    matched_indices.add(idx)
+                    if entry.inbox_seq is not None:
+                        inbox_seqs.append(entry.inbox_seq)
+                        self._inbox_seq_by_queue_seq.pop(entry.seq, None)
+                    break
+        if matched_indices:
+            self._drained_meta = [entry for idx, entry in enumerate(meta) if idx not in matched_indices]
+        if inbox_seqs and (sess := self._session_writable()) is not None:
+            try:
+                sess.ack_inbox(inbox_seqs)
+            except (SessionControllerError, RuntimeError):
+                logger.debug("ack_inbox failed for steered seqs=%s", inbox_seqs, exc_info=True)
+
     def return_steers(self, lines: list[str]) -> None:
         """請求停了但沒注入的待送訊息依原提交序號放回單一佇列，並將其後暫留指令併回保持 FIFO。"""
         existing, eof_count = self._drain_prompts_raw()
-        meta, self._drained_meta = self._drained_meta, []
-        matched: list[tuple[int | None, QueueItem]] = [(None, "") for _ in lines]
+        remaining_meta = list(self._drained_meta)
+        matched: list[tuple[int | None, QueueItem, int | None]] = [(None, "", None) for _ in lines]
         for idx in range(len(lines) - 1, -1, -1):
             line = lines[idx]
             key = line.strip()
-            hit = next((m_i for m_i in range(len(meta) - 1, -1, -1) if meta[m_i].key == key), None)
+            hit = next((m_i for m_i in range(len(remaining_meta) - 1, -1, -1) if remaining_meta[m_i].key == key), None)
             if hit is not None:
-                m = meta.pop(hit)
+                m = remaining_meta.pop(hit)
                 if isinstance(m.raw, str):
                     restored: QueueItem = DeferredEchoLine(m.raw) if m.deferred else m.raw
                 else:
                     restored = m.raw
-                matched[idx] = (m.seq, restored)
+                matched[idx] = (m.seq, restored, m.inbox_seq)
             else:
-                matched[idx] = (None, line)
+                matched[idx] = (None, line, None)
+        self._drained_meta = remaining_meta
+        released_inbox_seqs = [iseq for _qseq, _item, iseq in matched if iseq is not None]
+        if released_inbox_seqs and (sess := self._session_writable()) is not None:
+            try:
+                sess.release_inbox(released_inbox_seqs)
+            except (SessionControllerError, RuntimeError):
+                logger.debug("release_inbox failed for seqs=%s", released_inbox_seqs, exc_info=True)
         min_existing = min((s for s, _ in existing), default=1)
-        unmatched_count = sum(1 for seq, _ in matched if seq is None)
+        unmatched_count = sum(1 for seq, _, _ in matched if seq is None)
         next_synth = min_existing - unmatched_count
         returned: list[tuple[int, QueueItem]] = []
-        for seq, item in matched:
+        for seq, item, iseq in matched:
             if seq is None:
-                returned.append((next_synth, item))
+                target_seq = next_synth
                 next_synth += 1
             else:
-                returned.append((seq, item))
+                target_seq = seq
+            returned.append((target_seq, item))
+            if iseq is not None:
+                self._inbox_seq_by_queue_seq[target_seq] = iseq
         combined = [*returned, *existing]
         earliest = min((s for s, _ in combined), default=None)
         if earliest is not None and self._held:
@@ -1090,54 +1232,159 @@ class InputRouter:
         self._waiting_changed()
 
     def drain_steer(self) -> list[str]:
-        """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令及含附件訊息移至 _held，EOF 記號（None）留在佇列。"""
-        out: list[str] = []
-        eof_count = 0
-        while True:
-            try:
-                line, seq = self.prompts.get_nowait_with_seq()
-            except asyncio.QueueEmpty:
-                break
-            if line is None:
-                eof_count += 1
-                continue
+        """Strictly contiguous head-of-line FIFO steer drain; stops immediately at first command or attachment."""
+        raw_items, eof_count = self._drain_prompts_raw()
+        raw_items.sort(key=lambda pair: pair[0])
+        earliest_held = min((h.seq for h in self._held), default=None)
+        if earliest_held is not None:
+            if not raw_items or earliest_held < raw_items[0][0]:
+                self._rebuild_prompts(raw_items, eof_count)
+                return []
+
+        contiguous: list[tuple[int, QueueItem, str, bool]] = []
+        remaining: list[tuple[int, QueueItem]] = []
+        blocked = False
+        for item_seq, line in raw_items:
             if _item_is_blank(line):
                 continue
-            item_seq = seq if seq is not None else self._next_seq()
+            if blocked:
+                remaining.append((item_seq, line))
+                continue
             if _item_has_attachments(line):
                 self._held.append(_HeldItem(item_seq, line))
+                blocked = True
                 continue
             quiet = isinstance(line, DeferredEchoLine)
             stripped = _item_text(line).strip()
             if _is_command(stripped):
                 cmd: str = DeferredEchoLine(stripped) if quiet else stripped
                 self._held.append(_HeldItem(item_seq, cmd))
+                blocked = True
                 continue
-            self._drained_meta.append(_DrainedMeta(item_seq, str(stripped), _item_text(line), quiet))
-            out.append(str(stripped))
-        for _ in range(eof_count):
-            self.prompts.put_with_seq(None, None)
+            contiguous.append((item_seq, line, str(stripped), quiet))
+
+        if not contiguous:
+            self._rebuild_prompts(remaining, eof_count)
+            if self._held:
+                self._held.sort(key=lambda h: h.seq)
+                self._waiting_changed()
+            return []
+
+        sess = self._session_writable()
+        mapped = [(qseq, self._inbox_seq_by_queue_seq.get(qseq)) for qseq, _l, _s, _q in contiguous]
+        claimed_map: dict[int, int] = {}
+        has_mapped = any(iseq is not None for _qseq, iseq in mapped)
+        if sess is not None and has_mapped:
+            rem_iseqs = [
+                self._inbox_seq_by_queue_seq[qseq]
+                for qseq, _item in remaining
+                if qseq in self._inbox_seq_by_queue_seq
+            ]
+            stop_before: int | None = min(rem_iseqs) if rem_iseqs else None
+            try:
+                claimed = sess.claim_inbox_head_steer(max_items=len(contiguous), stop_before_seq=stop_before)
+            except (SessionControllerError, RuntimeError):
+                self._rebuild_prompts(raw_items, eof_count)
+                return []
+            claimed_by_seq = {c.seq: c.seq for c in claimed}
+            kept: list[tuple[int, QueueItem, str, bool]] = []
+            for entry in contiguous:
+                qseq = entry[0]
+                iseq = self._inbox_seq_by_queue_seq.get(qseq)
+                if iseq is not None and iseq not in claimed_by_seq:
+                    remaining.append((qseq, entry[1]))
+                    continue
+                if iseq is not None:
+                    claimed_map[qseq] = iseq
+                kept.append(entry)
+            contiguous = kept
+
+        out: list[str] = []
+        for item_seq, line, stripped, quiet in contiguous:
+            self._drained_meta.append(_DrainedMeta(item_seq, stripped, _item_text(line), quiet, inbox_seq=claimed_map.get(item_seq)))
+            out.append(stripped)
+        self._rebuild_prompts(remaining, eof_count)
         if self._held:
             self._held.sort(key=lambda h: h.seq)
             self._waiting_changed()
         return out
 
+    def _claim_queue_seq(self, q_seq: int, line: QueueItem) -> int | None:
+        if (inbox_seq := self._inbox_seq_by_queue_seq.get(q_seq)) is None or (sess := self._session_writable()) is None:
+            return None
+        pending = sess.pending_inbox()
+        if pending and pending[0].seq == inbox_seq:
+            try:
+                sess.claim_inbox_next_followup()
+            except (SessionControllerError, RuntimeError):
+                logger.debug("claim_inbox_next_followup failed for seq=%s", inbox_seq, exc_info=True)
+                return None
+        self._claimed_held[q_seq] = _ClaimedHeld(q_seq, inbox_seq, line)
+        return q_seq
+
+    def ack_held(self, queue_seqs: Sequence[int] | None = None) -> int:
+        """Idempotently acknowledge claimed held inbox items once their prompt turn commits."""
+        targets = list(self._claimed_held) if queue_seqs is None else [s for s in queue_seqs if s in self._claimed_held]
+        inbox_seqs: list[int] = []
+        for q_seq in targets:
+            if (claimed := self._claimed_held.pop(q_seq, None)) is not None:
+                inbox_seqs.append(claimed.inbox_seq)
+                self._inbox_seq_by_queue_seq.pop(q_seq, None)
+        if not inbox_seqs or (sess := self._session_writable()) is None:
+            return 0
+        try:
+            return sess.ack_inbox(inbox_seqs)
+        except (SessionControllerError, RuntimeError):
+            logger.debug("ack_inbox failed for held seqs=%s", inbox_seqs, exc_info=True)
+            return 0
+
+    def release_held(self, queue_seqs: Sequence[int] | None = None, *, requeue: bool = False) -> int:
+        """Idempotently release claimed held inbox items back to pending on pre-commit abort."""
+        targets = list(self._claimed_held) if queue_seqs is None else [s for s in queue_seqs if s in self._claimed_held]
+        inbox_seqs: list[int] = []
+        requeued = False
+        for q_seq in targets:
+            if (claimed := self._claimed_held.pop(q_seq, None)) is None:
+                continue
+            inbox_seqs.append(claimed.inbox_seq)
+            self._inbox_seq_by_queue_seq[q_seq] = claimed.inbox_seq
+            if requeue:
+                self._held.append(_HeldItem(claimed.queue_seq, claimed.line))
+                requeued = True
+        if requeued:
+            self._held.sort(key=lambda h: h.seq)
+            self._waiting_changed()
+        if not inbox_seqs or (sess := self._session_writable()) is None:
+            return 0
+        try:
+            return len(sess.release_inbox(inbox_seqs))
+        except (SessionControllerError, RuntimeError):
+            logger.debug("release_inbox failed for held seqs=%s", inbox_seqs, exc_info=True)
+            return 0
+
     def take_held(self) -> list[QueueItem]:
         self._requeue_later_held()
         self._held.sort(key=lambda h: h.seq)
+        for h in self._held:
+            self._claim_queue_seq(h.seq, h.line)
         out = [h.line for h in self._held]
         self._held = []
         self._waiting_changed()
         return out
 
-    def take_next_held(self) -> QueueItem | None:
+    def take_next_held_with_seq(self) -> tuple[QueueItem, int | None] | None:
         self._requeue_later_held()
         if not self._held:
             return None
         self._held.sort(key=lambda h: h.seq)
         item = self._held.pop(0)
+        held_seq = self._claim_queue_seq(item.seq, item.line)
         self._waiting_changed()
-        return item.line
+        return item.line, held_seq
+
+    def take_next_held(self) -> QueueItem | None:
+        pair = self.take_next_held_with_seq()
+        return None if pair is None else pair[0]
 
     pop_held = take_held
 
@@ -1185,29 +1432,58 @@ class InputRouter:
         if p is None and h_idx is None:
             return None
         if p is not None and (h_idx is None or p[0] >= h_seq):
+            self._cancel_queue_seq(p[0], reason="taken_back")
             return self._restore_taken_item(self.prompts.pop_at(p[1]))
         if h_idx is None:
             raise RuntimeError("expected held prompt index")
         item = self._held.pop(h_idx)
+        self._cancel_queue_seq(item.seq, reason="taken_back")
         self._waiting_changed()
         return self._restore_taken_item(item.line)
 
-    def drain_pending_on_interrupt(self) -> list[str]:
-        """中斷時原子退隊所有待送訊息、待執行指令與暫留指令（依原提交序回傳），保留 EOF 記號。"""
+    def drain_pending_items_on_interrupt(self, *, reason: str = "interrupted") -> list[QueueItem]:
+        """Atomically dequeue all pending/held items on interrupt, cancelling Session Inbox and preserving attachments."""
         raw_prompts, eof_count = self._drain_prompts_raw()
-        collected: list[tuple[int, str]] = [
-            (seq, _item_display(line)) for seq, line in raw_prompts if not _item_is_blank(line)
+        collected: list[tuple[int, QueueItem]] = [
+            (seq, line) for seq, line in raw_prompts if not _item_is_blank(line)
         ]
+        seen_inbox_seqs: set[int] = {
+            self._inbox_seq_by_queue_seq[seq]
+            for seq, _ in collected
+            if seq in self._inbox_seq_by_queue_seq
+        }
+        for claimed in self._claimed_held.values():
+            if not _item_is_blank(claimed.line):
+                collected.append((claimed.queue_seq, claimed.line))
+                seen_inbox_seqs.add(claimed.inbox_seq)
+        self._claimed_held.clear()
         for item in self._held:
             if not _item_is_blank(item.line):
-                collected.append((item.seq, _item_display(item.line)))
+                collected.append((item.seq, item.line))
+                if item.seq in self._inbox_seq_by_queue_seq:
+                    seen_inbox_seqs.add(self._inbox_seq_by_queue_seq[item.seq])
         self._held.clear()
         self._drained_meta.clear()
         for _ in range(eof_count):
             self.prompts.put_with_seq(None, None)
         collected.sort(key=lambda pair: pair[0])
+        out: list[QueueItem] = [item for _, item in collected]
+        sess = self._session_writable()
+        if sess is not None:
+            try:
+                cancelled = sess.cancel_inbox(reason=reason)
+            except (SessionControllerError, RuntimeError):
+                cancelled = []
+            for c_item in cancelled:
+                if c_item.seq not in seen_inbox_seqs:
+                    out.append(hydrate_inbox_item(sess, c_item))
+        self._inbox_seq_by_queue_seq.clear()
         self._waiting_changed()
-        return [text for _, text in collected]
+        return out
+
+    def drain_pending_on_interrupt(self) -> list[str]:
+        """中斷時原子退隊所有待送訊息、待執行指令與暫留指令（依原提交序回傳），保留 EOF 記號。"""
+        return [_item_display(item) for item in self.drain_pending_items_on_interrupt()]
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:

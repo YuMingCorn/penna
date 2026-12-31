@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
 
 KB = 1024
 MB = 1024 * 1024
@@ -159,6 +158,9 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("DEFAULT_MAX_DEPTH", 1, 1, 10, "concurrency", "子代理巢狀層數上限", True),
     _c("MAX_BACKGROUND_TASKS", 8, 1, 256, "concurrency", "同時存在的背景任務（子代理）上限", False),
     _c("MAX_BACKGROUND_JOBS", 8, 1, 256, "concurrency", "同時存在的背景 Bash 工作上限", True),
+    _c("MAX_SUBAGENT_WAKES", 6, 1, 100, "concurrency", "單一子代理跨喚醒可被主代理喚醒的次數上限"),
+    _c("MAX_SUBAGENT_HOPS", 12, 1, 200, "concurrency", "主代理與單一子代理之間跨喚醒來回訊息跳數上限"),
+    _c("MAX_INBOX_ITEMS", 64, 1, 1_024, "concurrency", "單一 Session Inbox 同時可保留的未完成訊息上限"),
     _c("IO_FANOUT", 8, 1, 64, "concurrency", "探測節點、關閉連線時的並行度"),
     _c("EVENT_QUEUE_MAXSIZE", 256, 1, 100_000, "concurrency", "事件佇列容量；滿了就讓產生者等待", True),
     _c("SCHEDULER_HUMAN_GRACE_S", 60.0, 0.0, 3600.0, "concurrency", "Wait grace window before releasing a lead lease on user input or permission prompts (seconds)", True),
@@ -192,7 +194,7 @@ _ENTRIES: tuple[Constant, ...] = (
 )
 
 CONSTANTS: Mapping[str, Constant] = MappingProxyType({c.name: c for c in _ENTRIES})
-DEFAULTS_REGISTRY: Mapping[str, Any] = MappingProxyType({c.name: c.default for c in _ENTRIES})
+DEFAULTS_REGISTRY: Mapping[str, int | float] = MappingProxyType({c.name: c.default for c in _ENTRIES})
 
 _overrides: dict[str, int | float] = {}
 
@@ -244,6 +246,6 @@ def without_overrides() -> Iterator[None]:
         _overrides.update(saved)
 
 
-def export_defaults() -> dict[str, Any]:
+def export_defaults() -> dict[str, int | float]:
     """Return a dict copy of every registered default value."""
     return dict(DEFAULTS_REGISTRY)

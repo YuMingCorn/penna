@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Callable
-from dataclasses import asdict, dataclass, field, fields
-from typing import Any, ClassVar, Literal, Protocol
+from dataclasses import asdict, dataclass, field
+from typing import ClassVar, Literal, Protocol, overload
 
 Channel = Literal["thinking", "text", "tool_args"]
 CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")
+
+
+class EventDict(dict[str, object]):
+    """Event payload dictionary with typed pop('type', ...) for downstream callers."""
+
+    @overload
+    def pop(self, key: Literal["type"], default: str = ..., /) -> str: ...
+    @overload
+    def pop(self, key: str, default: object = ..., /) -> object: ...
+
+    def pop(self, key: str, *args: object) -> object:
+        return super().pop(key, *args)
 
 
 class ActivityRegistry(Protocol):
@@ -46,7 +58,7 @@ class _EventBase:
     __slots__ = ()
     type: ClassVar[str] = "event"
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
+    def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
         cls.type = re.sub(r"(?<!^)(?=[A-Z])", "_", cls.__name__).lower()
 
@@ -56,8 +68,8 @@ class Event(_EventBase):
     agent: str = "lead"
     is_delta: ClassVar[bool] = False
 
-    def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type, **asdict(self)}
+    def to_dict(self) -> EventDict:
+        return EventDict({"type": self.type, **asdict(self)})
 
 
 @dataclass(kw_only=True, slots=True)
@@ -78,7 +90,7 @@ class ToolCallStart(Event):
     index: int
     id: str
     name: str
-    extra_content: dict[str, Any] | None = None
+    extra_content: dict[str, object] | None = None
     is_delta: ClassVar[bool] = True
 
 
@@ -104,7 +116,7 @@ class Usage(Event):
 class ToolCall(Event):
     id: str
     name: str
-    args: dict[str, Any]
+    args: dict[str, object]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -112,7 +124,7 @@ class PermissionRequest(Event):
     """需要使用者確認的工具呼叫。消費端接著會被 can_use_tool 回呼詢問。"""
     tool_call_id: str
     tool: str
-    args: dict[str, Any]
+    args: dict[str, object]
     reason: str
     suggestion: list[str] = field(default_factory=list)
     persist: bool = False
@@ -202,6 +214,49 @@ class Notice(Event):
 class SteeringInjected(Event):
     text: str
     turn: int
+
+
+@dataclass(kw_only=True, slots=True)
+class InboxUpdated(Event):
+    pending_count: int
+    action: Literal["enqueued", "claimed", "acked", "released", "cancelled", "recovered"]
+    seq: int = 0
+    item_id: str = ""
+    target_agent: str = "lead"
+    is_delta: ClassVar[bool] = True
+
+
+@dataclass(kw_only=True, slots=True)
+class SubagentIdle(Event):
+    name: str
+    reason: Literal["turn_complete", "question", "waiting"] = "turn_complete"
+    turns: int = 0
+    wake_count: int = 0
+    worktree_id: str = ""
+    summary: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
+class SubagentQuestion(Event):
+    name: str
+    question: str
+    question_id: str = ""
+    task_id: str = ""
+
+
+@dataclass(kw_only=True, slots=True)
+class BarrierRegistered(Event):
+    barrier_id: str
+    targets: tuple[str, ...]
+    pending: tuple[str, ...] = ()
+
+
+@dataclass(kw_only=True, slots=True)
+class BarrierResolved(Event):
+    barrier_id: str
+    targets: tuple[str, ...]
+    summary: str = ""
+    cancelled: bool = False
 
 
 @dataclass(kw_only=True, slots=True)
@@ -526,26 +581,38 @@ class TerminalError:
 Terminal = (TerminalCompleted | TerminalInterrupted | TerminalTokenBudget | TerminalHookStop
             | TerminalMaxTurns | TerminalStopBlocked | TerminalError)
 
-_TERMINALS: dict[str, type[Terminal]] = {
-    "end_turn": TerminalCompleted, "completed": TerminalCompleted,
-    "interrupted": TerminalInterrupted,
-    "token_budget": TerminalTokenBudget,
-    "hook_stop": TerminalHookStop,
-    "max_turns": TerminalMaxTurns,
-    "stop_blocked": TerminalStopBlocked,
-    "error": TerminalError,
-}
+def _int_kwarg(kwargs: dict[str, object], key: str) -> int:
+    val = kwargs.get(key, 0)
+    return val if isinstance(val, int) and not isinstance(val, bool) else 0
 
 
-def make_terminal(stop_reason: str, **kwargs: Any) -> Terminal:
+def _str_kwarg(kwargs: dict[str, object], key: str) -> str:
+    val = kwargs.get(key, "")
+    return str(val) if val is not None else ""
+
+
+def make_terminal(stop_reason: str, **kwargs: object) -> Terminal:
     """依 stop_reason 建立對應的 Terminal；變體沒有的欄位會被忽略。
     不認得的 stop_reason 一律變成 TerminalError，message 註明原本的值。"""
-    cls = _TERMINALS.get(stop_reason)
-    if cls is None:
-        detail = kwargs.get("message") or kwargs.get("reason") or ""
-        return TerminalError(message=f"unknown stop_reason {stop_reason!r}" + (f": {detail}" if detail else ""))
-    allowed = {f.name for f in fields(cls)} - {"kind", "stop_reason"}
-    return cls(**{k: v for k, v in kwargs.items() if k in allowed})
+    if stop_reason in ("end_turn", "completed"):
+        return TerminalCompleted()
+    if stop_reason == "interrupted":
+        return TerminalInterrupted()
+    if stop_reason == "token_budget":
+        return TerminalTokenBudget(
+            used_tokens=_int_kwarg(kwargs, "used_tokens"),
+            budget_tokens=_int_kwarg(kwargs, "budget_tokens"),
+        )
+    if stop_reason == "hook_stop":
+        return TerminalHookStop(reason=_str_kwarg(kwargs, "reason"))
+    if stop_reason == "max_turns":
+        return TerminalMaxTurns(max_turns=_int_kwarg(kwargs, "max_turns"))
+    if stop_reason == "stop_blocked":
+        return TerminalStopBlocked(reason=_str_kwarg(kwargs, "reason"))
+    if stop_reason == "error":
+        return TerminalError(message=_str_kwarg(kwargs, "message"))
+    detail = kwargs.get("message") or kwargs.get("reason") or ""
+    return TerminalError(message=f"unknown stop_reason {stop_reason!r}" + (f": {detail}" if detail else ""))
 
 
 @dataclass(kw_only=True, slots=True)

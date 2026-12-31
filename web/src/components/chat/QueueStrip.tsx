@@ -48,42 +48,45 @@ export const QueueStrip: React.FC<QueueStripProps> = React.memo(
             </button>
           )}
         </div>
-        {queuedTurns.map((q) => (
-          <div
-            key={q.id}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "3px 6px",
-              borderRadius: 6,
-              background: "var(--bg-subtle, rgba(128,128,128,0.08))",
-            }}
-          >
-            <span
+        {queuedTurns.map((q) => {
+          const totalAttachments = q.attachments.length + (q.workspacePaths?.length ?? 0);
+          return (
+            <div
+              key={q.id}
               style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "3px 6px",
+                borderRadius: 6,
+                background: "var(--bg-subtle, rgba(128,128,128,0.08))",
               }}
             >
-              {q.prompt || `(${q.attachments.length} 個附件)`}
-            </span>
-            {onRemoveQueuedTurn && (
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: "1px 4px", minWidth: 0 }}
-                title="取消排隊"
-                aria-label="取消排隊"
-                onClick={() => onRemoveQueuedTurn(q.id)}
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
               >
-                <X size={11} />
-              </button>
-            )}
-          </div>
-        ))}
+                {q.prompt || `(${totalAttachments} 個附件)`}
+              </span>
+              {onRemoveQueuedTurn && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "1px 4px", minWidth: 0 }}
+                  title="取消排隊"
+                  aria-label="取消排隊"
+                  onClick={() => onRemoveQueuedTurn(q.id)}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          );
+        })}
       </div>
     );
   }

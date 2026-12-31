@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 from rich.cells import cell_len
 from rich.console import Console
@@ -23,13 +23,19 @@ from penna.cli.theme import current_theme
 if TYPE_CHECKING:
     from penna.cli.theme import Theme
 
+    class _TaskStatusLike(Protocol):
+        @property
+        def id(self) -> object: ...
+        @property
+        def subject(self) -> str: ...
+
 MIN_TASK_CELLS = 8
 
 
-def task_status_bits(console: Console, tasks: list) -> list[Text]:
+def task_status_bits(console: Console, tasks: Sequence[_TaskStatusLike]) -> list[Text]:
     in_progress = sorted(
         (t for t in tasks if getattr(t, "status", None) == "in_progress"),
-        key=lambda t: int(t.id) if str(getattr(t, "id", "")).isdigit() else 10**9,
+        key=lambda t: int(str(t.id)) if str(getattr(t, "id", "")).isdigit() else 10**9,
     )
     if in_progress:
         first = in_progress[0]
@@ -39,8 +45,9 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
         bit.append(safe(console, "✱"), style=f"bold {theme.info_alt}")
         bit.append(f" #{first.id}", style=theme.info)
         bit.append(f" {subj}")
-        if getattr(first, "owner", ""):
-            bit.append(f" ({first.owner})", style=theme.secondary)
+        owner = getattr(first, "owner", "")
+        if owner:
+            bit.append(f" ({owner})", style=theme.secondary)
         bits = [bit]
         if len(in_progress) > 1:
             bits.append(Text(f"+{len(in_progress) - 1} 進行中", style=theme.muted))
@@ -158,7 +165,7 @@ def _build_status_segments(
     theme: Theme,
     *,
     task_bits: list[Text] | None,
-    usage: dict,
+    usage: Mapping[str, object],
     mode: str | None,
     background: str | None,
     agents: int,
@@ -176,15 +183,23 @@ def _build_status_segments(
         segs["remote"] = Text(safe(console, str(remote).strip()), style=f"bold {theme.accent_soft}", no_wrap=True)
     segs["task"] = _status_task_seg(task_bits, theme)
 
+    raw_prompt = usage.get("prompt_tokens", 0)
+    prompt_tokens = int(raw_prompt) if isinstance(raw_prompt, (int, float)) else 0
+    raw_completion = usage.get("completion_tokens", 0)
+    completion_tokens = int(raw_completion) if isinstance(raw_completion, (int, float)) else 0
     tokens = Text(no_wrap=True)
-    tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style=theme.info)
+    tokens.append(safe(console, f"↑{fmt_k(prompt_tokens)}"), style=theme.info)
     tokens.append(" ")
-    tokens.append(safe(console, f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"), style=theme.info_alt)
+    tokens.append(safe(console, f"↓{fmt_k(completion_tokens)}"), style=theme.info_alt)
     segs["tokens"] = tokens
 
-    if (usage.get("turns", 0) or 0) > 0:
-        segs["turns"] = Text(f"{usage['turns']} 輪", style=theme.secondary, no_wrap=True)
-    if dur := fmt_s(usage.get("last_request_s")):
+    raw_turns = usage.get("turns", 0)
+    turns = int(raw_turns) if isinstance(raw_turns, (int, float)) else 0
+    if turns > 0:
+        segs["turns"] = Text(f"{turns} 輪", style=theme.secondary, no_wrap=True)
+    raw_last = usage.get("last_request_s")
+    last_request_s = float(raw_last) if isinstance(raw_last, (int, float)) else None
+    if dur := fmt_s(last_request_s):
         segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
     if keybind_hint and str(keybind_hint).strip():
         segs["keybind_hint"] = Text(safe(console, str(keybind_hint).strip()), style="dim", no_wrap=True)
@@ -246,7 +261,7 @@ def _compose_status_line(
     sep: str,
     theme: Theme,
     segs: dict[str, Text],
-    names: list[str],
+    names: Sequence[str],
     *,
     ctx_seg: Text | None,
     hint_override: Text | None,
@@ -278,7 +293,7 @@ def _fit_status_line(
     sep: str,
     theme: Theme,
     segs: dict[str, Text],
-    names: list[str],
+    names: Sequence[str],
     *,
     avail: int,
     ctx_tokens: int,
@@ -289,6 +304,7 @@ def _fit_status_line(
     compact_hint_seg: Text | None,
     compact_agents_seg: Text | None,
 ) -> Text:
+    active_names = list(names)
     show_ctx_bar = window > 0 and bar_width > 0
     show_ctx_ratio = window > 0
     compact_hint = False
@@ -305,7 +321,7 @@ def _fit_status_line(
             sep,
             theme,
             segs,
-            names,
+            active_names,
             ctx_seg=ctx_seg,
             hint_override=compact_hint_seg if compact_hint else None,
             agents_override=compact_agents_seg if compact_agents else None,
@@ -320,42 +336,42 @@ def _fit_status_line(
     for drop in p3_drops:
         if line.cell_len <= avail:
             break
-        if drop in names:
-            names.remove(drop)
+        if drop in active_names:
+            active_names.remove(drop)
             line = compose()
 
     # P2: tokens (↑in ↓out), ctx budget ratio (69.5k/131.1k)
-    if line.cell_len > avail and "tokens" in names:
-        names.remove("tokens")
+    if line.cell_len > avail and "tokens" in active_names:
+        active_names.remove("tokens")
         line = compose()
     if line.cell_len > avail and show_ctx_ratio:
         show_ctx_ratio = False
         line = compose()
 
     # P1: compact agents badge, shed whole fixed 12-cell Inline Gauge (12 -> 0), shed bg, shed agents
-    if line.cell_len > avail and "agents" in names and compact_agents_seg is not None:
+    if line.cell_len > avail and "agents" in active_names and compact_agents_seg is not None:
         compact_agents = True
         line = compose()
     if line.cell_len > avail and show_ctx_bar:
         show_ctx_bar = False
         line = compose()
-    if line.cell_len > avail and "bg" in names:
-        names.remove("bg")
+    if line.cell_len > avail and "bg" in active_names:
+        active_names.remove("bg")
         line = compose()
-    if line.cell_len > avail and "agents" in names:
-        names.remove("agents")
+    if line.cell_len > avail and "agents" in active_names:
+        active_names.remove("agents")
         line = compose()
-    if line.cell_len > avail and "artifacts" in names:
-        names.remove("artifacts")
+    if line.cell_len > avail and "artifacts" in active_names:
+        active_names.remove("artifacts")
         line = compose()
 
     # Compactify P0 mode suffix (drop parenthetical Shift+Tab hint while keeping ⏵⏵ mode)
-    if line.cell_len > avail and non_default_mode and "hint" in names:
+    if line.cell_len > avail and non_default_mode and "hint" in active_names:
         compact_hint = True
         line = compose()
 
     # Preserve all P0 segments down to narrow widths, clipping task if needed
-    if line.cell_len > avail and "task" in names:
+    if line.cell_len > avail and "task" in active_names:
         over = line.cell_len - avail
         task_len = segs["task"].cell_len
         if task_len - over >= 4:
@@ -368,7 +384,7 @@ def _fit_status_line(
     return line
 
 
-def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
+def status_line(console: Console, *, task_bits: list[Text] | None, usage: Mapping[str, object],
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
                 background: str | None = None, agents: int = 0, queued_agents: int = 0,

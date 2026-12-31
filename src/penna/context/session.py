@@ -13,31 +13,45 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar, overload
 
 from penna.context import session_layout
 from penna.context.config import user_project_dir
 from penna.context.session_controller import (
     CONTROLLER_LEASE_FILENAME,
-    ControllerAcquireResult,
-    ControllerInterface,
     ControllerLease,
     SessionControllerError,
+    SessionControllerMixin,
     acquire_controller,
     controller_lease_path,
+    ensure_lead_controller_writable,
     inspect_controller,
     is_controller_pid_alive,
+    lead_wal_path_for,
     release_controller,
-    takeover_controller,
-    verify_controller_lease,
+    verify_lead_controller,
+)
+from penna.context.session_inbox import (
+    INBOX_WAL_KINDS,
+    AgentTombstone,
+    InboxAttachment,
+    InboxBackpressureError,
+    InboxItem,
+    InboxSource,
+    InboxState,
+    SessionInboxMixin,
+    SessionInboxState,
+    TombstoneState,
+    agent_turn_lock,
+    match_steer_seqs,
 )
 from penna.context.session_layout import (
     BUNDLE_LOCK_NAME,
+    BUNDLE_TURN_LOCK_NAME,
     BUNDLE_WAL_NAME,
     DELETING_PREFIX,
     RESERVED_PROJECT_DIRS,
@@ -47,38 +61,99 @@ from penna.context.session_layout import (
     list_session_layouts,
     resolve_session_layout,
 )
+from penna.context.session_recovery import (
+    CRASHED,
+    CUT_OFF_NOTE,
+    INTERRUPTED,
+    LIFECYCLE_KINDS,
+    SESSION_LOCK_SECONDS,
+    SIDE_EFFECTS_UNKNOWN,
+    TASK_KIND_LABEL,
+    Orphan,
+    OrphanKind,
+    Recovery,
+    UnfinishedTool,
+    apply_open_call_msg,
+    format_recovery_note,
+    heal_trailing_line,
+    is_session_lock_held,
+    load_session_unlocked,
+    normalize_workspace_key,
+    read_records,
+    replay_session,
+    scan_live_work,
+    session_file_lock,
+    stream_records,
+    unanswered_tool_calls,
+)
 from penna.trace.observability import trace_for_session
+from penna.utils.async_ops import has_running_loop
 from penna.utils.attachments import ATTACHMENT_REF_TYPE, externalize_content_blocks
 from penna.utils.events import Event
-from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
 from penna.utils.private_files import PRIVATE_FILE_MODE
-from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 
 if TYPE_CHECKING:
     from penna.trace.recorder import Trace
 
-INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
-CRASHED = "Process crashed or terminated unexpectedly before tool finished."
-SIDE_EFFECTS_UNKNOWN = ("This tool can change files, so the state on disk is unknown: check the files it touches "
-                        "and git status before continuing.")
-CUT_OFF_NOTE = ("The previous request did not finish: the process crashed or was terminated before this answer "
-                "was complete.")
-DURABLE_KINDS = frozenset({"compact", "rewind", "checkpoint", "turn_cancelled", "bg_task_started", "subagent_started", "user_shell"})
-LIFECYCLE_KINDS = frozenset({"bg_task_started", "bg_task_finished", "subagent_started", "subagent_finished"})
+    _T = TypeVar("_T")
+
+    class _ToolCallDict(MutableMapping[str, object]):
+        @overload
+        def get(self, key: Literal["function"], default: None = None, /) -> dict[str, object] | None: ...
+        @overload
+        def get(self, key: str, default: None = None, /) -> object: ...
+        @overload
+        def get(self, key: str, default: _T, /) -> object | _T: ...
+        def get(self, key: str, default: object = None, /) -> object:
+            return None
+
+    class SessionMessage(MutableMapping[str, object]):
+        @overload
+        def get(self, key: Literal["tool_calls"], default: None = None, /) -> list[_ToolCallDict] | None: ...
+        @overload
+        def get(self, key: str, default: None = None, /) -> object: ...
+        @overload
+        def get(self, key: str, default: _T, /) -> object | _T: ...
+        def get(self, key: str, default: object = None, /) -> object:
+            return None
+
+    def _as_session_message(msg: Mapping[str, object]) -> SessionMessage: ...
+    def _as_session_messages(msgs: Sequence[object] | None) -> list[SessionMessage]: ...
+else:
+    def _as_session_message(msg: Mapping[str, object]) -> dict[str, object]:
+        return msg if type(msg) is dict else dict(msg)
+
+    def _as_session_messages(msgs: Sequence[object] | None) -> list[dict[str, object]]:
+        if not msgs:
+            return []
+        return msgs if type(msgs) is list else list(msgs)
+
+DURABLE_KINDS = frozenset({
+    "compact", "rewind", "checkpoint", "turn_cancelled", "bg_task_started",
+    "subagent_started", "user_shell", "inbox_enqueued", "inbox_acked",
+    "inbox_released", "inbox_cancelled", "subagent_idle", "agent_tombstone",
+    "recovery_dismissed",
+})
 PROCESS_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-OrphanKind = Literal["background subagent", "background Bash job", "background task", "subagent"]
-TASK_KIND_LABEL: dict[str, OrphanKind] = {"subagent": "background subagent", "bash": "background Bash job"}
+
+# Compatibility aliases for existing tests importing recovery helpers from penna.context.session.
+_apply_open_call_msg = apply_open_call_msg
+_format_recovery_note = format_recovery_note
+_heal_trailing_line = heal_trailing_line
+_is_session_lock_held = is_session_lock_held
+_load_session_unlocked = load_session_unlocked
+_normalize_workspace_key = normalize_workspace_key
+_read_records = read_records
+_replay_session = replay_session
+_scan_live_work = scan_live_work
+_session_file_lock = session_file_lock
+_stream_records = stream_records
+_unanswered = unanswered_tool_calls
 
 
 def is_subagent_session(path: Path) -> bool:
     return path.parent.name == SUBAGENTS_DIR_NAME or "." in path.stem
-
-
-def _normalize_workspace_key(workspace_key: str | None) -> str | None:
-    if not workspace_key:
-        return None
-    return canonicalize_remote_uri(workspace_key) if is_remote_uri(workspace_key) else workspace_key
 
 
 def sessions_dir(workdir: Path | str, *, workspace_key: str | None = None) -> Path:
@@ -86,55 +161,6 @@ def sessions_dir(workdir: Path | str, *, workspace_key: str | None = None) -> Pa
     return user_project_dir(key if key is not None else workdir)
 
 
-@dataclass(frozen=True, slots=True)
-class UnfinishedTool:
-    tool_call_id: str
-    name: str
-    stopped_by_user: bool
-    may_have_changed_files: bool
-
-
-@dataclass(frozen=True, slots=True)
-class Orphan:
-    kind: OrphanKind
-    id: str
-    name: str
-    file: Path
-    close: dict[str, Any]
-
-    def line(self) -> str:
-        changes = "; it may have changed files" if self.kind != "background Bash job" else ""
-        return f"- {self.kind} {self.id} ({self.name}){changes}"
-
-
-@dataclass(frozen=True, slots=True)
-class Recovery:
-    warnings: tuple[str, ...] = ()
-    unfinished: tuple[UnfinishedTool, ...] = ()
-    orphans: tuple[Orphan, ...] = ()
-    cut_off: bool = False
-
-    @property
-    def crashed(self) -> bool:
-        return self.cut_off or bool(self.orphans) or any(not t.stopped_by_user for t in self.unfinished)
-
-    def notices(self) -> list[str]:
-        out = list(self.warnings)
-        if self.crashed:
-            out.append("上次執行沒有正常結束（行程崩潰或被終止）。")
-        out += [f"工具 {t.name}（{t.tool_call_id}）沒有執行完，可能已經改了檔案：繼續前先檢查檔案與 git status。"
-                for t in self.unfinished if not t.stopped_by_user and t.may_have_changed_files]
-        out += [f"{o.kind} {o.id}（{o.name}）在行程結束時還在跑，結果不會回來了；下一次請求會告訴模型。"
-                for o in self.orphans]
-        return out
-
-
-_RECORD_KIND_PREFIX = '{"kind": "'
-_EVENT_RECORD_PREFIX = (_RECORD_KIND_PREFIX + 'event"').encode()
-_DONE_EVENT_MARK = b'"type": "done"'
-_LIFECYCLE_RECORD_PREFIXES = tuple((_RECORD_KIND_PREFIX + kind + '"').encode() for kind in sorted(LIFECYCLE_KINDS))
-SESSION_LOCK_SECONDS = 10.0
-_SESSION_LOCK_STATE = threading.local()
 _WARNED_IO_LOCK = threading.Lock()
 _WARNED_IO_PATHS: set[str] = set()
 
@@ -152,44 +178,6 @@ def _warn_session_io(path: Path, exc: OSError) -> None:
         pass
 
 
-@contextmanager
-def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS, *, lock_path: Path | None = None, lock_key: str | None = None) -> Iterator[None]:
-    """Cross-process lock (`session.lock` or legacy `<session_id>.lock`), re-entrant within the same thread."""
-    resolved_lock = lock_path if lock_path is not None else SessionLayout.from_wal_path(session_path).lock_path
-    held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
-    if held is None:
-        held = {}
-        _SESSION_LOCK_STATE.held = held
-    key = lock_key if lock_key is not None else os.path.normcase(os.path.abspath(str(resolved_lock)))
-    depth = held.get(key, 0)
-    if depth > 0:
-        held[key] = depth + 1
-        try:
-            yield
-        finally:
-            held[key] = depth
-        return
-    held[key] = 1
-    try:
-        with file_lock(resolved_lock, timeout_s, create_parent=True):
-            yield
-    finally:
-        if held[key] <= 1:
-            held.pop(key, None)
-        else:
-            held[key] -= 1
-
-
-def _is_session_lock_held(session_path: Path) -> bool:
-    """Return True if the calling thread already holds the cross-process lock for session_path."""
-    held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
-    if not held:
-        return False
-    lock_path = SessionLayout.from_wal_path(session_path).lock_path
-    key = os.path.normcase(os.path.abspath(str(lock_path)))
-    return held.get(key, 0) > 0
-
-
 def _norm_session_key(session_path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(session_path)))
 
@@ -200,7 +188,7 @@ _ALL_SESSIONS: weakref.WeakSet[Session] = weakref.WeakSet()
 def _flush_live_sessions_for(session_path: Path, timeout: float = 5.0) -> None:
     target = _norm_session_key(session_path)
     for sess in list(_ALL_SESSIONS):
-        if _norm_session_key(sess.path) == target and not _is_session_lock_held(sess.path):
+        if _norm_session_key(sess.path) == target and not _is_session_lock_held(sess.path, lock_key=sess._lock_key):
             sess.flush(timeout=timeout)
 
 
@@ -268,10 +256,11 @@ atexit.register(_flush_all_sessions)
 
 @contextmanager
 def session_turn_lock(session_path: Path, timeout_s: float = 120.0) -> Iterator[None]:
-    """Serialize headless --continue/--resume turns across processes sharing one session file."""
+    """Serialize turns across processes on turn.lock without holding the short WAL session.lock."""
     _flush_live_sessions_for(session_path)
+    turn_lock = SessionLayout.from_wal_path(session_path).turn_lock_path
     try:
-        cm = _session_file_lock(session_path, timeout_s=timeout_s)
+        cm = _session_file_lock(session_path, timeout_s=timeout_s, lock_path=turn_lock)
         cm.__enter__()
     except OSError:
         yield
@@ -280,96 +269,6 @@ def session_turn_lock(session_path: Path, timeout_s: float = 120.0) -> Iterator[
         yield
     finally:
         cm.__exit__(None, None, None)
-
-
-def _heal_trailing_line(path: Path, warnings: list[str]) -> int | None:
-    """If the JSONL file ends with an incomplete line (no trailing LF), truncate or return the valid byte limit."""
-    with path.open("rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        if size == 0:
-            return 0
-        f.seek(size - 1)
-        if f.read(1) == b"\n":
-            return None
-        # Scan backwards in 4 KiB chunks to locate the last newline without loading the whole file.
-        chunk_size = 4096
-        pos = size
-        keep = 0
-        while pos > 0:
-            read_start = max(0, pos - chunk_size)
-            f.seek(read_start)
-            buf = f.read(pos - read_start)
-            idx = buf.rfind(b"\n")
-            if idx != -1:
-                keep = read_start + idx + 1
-                break
-            pos = read_start
-    try:
-        with path.open("r+b") as f:
-            f.truncate(keep)
-        warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{size - keep} bytes），已截掉。")
-    except OSError as exc:
-        detail = exc.strerror or type(exc).__name__
-        warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（無法寫回截斷：{detail}），已略過。")
-    return keep
-
-
-def _stream_records(path: Path, warnings: list[str],
-                    only_prefixes: tuple[bytes, ...] | None) -> Iterator[dict[str, Any]]:
-    def _iter_open(f: Iterator[bytes], keep: int | None) -> Iterator[dict[str, object]]:
-        name = path.name
-        bytes_read = 0
-        for n, line in enumerate(f, 1):
-            if keep is not None:
-                if bytes_read >= keep:
-                    break
-                if bytes_read + len(line) > keep:
-                    line = line[: keep - bytes_read]
-                bytes_read += len(line)
-            if not line.strip() or _is_unneeded(line, only_prefixes):
-                continue
-            try:
-                rec = loads_untrusted(line.decode("utf-8", errors="replace"))
-            except ValueError:
-                warnings.append(f"{name} 第 {n} 行不是完整的紀錄，已略過。")
-                continue
-            if isinstance(rec, dict):
-                yield rec
-
-    with path.open("rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        if size == 0:
-            return
-        f.seek(size - 1)
-        if f.read(1) == b"\n":
-            f.seek(0)
-            yield from _iter_open(f, None)
-            return
-    keep = _heal_trailing_line(path, warnings)
-    if keep == 0:
-        return
-    with path.open("rb") as f:
-        yield from _iter_open(f, keep)
-
-
-def _read_records(path: Path, warnings: list[str],
-                  only_prefixes: tuple[bytes, ...] | None = None) -> Iterator[dict[str, Any]]:
-    try:
-        with _session_file_lock(path):
-            yield from _stream_records(path, warnings, only_prefixes)
-    except OSError:
-        yield from _stream_records(path, warnings, only_prefixes)
-
-
-def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
-    if only_prefixes is not None:
-        return not line.startswith(only_prefixes)
-    return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
-
-
-from penna.utils.async_ops import has_running_loop
 
 
 def _fsync_path(path: Path) -> None:
@@ -400,11 +299,11 @@ def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *, fsync: b
                 os.fsync(f.fileno())
 
 
-def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True, lock_held: bool = False) -> None:
+def _append_record_raw(path: Path, rec: dict[str, object], *, fsync: bool = True, lock_held: bool = False) -> None:
     _append_batch_raw(path, (rec,), fsync=fsync, lock_held=lock_held)
 
 
-def _append_record(path: Path, rec: dict[str, Any]) -> bool:
+def _append_record(path: Path, rec: dict[str, object]) -> bool:
     try:
         _append_record_raw(path, rec)
         return True
@@ -457,10 +356,10 @@ def _sanitize_tool_call(tc: object) -> object:
     return {**tc, "function": {**fn, "arguments": clean}}
 
 
-def _sanitize_message(m: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in m.items() if not k.startswith("_")}
-    if out.get("role") == "assistant" and isinstance(out.get("tool_calls"), list):
-        calls = out["tool_calls"]
+def _sanitize_message(m: Mapping[str, object]) -> dict[str, object]:
+    out: dict[str, object] = {k: v for k, v in m.items() if not k.startswith("_")}
+    calls = out.get("tool_calls")
+    if out.get("role") == "assistant" and isinstance(calls, list):
         sanitized = [_sanitize_tool_call(tc) for tc in calls]
         if any(new is not old for new, old in zip(sanitized, calls)):
             out["tool_calls"] = sanitized
@@ -471,14 +370,15 @@ _SYNTHETIC_USER_BLOCK_RX = re.compile(
     r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
     r"memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
     r"user-shell-command|stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
-    r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
+    r"repetition-warning|convergence-mode|task-reminder|"
+    r"subagent-question|barrier-resolved|subagent-escalation|lead-message)\b[^>]*>.*?</\1>",
     re.S,
 )
 _STEERING_BLOCK_RX = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.S)
 _RECOVERY_HEADER_END = "<end-of-recovery-header/>"
 
 
-def _extract_user_text(message: dict[str, Any]) -> str:
+def _extract_user_text(message: Mapping[str, object]) -> str:
     if message.get("role") != "user":
         return ""
     content = message.get("content")
@@ -510,42 +410,6 @@ def _extract_user_text(message: dict[str, Any]) -> str:
     return cleaned
 
 
-def _apply_open_call_msg(
-    msg: Mapping[str, object],
-    open_calls: list[tuple[str, str] | None],
-    by_id: dict[str, list[int]],
-) -> None:
-    role = msg.get("role")
-    if role == "assistant":
-        tcs = msg.get("tool_calls")
-        if isinstance(tcs, (list, tuple)):
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    continue
-                tc_id = str(tc["id"])
-                fn = tc.get("function")
-                name = str(fn.get("name") or "") if isinstance(fn, dict) else ""
-                idx = len(open_calls)
-                open_calls.append((tc_id, name))
-                stack = by_id.get(tc_id)
-                if stack is None:
-                    by_id[tc_id] = [idx]
-                else:
-                    stack.append(idx)
-    elif role == "tool" and "tool_call_id" in msg:
-        stack = by_id.get(str(msg["tool_call_id"]))
-        if stack:
-            open_calls[stack.pop()] = None
-
-
-def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    open_calls: list[tuple[str, str] | None] = []
-    by_id: dict[str, list[int]] = {}
-    for m in messages:
-        _apply_open_call_msg(m, open_calls, by_id)
-    return [c for c in open_calls if c is not None]
-
-
 def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key: str | None = None) -> Path:
     root = sessions_dir(workdir, workspace_key=workspace_key)
     layout = resolve_session_layout(root, session_id)
@@ -557,79 +421,12 @@ def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key
     return layout.wal_path
 
 
-def _replay_session(cls: type["Session"], path: Path, warnings: list[str]) -> "Session":
-    s = cls(path)
-    s._folder_made = path.parent
-    for rec in _read_records(path, warnings):
-        s._apply(rec)
-    return s
-
-
-def _scan_live_work(cls: type["Session"], path: Path, warnings: list[str]) -> list[Orphan]:
-    s = cls(path)
-    try:
-        for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
-            s._apply(rec)
-    except OSError as exc:
-        warnings.append(f"{path.name}：無法讀取子工作紀錄（{exc.strerror or type(exc).__name__}），已略過。")
-        return []
-    return s._orphans()
-
-
-def _load_session_unlocked(
-    cls: type["Session"],
-    workdir: Path,
-    path: Path,
-    traces_root: Path | None,
-    warnings: list[str],
-    *,
-    read_only: bool = False,
-    trace_enabled: bool = False,
-    sandbox_status: dict[str, Any] | None = None,
-    workspace_key: str | None = None,
-) -> "Session":
-    s = _replay_session(cls, path, warnings)
-    s.workdir = Path(workdir)
-    s.workspace_key = _normalize_workspace_key(workspace_key)
-    s.sandbox_status = sandbox_status
-    if traces_root is not None:
-        s.traces_root = traces_root
-    if read_only:
-        s.persist = False
-    if trace_enabled and s.persist:
-        s.enable_trace()
-    unfinished = s.repair()
-    cut_off = s._request_unfinished and bool(s.messages)
-    if cut_off:
-        last = s.messages[-1]
-        if last.get("role") != "assistant" or last.get("tool_calls"):
-            s.append({"role": "assistant", "content": CUT_OFF_NOTE})
-        s.log("request_lost")
-    orphans = s._orphans()
-    if s.layout.is_bundle:
-        if s.layout.subagents_dir.is_dir():
-            for child in sorted(s.layout.subagents_dir.glob("*.jsonl")):
-                orphans += _scan_live_work(cls, child, warnings)
-    else:
-        for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
-            orphans += _scan_live_work(cls, child, warnings)
-    s._unreported = orphans
-    s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
-    return s
-
-
-def _format_recovery_note(orphans: list[Orphan]) -> str:
-    lines = "\n".join(o.line() for o in orphans)
-    return ("<session-recovered>\nThe previous run of this conversation ended unexpectedly (the process crashed "
-            "or was terminated). These were still running then; their results will never be delivered. "
-            f"Start them again if they are still needed.\n{lines}\n</session-recovered>")
-
-
-class Session:
-    def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
+class Session(SessionControllerMixin, SessionInboxMixin):
+    def __init__(self, path: Path, messages: list[dict[str, object]] | None = None, persist: bool = True,
                  workdir: Path | None = None, traces_root: Path | None = None,
-                 trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
-                 *, workspace_key: str | None = None, layout: SessionLayout | None = None):
+                 trace_enabled: bool = False, sandbox_status: dict[str, object] | None = None,
+                 *, workspace_key: str | None = None, layout: SessionLayout | None = None,
+                 lead_wal_path: Path | None = None, lead_controller_lease_id: str = ""):
         self.layout: SessionLayout = layout if layout is not None else SessionLayout.from_wal_path(
             path,
             traces_root=traces_root,
@@ -639,18 +436,20 @@ class Session:
         self.workdir = workdir
         self.workspace_key: str | None = _normalize_workspace_key(workspace_key)
         self.traces_root = self.layout.traces_root
-        self.messages: list[dict[str, Any]] = messages or []
+        self.messages: list[SessionMessage] = _as_session_messages(messages)
         self.persist = persist
         self.trace_enabled: bool = bool(trace_enabled)
-        self.sandbox_status: dict[str, Any] | None = sandbox_status
+        self.sandbox_status: dict[str, object] | None = sandbox_status
         self._trace: Trace | None = None
         if self.persist and self.trace_enabled:
             self._trace = trace_for_session(self)
         self.recovery = Recovery()
         self._read_only: dict[str, bool] = {}
         self._cancelled: set[str] = set()
-        self._checkpoints: list[dict[str, Any]] = []
+        self._checkpoints: list[dict[str, object]] = []
         self._live: dict[tuple[str, str], Orphan] = {}
+        self._bg_start_counts: dict[str, int] = {}
+        self._bg_agent_names: dict[str, str] = {}
         self._request_unfinished = False
         self._unreported: list[Orphan] = []
         self._pending_user_shell: list[str] = []
@@ -659,7 +458,7 @@ class Session:
         self._lock_key: str = os.path.normcase(os.path.abspath(str(self._lock_path)))
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
-        self._pending_disk: list[dict[str, Any]] = []
+        self._pending_disk: list[dict[str, object]] = []
         self._open_calls: list[tuple[str, str] | None] = []
         self._open_by_id: dict[str, list[int]] = {}
         self._open_calls_msg_len: int = len(self.messages)
@@ -692,61 +491,13 @@ class Session:
         self.controller_read_only: bool = False
         self.controller_holder: ControllerLease | None = None
         self._read_only_for_controller: bool = False
+        self.lead_wal_path: Path | None = lead_wal_path
+        self.lead_controller_lease_id: str = lead_controller_lease_id
+        self._controller_displaced: bool = False
+        self._inbox: SessionInboxState = SessionInboxState()
+        self._inbox_lock = threading.RLock()
+        self._ephemeral_inbox_blobs: dict[str, tuple[str, str, bytes]] = {}
         _ALL_SESSIONS.add(self)
-
-    def acquire_controller(self, interface: ControllerInterface) -> ControllerAcquireResult:
-        """Acquire or renew the Session Controller Lock for this session."""
-        res = acquire_controller(self.layout, interface)
-        if res.acquired:
-            self.controller_lease = res.lease
-            self.controller_holder = res.lease
-            self.controller_read_only = False
-            if self._read_only_for_controller:
-                self._read_only_for_controller = False
-                self.persist = True
-                self.reload_from_disk()
-        else:
-            self.controller_lease = None
-            self.controller_holder = res.holder
-            self.controller_read_only = True
-            self._read_only_for_controller = True
-            self.persist = False
-        return res
-
-    def takeover_controller(self, interface: ControllerInterface) -> ControllerLease:
-        """Explicitly take over write control, bump epoch, and reload latest WAL from disk."""
-        lease = takeover_controller(self.layout, interface)
-        self.controller_lease = lease
-        self.controller_holder = lease
-        self.controller_read_only = False
-        if self._read_only_for_controller:
-            self._read_only_for_controller = False
-            self.persist = True
-        self.reload_from_disk()
-        return lease
-
-    def verify_controller(self) -> tuple[bool, ControllerLease | None]:
-        """Verify this handle still owns the live controller lease; flip read-only if displaced."""
-        if self.controller_lease is None:
-            holder = inspect_controller(self.layout)
-            self.controller_holder = holder
-            return False, holder
-        valid, holder = verify_controller_lease(self.layout, self.controller_lease.lease_id)
-        if not valid:
-            self.controller_lease = None
-            self.controller_holder = holder
-            self.controller_read_only = True
-            self._read_only_for_controller = True
-            self.persist = False
-        return valid, holder
-
-    def release_controller(self) -> bool:
-        """Release this handle's controller lease if currently owned."""
-        lease = self.controller_lease
-        if lease is None:
-            return False
-        self.controller_lease = None
-        return release_controller(self.layout, lease.lease_id)
 
     @property
     def branch_cuts(self) -> tuple[tuple[int, int], ...]:
@@ -754,7 +505,7 @@ class Session:
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None,
-               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+               trace_enabled: bool = False, sandbox_status: dict[str, object] | None = None,
                *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -786,16 +537,38 @@ class Session:
             fresh = _replay_session(Session, self.path, warnings)
         except OSError:
             return
-        self.messages = fresh.messages
-        self._sanitized_messages = fresh._sanitized_messages
-        self._sanitized_src = fresh._sanitized_src
-        self._sanitized_list_ref = fresh._sanitized_list_ref
-        self.prefix_epoch += 1
+        messages_changed = (
+            len(fresh.messages) != len(self.messages)
+            or any(old_msg != new_msg for old_msg, new_msg in zip(self.messages, fresh.messages))
+        )
+        if messages_changed:
+            self.messages = fresh.messages
+            self._sanitized_messages = fresh._sanitized_messages
+            self._sanitized_src = fresh._sanitized_src
+            self._sanitized_list_ref = fresh._sanitized_list_ref
+            self.prefix_epoch += 1
         self._read_only = fresh._read_only
         self._cancelled = fresh._cancelled
         self._checkpoints = fresh._checkpoints
         self._live = fresh._live
+        self._bg_start_counts = fresh._bg_start_counts
+        self._bg_agent_names = fresh._bg_agent_names
         self._request_unfinished = fresh._request_unfinished
+        self._pending_user_shell = list(fresh._pending_user_shell)
+        with self._inbox_lock:
+            prev_recovered = set(self._inbox._recovered_seqs)
+            prev_claimed = set(self._inbox._claimed_seqs)
+            reloaded = fresh._inbox.clone()
+            to_quarantine: set[int] = {
+                seq for seq in prev_recovered
+                if (item := reloaded.items.get(seq)) is not None and item.state in ("pending", "claimed")
+            }
+            for seq in reloaded._claimed_seqs:
+                if seq not in prev_claimed:
+                    to_quarantine.add(seq)
+            if to_quarantine:
+                reloaded.quarantine_seqs(to_quarantine)
+            self._inbox = reloaded
         self.rewind_epoch = fresh.rewind_epoch
         self._branch_cuts = fresh._branch_cuts
         self._open_calls = fresh._open_calls
@@ -806,7 +579,7 @@ class Session:
 
     @classmethod
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
-             trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+             trace_enabled: bool = False, sandbox_status: dict[str, object] | None = None,
              *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
         path = _resolve_session_path(workdir, session_id, workspace_key=key)
@@ -854,7 +627,7 @@ class Session:
 
     @classmethod
     def latest(cls, workdir: Path, traces_root: Path | None = None,
-               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+               trace_enabled: bool = False, sandbox_status: dict[str, object] | None = None,
                *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
         root = sessions_dir(workdir, workspace_key=key)
@@ -883,7 +656,7 @@ class Session:
 
     def _apply_rewind(self, rec: dict[str, object]) -> None:
         raw_msgs = rec.get("messages")
-        new_messages = list(raw_msgs) if isinstance(raw_msgs, list) else []
+        new_messages = _as_session_messages(raw_msgs) if isinstance(raw_msgs, list) else []
         raw_cut = rec.get("cut_at")
         cut_at = raw_cut if isinstance(raw_cut, int) and not isinstance(raw_cut, bool) else len(new_messages)
         raw_epoch = rec.get("epoch")
@@ -902,6 +675,8 @@ class Session:
         self._rebuild_open_calls()
         self._request_unfinished = False
         self._pending_user_shell.clear()
+        with self._inbox_lock:
+            self._inbox.apply_record("rewind", rec)
 
     def _apply_clear_outputs(self, rec: dict[str, object]) -> None:
         raw_updates = rec.get("updates")
@@ -916,7 +691,7 @@ class Session:
             if (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(self.messages)
                     and isinstance(content, str) and self.messages[idx].get("role") == "tool"
                     and str(self.messages[idx].get("tool_call_id") or "") == cid):
-                updated = {**self.messages[idx], "content": content}
+                updated = _as_session_message({**self.messages[idx], "content": content})
                 self.messages[idx] = updated
                 if idx < len(san):
                     san[idx] = _sanitize_message(updated)
@@ -940,7 +715,7 @@ class Session:
                 merged_content = [*content, {"type": "text", "text": text}]
             else:
                 merged_content = f"{content}\n\n{text}" if content else text
-            merged = {**last, "content": merged_content}
+            merged = _as_session_message({**last, "content": merged_content})
             idx = len(self.messages) - 1
             self.messages[idx] = merged
             if idx < len(self._sanitized_messages):
@@ -951,7 +726,7 @@ class Session:
             if self._open_calls_msg_len != len(self.messages):
                 self._rebuild_open_calls()
         else:
-            self.messages.append({"role": "user", "content": text})
+            self.messages.append(_as_session_message({"role": "user", "content": text}))
             if self._open_calls_msg_len == len(self.messages) - 1:
                 self._open_calls_msg_len += 1
             else:
@@ -985,8 +760,11 @@ class Session:
             self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
         elif kind in LIFECYCLE_KINDS:
             self._apply_lifecycle(str(kind), rec)
+        elif kind in INBOX_WAL_KINDS:
+            with self._inbox_lock:
+                self._inbox.apply_record(str(kind), rec)
 
-    def _track_message_calls(self, msg: dict[str, object]) -> None:
+    def _track_message_calls(self, msg: Mapping[str, object]) -> None:
         if self._open_calls_msg_len != len(self.messages) - 1:
             self._rebuild_open_calls()
             return
@@ -1002,17 +780,19 @@ class Session:
         self._open_by_id = by_id
         self._open_calls_msg_len = len(self.messages)
 
-    def _apply(self, rec: dict[str, Any]) -> None:
+    def _apply(self, rec: dict[str, object]) -> None:
         kind = rec.get("kind")
-        if kind == "message" and isinstance(rec.get("message"), dict):
-            msg = rec["message"]
+        raw_msg = rec.get("message")
+        if kind == "message" and isinstance(raw_msg, dict):
+            msg = _as_session_message(raw_msg)
             self.messages.append(msg)
             self._track_message_calls(msg)
             self._request_unfinished = True
             if msg.get("role") == "tool":
                 self._forget_call(str(msg.get("tool_call_id")))
         elif kind == "compact":
-            new_messages = list(rec.get("messages") or [])
+            raw_msgs = rec.get("messages")
+            new_messages = _as_session_messages(raw_msgs) if isinstance(raw_msgs, list) else []
             self._sync_prefix_replace(new_messages)
             self.messages = new_messages
             self._rebuild_open_calls()
@@ -1027,10 +807,14 @@ class Session:
         self._read_only.pop(tool_call_id, None)
         self._cancelled.discard(tool_call_id)
 
-    def _apply_lifecycle(self, kind: str, rec: dict[str, Any]) -> None:
+    def _apply_lifecycle(self, kind: str, rec: dict[str, object]) -> None:
         proc = str(rec.get("proc") or "")
         if kind == "bg_task_started":
             tid = str(rec.get("task_id") or "")
+            self._bg_start_counts[tid] = self._bg_start_counts.get(tid, 0) + 1
+            raw_agent_name = rec.get("agent_name")
+            if isinstance(raw_agent_name, str) and raw_agent_name.strip():
+                self._bg_agent_names[tid] = raw_agent_name.strip()
             self._live[(proc, tid)] = Orphan(TASK_KIND_LABEL.get(str(rec.get("task_kind")), "background task"), tid,
                                              str(rec.get("name") or ""), self.path,
                                              {"kind": "bg_task_finished", "proc": proc, "task_id": tid, "state": "lost"})
@@ -1046,11 +830,42 @@ class Session:
                     {"kind": "subagent_finished", "proc": proc, "name": name, "stop_reason": "lost"})
         elif kind == "subagent_finished":
             self._live.pop((proc, "agent:" + str(rec.get("name") or "")), None)
+        elif kind == "subagent_idle":
+            tid = str(rec.get("task_id") or "")
+            if tid:
+                self._live.pop((proc, tid), None)
+            self._live.pop((proc, "agent:" + str(rec.get("name") or "")), None)
+            with self._inbox_lock:
+                self._inbox.apply_record(kind, rec)
+        elif kind == "recovery_dismissed":
+            if proc:
+                for key in [k for k in self._live if k[0] != proc]:
+                    self._live.pop(key, None)
+            else:
+                self._live.clear()
+            live_tids = {tid for _, tid in self._live}
+            for tid in [k for k in self._bg_start_counts if k not in live_tids]:
+                self._bg_start_counts.pop(tid, None)
+            for tid in [k for k in self._bg_agent_names if k not in live_tids]:
+                self._bg_agent_names.pop(tid, None)
+            self._request_unfinished = False
 
     def _orphans(self) -> list[Orphan]:
         return [o for (proc, _), o in self._live.items() if proc != PROCESS_ID]
 
-    def checkpoint_records(self) -> list[dict[str, Any]]:
+    def _has_dismissible_recovery(self) -> bool:
+        return self.recovery.has_notices or bool(self._unreported) or bool(self._orphans())
+
+    def _clear_recovery_state(self, *, reason: str) -> None:
+        orphans = list(self._unreported)
+        self.log("recovery_dismissed", reason=reason)
+        self._unreported = []
+        for orphan in orphans:
+            if orphan.file != self.path and self.persist:
+                _append_record(orphan.file, orphan.close)
+        self.recovery = Recovery()
+
+    def checkpoint_records(self) -> list[dict[str, object]]:
         return list(self._checkpoints)
 
     def _disable_persistence(self, exc: OSError, *, io_locked: bool = False) -> None:
@@ -1091,7 +906,7 @@ class Session:
                 self._wal_writing = True
             try:
                 if self.persist:
-                    with _session_file_lock(self.path):
+                    with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key):
                         with self._io_lock:
                             self._write_batch_locked(batch)
             except OSError as exc:
@@ -1105,6 +920,8 @@ class Session:
     def _write_batch_locked(self, batch: Sequence[dict[str, object]], *, force_sync: bool = False) -> bool:
         if not batch:
             return True
+        if not self.check_lead_controller():
+            return False
         folder = self.path.parent
         defer_fsync = (not force_sync) and has_running_loop()
         try:
@@ -1112,10 +929,10 @@ class Session:
                 folder.mkdir(parents=True, exist_ok=True)
                 self._folder_made = folder
             try:
-                _append_batch_raw(self.path, batch, fsync=not defer_fsync)
+                _append_batch_raw(self.path, batch, fsync=not defer_fsync, lock_held=True)
             except FileNotFoundError:
                 folder.mkdir(parents=True, exist_ok=True)
-                _append_batch_raw(self.path, batch, fsync=not defer_fsync)
+                _append_batch_raw(self.path, batch, fsync=not defer_fsync, lock_held=True)
             if defer_fsync and any(rec.get("kind") in DURABLE_KINDS for rec in batch):
                 self._schedule_bg_fsync()
             return True
@@ -1125,7 +942,7 @@ class Session:
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait for any queued background WAL writes to complete within timeout seconds."""
-        if _is_session_lock_held(self.path):
+        if _is_session_lock_held(self.path, lock_key=self._lock_key):
             with self._wal_cond:
                 batch = list(self._wal_queue)
                 self._wal_queue.clear()
@@ -1187,7 +1004,7 @@ class Session:
             self.persist
             and self._folder_made is not None
             and has_running_loop()
-            and not _is_session_lock_held(self.path)
+            and not _is_session_lock_held(self.path, lock_key=self._lock_key)
         ):
             enqueued = False
             with self._io_lock:
@@ -1251,24 +1068,8 @@ class Session:
                     break
                 self._fsync_cond.wait(timeout=rem)
 
-    def _write_record_locked(self, rec: dict[str, Any], *, force_sync: bool = False) -> bool:
-        folder = self.path.parent
-        defer_fsync = (not force_sync) and has_running_loop()
-        try:
-            if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
-                folder.mkdir(parents=True, exist_ok=True)
-                self._folder_made = folder
-            try:
-                _append_record_raw(self.path, rec, fsync=not defer_fsync, lock_held=True)
-            except FileNotFoundError:
-                folder.mkdir(parents=True, exist_ok=True)
-                _append_record_raw(self.path, rec, fsync=not defer_fsync, lock_held=True)
-            if defer_fsync and rec.get("kind") in DURABLE_KINDS:
-                self._schedule_bg_fsync()
-            return True
-        except OSError as exc:
-            self._disable_persistence(exc, io_locked=True)
-            return False
+    def _write_record_locked(self, rec: dict[str, object], *, force_sync: bool = False) -> bool:
+        return self._write_batch_locked((rec,), force_sync=force_sync)
 
     def _flush_pending_locked(self, *, force_sync: bool = False) -> None:
         drained = 0
@@ -1292,11 +1093,15 @@ class Session:
             self._disable_persistence(exc)
         self._wait_bg_fsync(timeout=5.0)
 
-    def _commit(self, rec: dict[str, Any]) -> None:
+    def _commit(self, rec: dict[str, object]) -> None:
         if self.persist:
+            if not self.check_lead_controller():
+                return
             self.flush(timeout=5.0)
             try:
                 with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key), self._io_lock:
+                    if not self.check_lead_controller():
+                        return
                     self._flush_pending_locked()
                     if self.persist:
                         self._write_record_locked(rec)
@@ -1304,8 +1109,8 @@ class Session:
                 self._disable_persistence(exc)
         self._apply(rec)
 
-    def log(self, kind: str, *, defer_disk: bool = False, **fields: Any) -> None:
-        rec: dict[str, Any] = {"kind": kind, **fields}
+    def log(self, kind: str, *, defer_disk: bool = False, **fields: object) -> None:
+        rec: dict[str, object] = {"kind": kind, **fields}
         if kind in LIFECYCLE_KINDS:
             rec["proc"] = PROCESS_ID
         if not defer_disk:
@@ -1333,9 +1138,13 @@ class Session:
             return None
         return {**message, "content": externalized}
 
-    def append(self, message: dict[str, Any]) -> None:
+    def append(self, message: Mapping[str, object]) -> None:
+        if self.lead_wal_path is not None:
+            self.ensure_lead_controller_writable()
         ext = self._externalize_message(message) if self.persist else None
-        msg: dict[str, object] = ext if ext is not None else message
+        msg: dict[str, object] = (
+            ext if ext is not None else (message if isinstance(message, dict) else dict(message))
+        )
         self._enqueue_or_commit({"kind": "message", "message": msg})
 
     def append_user_note(self, text: str) -> None:
@@ -1344,16 +1153,16 @@ class Session:
             return
         self._enqueue_or_commit({"kind": "append_user_note", "text": text})
 
-    def replace(self, messages: list[dict[str, Any]], *, defer_disk: bool = False) -> None:
+    def replace(self, messages: Sequence[Mapping[str, object]], *, defer_disk: bool = False) -> None:
         prepared: list[dict[str, object]]
         if self.persist:
             prepared = []
             for m in messages:
                 ext = self._externalize_message(m)
-                prepared.append(ext if ext is not None else m)
+                prepared.append(ext if ext is not None else (m if isinstance(m, dict) else dict(m)))
         else:
-            prepared = list(messages)
-        rec: dict[str, Any] = {"kind": "compact", "messages": prepared}
+            prepared = [m if isinstance(m, dict) else dict(m) for m in messages]
+        rec: dict[str, object] = {"kind": "compact", "messages": prepared}
         if not defer_disk:
             self._commit(rec)
             return
@@ -1391,13 +1200,28 @@ class Session:
         回傳該位置的原始使用者輸入（供回填輸入框），若無則回空字串。"""
         if isinstance(msg_index, bool) or not isinstance(msg_index, int) or not (0 <= msg_index <= len(self.messages)):
             raise ValueError(f"invalid rewind index {msg_index} (valid: 0..{len(self.messages)})")
+        with self._inbox_lock:
+            has_active_inbox = bool(
+                self._inbox._pending_seqs or self._inbox._claimed_seqs or self._inbox._recovered_seqs
+            )
+        if (
+            msg_index == len(self.messages)
+            and not has_active_inbox
+            and not self._pending_user_shell
+            and not _unanswered(self.messages)
+        ):
+            return ""
         prompt = ""
         if msg_index < len(self.messages) and self.messages[msg_index].get("role") == "user":
             prompt = _extract_user_text(self.messages[msg_index])
         kept = list(self.messages[:msg_index])
         new_epoch = self.rewind_epoch + 1
         rewound = False
-        lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        lock_ctx = (
+            _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key)
+            if self.persist
+            else nullcontext()
+        )
         if self.persist:
             self.flush(timeout=5.0)
         try:
@@ -1416,9 +1240,12 @@ class Session:
                 self._apply({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index, "epoch": new_epoch})
         return prompt
 
-    def clear_outputs(self, updates: list[dict[str, Any]]) -> None:
+    def clear_outputs(self, updates: Sequence[Mapping[str, object]]) -> None:
         if updates:
-            self._commit({"kind": "clear_outputs", "updates": list(updates)})
+            self._commit({
+                "kind": "clear_outputs",
+                "updates": [u if isinstance(u, dict) else dict(u) for u in updates],
+            })
 
     @property
     def trace(self) -> Trace | None:
@@ -1452,7 +1279,7 @@ class Session:
             if trace and self.trace is not None:
                 self.trace.event(event)
 
-    def model_messages(self) -> list[dict[str, Any]]:
+    def model_messages(self) -> list[dict[str, object]]:
         msgs = self.messages
         san = self._sanitized_messages
         if msgs is not self._sanitized_list_ref:
@@ -1482,7 +1309,11 @@ class Session:
         unanswered = _unanswered(self.messages)
         if not unanswered:
             return out
-        lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        lock_ctx = (
+            _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key)
+            if self.persist
+            else nullcontext()
+        )
         if self.persist:
             self.flush(timeout=5.0)
         try:
@@ -1516,39 +1347,16 @@ class Session:
 
 
 __all__ = [
-    "BUNDLE_LOCK_NAME",
-    "BUNDLE_WAL_NAME",
-    "CONTROLLER_LEASE_FILENAME",
-    "CRASHED",
-    "CUT_OFF_NOTE",
-    "DELETING_PREFIX",
-    "DURABLE_KINDS",
-    "INTERRUPTED",
-    "LIFECYCLE_KINDS",
-    "PROCESS_ID",
-    "RESERVED_PROJECT_DIRS",
-    "SESSION_LOCK_SECONDS",
-    "SIDE_EFFECTS_UNKNOWN",
-    "TASK_KIND_LABEL",
-    "ControllerLease",
-    "Orphan",
-    "OrphanKind",
-    "Recovery",
-    "Session",
-    "SessionControllerError",
-    "SessionLayout",
-    "UnfinishedTool",
-    "acquire_controller",
-    "controller_lease_path",
-    "delete_session_data",
-    "inspect_controller",
-    "is_controller_pid_alive",
-    "is_subagent_session",
-    "is_valid_session_id",
-    "list_session_layouts",
-    "release_controller",
-    "resolve_session_layout",
-    "safe_tool_arguments",
-    "session_turn_lock",
-    "sessions_dir",
+    "BUNDLE_LOCK_NAME", "BUNDLE_TURN_LOCK_NAME", "BUNDLE_WAL_NAME", "CONTROLLER_LEASE_FILENAME",
+    "CRASHED", "CUT_OFF_NOTE", "DELETING_PREFIX", "DURABLE_KINDS", "INBOX_WAL_KINDS", "INTERRUPTED",
+    "LIFECYCLE_KINDS", "PROCESS_ID", "RESERVED_PROJECT_DIRS", "SESSION_LOCK_SECONDS",
+    "SIDE_EFFECTS_UNKNOWN", "TASK_KIND_LABEL", "AgentTombstone", "ControllerLease",
+    "InboxAttachment", "InboxBackpressureError", "InboxItem", "InboxSource", "InboxState",
+    "Orphan", "OrphanKind", "Recovery", "Session", "SessionControllerError", "SessionInboxState",
+    "SessionLayout", "TombstoneState", "UnfinishedTool", "acquire_controller", "agent_turn_lock",
+    "controller_lease_path", "delete_session_data", "ensure_lead_controller_writable",
+    "inspect_controller", "is_controller_pid_alive", "is_subagent_session", "is_valid_session_id",
+    "lead_wal_path_for", "list_session_layouts", "match_steer_seqs", "release_controller",
+    "resolve_session_layout", "safe_tool_arguments", "session_turn_lock", "sessions_dir",
+    "verify_lead_controller",
 ]

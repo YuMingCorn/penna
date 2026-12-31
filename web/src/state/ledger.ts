@@ -63,6 +63,8 @@ export interface SessionLedgerEntry {
   subagents: SubagentRow[];
   memoryActivities: MemoryActivityItem[];
   queuedTurns: QueuedTurn[];
+  recoveryNotices: string[];
+  recoveredInbox: QueuedTurn[];
   tasks: SessionTaskInfo[];
   artifacts: ArtifactSummary[];
   /** Live streaming assistant text/thinking buffer before turn completes. */
@@ -108,6 +110,8 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     subagents: [],
     memoryActivities: [],
     queuedTurns: [],
+    recoveryNotices: [],
+    recoveredInbox: [],
     tasks: [],
     artifacts: [],
     streamText: "",
@@ -246,6 +250,8 @@ export function reconcileSessionSnapshot(
     subagents: SubagentRow[];
     memoryActivities?: MemoryActivityItem[];
     queuedTurns?: QueuedTurn[];
+    recoveryNotices?: string[];
+    recoveredInbox?: QueuedTurn[];
     artifacts?: ArtifactSummary[];
     pendingArtifactReviews?: number;
   },
@@ -296,6 +302,8 @@ export function reconcileSessionSnapshot(
     subagents: incoming.subagents,
     memoryActivities: incoming.memoryActivities ?? base.memoryActivities,
     queuedTurns: incoming.queuedTurns ?? base.queuedTurns,
+    recoveryNotices: incoming.recoveryNotices ?? base.recoveryNotices,
+    recoveredInbox: incoming.recoveredInbox ?? base.recoveredInbox,
     artifacts: incoming.artifacts ?? base.artifacts,
     streamText: incoming.running ? base.streamText : "",
     streamThinking: incoming.running ? base.streamThinking : "",

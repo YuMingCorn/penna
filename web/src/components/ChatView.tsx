@@ -19,6 +19,7 @@ import { ApprovalBar } from "./chat/ApprovalBar";
 import { ArtifactDrawer, countPendingArtifactReviews } from "./chat/ArtifactDrawer";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { QueueStrip } from "./chat/QueueStrip";
+import { RecoveryBanner } from "./chat/RecoveryBanner";
 import {
   CompactionBoundaryDivider,
   LiveHarnessActivityStrip,
@@ -37,6 +38,9 @@ import {
 import { PERMISSION_MODES } from "./ComposerSelectMenu";
 import { PixelQuill } from "./PixelQuill";
 import { MarkdownContent } from "./VirtualizedBlock";
+import { observeStickyScrollResize, shouldAutoScrollSlashResult } from "../hooks/stickyScroll";
+
+export { observeStickyScrollResize, shouldAutoScrollSlashResult };
 
 export interface DraftOverride {
   sessionId: string;
@@ -53,20 +57,8 @@ export interface ChatViewHandle {
 }
 
 export const CLIENT_SLASH_COMMANDS = new Set([
-  "/new",
-  "/clear",
-  "/mode",
-  "/plan",
-  "/model",
-  "/files",
-  "/rewind",
-  "/subagents",
-  "/memory",
-  "/plugins",
-  "/artifact",
-  "/artifacts",
-  "/trust",
-  "/help",
+  "/new", "/clear", "/mode", "/plan", "/model", "/files", "/rewind",
+  "/subagents", "/memory", "/plugins", "/artifact", "/artifacts", "/trust", "/help",
 ]);
 
 export const SERVER_SLASH_COMMANDS = new Set(["/compact", "/recap", "/skills"]);
@@ -94,6 +86,8 @@ export interface ChatViewProps {
   onSend: (text: string) => void;
   onRemoveQueuedTurn?: (turnId: string) => void;
   onClearQueue?: () => void;
+  onRestoreRecovery?: () => void;
+  onDismissRecovery?: () => void;
   onStop: () => void;
   onAddFiles: (files: File[]) => void;
   onAddWorkspaceFile: (workspacePath: string) => void;
@@ -134,21 +128,6 @@ export function countActiveBackground(subagents: readonly SubagentRow[]): number
   return count;
 }
 
-export function shouldAutoScrollSlashResult(
-  prev: SlashResultCardData | null,
-  next: SlashResultCardData | null
-): boolean {
-  if (!next) return false;
-  if (!prev) return true;
-  return (
-    prev !== next ||
-    prev.command !== next.command ||
-    prev.loading !== next.loading ||
-    prev.title !== next.title ||
-    prev.markdown !== next.markdown
-  );
-}
-
 const STARTER_PROMPTS = [
   "快速導覽這個專案的架構與進入點",
   "檢查目前 Git 變更並做 Code Review",
@@ -176,6 +155,8 @@ export const ChatView = React.memo(
         onSend,
         onRemoveQueuedTurn,
         onClearQueue,
+        onRestoreRecovery,
+        onDismissRecovery,
         onStop,
         onAddFiles,
         onAddWorkspaceFile,
@@ -347,11 +328,19 @@ export const ChatView = React.memo(
             }
           }
         };
+        const stopResizeObserver = observeStickyScrollResize(
+          el,
+          () => stickToBottomRef.current,
+          (scrollTop) => {
+            lastScrollTopRef.current = scrollTop;
+          }
+        );
         el.addEventListener("scroll", onScroll, { passive: true });
         el.addEventListener("wheel", onWheel, { passive: true });
         el.addEventListener("touchstart", onTouchStart, { passive: true });
         el.addEventListener("touchmove", onTouchMove, { passive: true });
         return () => {
+          stopResizeObserver();
           el.removeEventListener("scroll", onScroll);
           el.removeEventListener("wheel", onWheel);
           el.removeEventListener("touchstart", onTouchStart);
@@ -515,10 +504,8 @@ export const ChatView = React.memo(
             </div>
           )}
 
-          <TrustDowngradeBanner
-            downgrade={entry.trustDowngrade ?? project?.trust?.trustDowngrade ?? null}
-            onOpenTrustModal={onOpenTrustModal}
-          />
+          <TrustDowngradeBanner downgrade={entry.trustDowngrade ?? project?.trust?.trustDowngrade ?? null} onOpenTrustModal={onOpenTrustModal} />
+          <RecoveryBanner notices={entry.recoveryNotices} recoveredInbox={entry.recoveredInbox} onRestore={onRestoreRecovery} onDismiss={onDismissRecovery} />
 
           <div className="chat-workspace-split">
             <div className="chat-workspace-main">

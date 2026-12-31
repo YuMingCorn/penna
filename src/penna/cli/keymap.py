@@ -9,7 +9,7 @@ import logging
 import re
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from prompt_toolkit.application import Application
@@ -21,7 +21,10 @@ if TYPE_CHECKING:
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.layout import ConditionalContainer, Window
     from prompt_toolkit.layout.controls import UIControl
-    from prompt_toolkit.layout.screen import Screen
+    from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+    from prompt_toolkit.layout.screen import Screen, WritePosition
+
+_AppT = TypeVar("_AppT")
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,7 @@ ESC_TIMEOUT_S = 0.05
 
 _unhandled_hook: Callable[[str], None] | None = None
 _guard_installed = False
+_GUARDED_MATCH_FNS: set[object] = set()
 
 
 def set_unhandled_key_hook(hook: Callable[[str], None] | None) -> None:
@@ -181,23 +185,23 @@ def install_vt_parser_guard() -> bool:
         parser = vp.Vt100Parser
         original = parser._get_match
         original_call = parser._call_handler
-        base_cache = vp._IsPrefixOfLongerMatchCache
+        _ = vp._IsPrefixOfLongerMatchCache
         _ = vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
     except (ImportError, AttributeError) as exc:
         warnings.warn(f"prompt_toolkit 的內部名稱變了，無法擋掉未知的按鍵序列：{exc!r}；"
                       "請更新 penna.cli.keymap.install_vt_parser_guard", RuntimeWarning, stacklevel=2)
         return False
-    if _guard_installed or getattr(original, "_penna_guard", False):
+    if _guard_installed or original in _GUARDED_MATCH_FNS:
         _guard_installed = True
         return True
 
-    class _Cache(base_cache):
+    class _Cache(vp._IsPrefixOfLongerMatchCache):
         def __missing__(self, prefix: str) -> bool:
             result = bool(_CSI_PARTIAL.match(prefix)) or super().__missing__(prefix)
             self[prefix] = result
             return result
 
-    def _get_match(self: object, prefix: str) -> Keys | str | tuple[Keys, Keys | str] | None:
+    def _get_match(self: vp.Vt100Parser, prefix: str) -> Keys | str | tuple[Keys | str, ...] | None:
         override = _LEGACY_OVERRIDES.get(prefix)
         if override is not None:
             return Keys(override)
@@ -210,16 +214,24 @@ def install_vt_parser_guard() -> bool:
             return Keys.Ignore
         return match
 
-    def _call_handler(self: object, key: Keys | str | tuple[Keys, Keys | str], insert_text: str) -> None:
+    def _call_handler(
+        self: vp.Vt100Parser,
+        key: str | Keys | tuple[Keys | str, ...],
+        insert_text: str,
+    ) -> None:
+        if isinstance(key, tuple):
+            for i, k in enumerate(key):
+                _call_handler(self, k, insert_text if i == 0 else "")
+            return
         # kitty_key 把小鍵盤的數字等鍵換成一般字元；prompt_toolkit 會把整段跳脫序列當成要插入的文字，這裡改成那個字元
         if type(key) is str and len(key) == 1 and insert_text.startswith("\x1b["):
             insert_text = key
         original_call(self, key, insert_text)
 
-    setattr(_get_match, "_penna_guard", True)
+    _GUARDED_MATCH_FNS.add(_get_match)
     vp._IS_PREFIX_OF_LONGER_MATCH_CACHE = _Cache()
-    parser._get_match = _get_match
-    parser._call_handler = _call_handler
+    type.__setattr__(parser, "_get_match", _get_match)
+    type.__setattr__(parser, "_call_handler", _call_handler)
     _guard_installed = True
     return True
 
@@ -332,14 +344,35 @@ def has_caret(control: object) -> bool:
     flag = getattr(control, "has_caret", None)
     if flag is not None:
         return bool(flag)
-    frags = getattr(control, "_fragments", None) or []
-    return any(CURSOR_MARK in frag[0] for frag in frags)
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    if isinstance(control, FormattedTextControl):
+        frags = control._fragments or []
+        return any(CURSOR_MARK in frag[0] for frag in frags)
+    return False
 
 
-_caret_window_cls: Callable[..., Window] | None = None
+class _CaretWindowFactory(Protocol):
+    def __call__(
+        self,
+        content: UIControl,
+        caret_target: Callable[[], Window | None],
+        *,
+        dont_extend_height: bool = False,
+        wrap_lines: bool = False,
+    ) -> Window: ...
 
 
-def caret_window(content: UIControl, caret_target: Callable[[], Window | None], **kwargs: Any) -> Window:
+_caret_window_cls: _CaretWindowFactory | None = None
+
+
+def caret_window(
+    content: UIControl,
+    caret_target: Callable[[], Window | None],
+    *,
+    dont_extend_height: bool = False,
+    wrap_lines: bool = False,
+) -> Window:
     """畫得出來的 Window，把自己內容裡 CURSOR_MARK 的螢幕位置複製給 caret_target() 回傳的視窗。
 
     文字欄位真正的焦點在 hidden_field 的隱藏視窗上；它從不畫到螢幕，所以 prompt_toolkit 找不到它的游標，
@@ -352,13 +385,33 @@ def caret_window(content: UIControl, caret_target: Callable[[], Window | None], 
         from prompt_toolkit.layout import Window
 
         class CaretWindow(Window):
-            def __init__(self, content: UIControl, caret_target: Callable[[], Window | None], **kw: Any) -> None:
-                super().__init__(content, **kw)
+            def __init__(
+                self,
+                content: UIControl,
+                caret_target: Callable[[], Window | None],
+                *,
+                dont_extend_height: bool = False,
+                wrap_lines: bool = False,
+            ) -> None:
+                super().__init__(
+                    content,
+                    dont_extend_height=dont_extend_height,
+                    wrap_lines=wrap_lines,
+                )
                 self.caret_target = caret_target
 
             # write_to_screen 遇到 z_index 會延後繪製；這個方法跑完時 render_info 一定是這一幀的
-            def _write_to_screen_at_index(self, screen: Screen, *args: Any, **kw: Any) -> None:
-                super()._write_to_screen_at_index(screen, *args, **kw)
+            def _write_to_screen_at_index(
+                self,
+                screen: Screen,
+                mouse_handlers: MouseHandlers,
+                write_position: WritePosition,
+                parent_style: str,
+                erase_bg: bool,
+            ) -> None:
+                super()._write_to_screen_at_index(
+                    screen, mouse_handlers, write_position, parent_style, erase_bg
+                )
                 self._copy_caret(screen)
 
             def _copy_caret(self, screen: Screen) -> None:
@@ -382,7 +435,12 @@ def caret_window(content: UIControl, caret_target: Callable[[], Window | None], 
                 screen.show_cursor = True
 
         _caret_window_cls = CaretWindow
-    return _caret_window_cls(content, caret_target, **kwargs)
+    return _caret_window_cls(
+        content,
+        caret_target,
+        dont_extend_height=dont_extend_height,
+        wrap_lines=wrap_lines,
+    )
 
 
 def add_edit_bindings(kb: KeyBindings, *, filter: FilterOrBool = True) -> None:
@@ -472,9 +530,8 @@ def add_ignore_alt_chords(kb: KeyBindings, *, filter: FilterOrBool = True) -> No
     """沒有這條的話，prompt_toolkit 會把它拆成「單獨的 Esc」和「那個鍵」：Esc 在欄位裡是取消編輯、在表單裡是略過這題，
     後面的鍵又照常處理（例如設定頁的 q 關掉整頁）。Alt+B、Alt+F、Esc+Enter 等有綁定的組合不受影響（精確綁定優先於 <any>）。
     單獨按 Esc 照舊：它還是 Esc 加任意鍵的前綴，等 timeoutlen 過了才當成單獨的 Esc。"""
-    from prompt_toolkit.keys import Keys
 
-    @kb.add("escape", Keys.Any, filter=filter)
+    @kb.add("escape", "<any>", filter=filter)
     def _ignore(event: KeyPressEvent) -> None:
         pass
 
@@ -514,6 +571,6 @@ def hidden_field(buffer: Buffer) -> tuple[Window, ConditionalContainer]:
     return window, ConditionalContainer(window, filter=Never())
 
 
-def focus_window(app: Application[Any], window: Window) -> None:
+def focus_window(app: Application[_AppT], window: Window) -> None:
     if app.layout.current_window is not window:
         app.layout.focus(window)

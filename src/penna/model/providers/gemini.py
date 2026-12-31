@@ -22,7 +22,7 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, ClassVar
+from typing import ClassVar, TypedDict
 from urllib.parse import quote
 
 import httpx
@@ -123,7 +123,12 @@ def _uses_thinking_level(model: str) -> bool:
     return m is None or int(m[1]) >= 3
 
 
-def _args_object(raw: object) -> dict[str, Any]:
+class _GeminiContent(TypedDict):
+    role: str
+    parts: list[dict[str, object]]
+
+
+def _args_object(raw: object) -> dict[str, object]:
     if isinstance(raw, dict):
         return raw
     try:
@@ -132,17 +137,17 @@ def _args_object(raw: object) -> dict[str, Any]:
         return {}
 
 
-def _signature_of(tool_call: Mapping[str, Any]) -> str:
+def _signature_of(tool_call: Mapping[str, object]) -> str:
     extra = tool_call.get("extra_content")
     google = extra.get("google") if isinstance(extra, dict) else None
     sig = google.get("thought_signature") if isinstance(google, dict) else None
     return sig if isinstance(sig, str) else ""
 
 
-def _user_parts(content: object) -> list[dict[str, Any]]:
+def _user_parts(content: object) -> list[dict[str, object]]:
     if isinstance(content, str):
         return [{"text": content}] if content.strip() else []
-    parts: list[dict[str, Any]] = []
+    parts: list[dict[str, object]] = []
     for p in content if isinstance(content, list) else []:
         if not isinstance(p, dict):
             continue
@@ -156,7 +161,7 @@ def _user_parts(content: object) -> list[dict[str, Any]]:
     return parts
 
 
-def _image_part(p: Mapping[str, Any]) -> dict[str, Any] | None:
+def _image_part(p: Mapping[str, object]) -> dict[str, object] | None:
     """OpenAI 的 image_url part → Gemini 的 inlineData；不支援的格式或非 data URL 換成一行文字。"""
     url = image_url_of(p)
     parsed = parse_data_url(url)
@@ -168,20 +173,20 @@ def _image_part(p: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"text": f"[圖片：{url}]"} if url else None
 
 
-def _tool_image_parts(content: object) -> list[dict[str, Any]]:
+def _tool_image_parts(content: object) -> list[dict[str, object]]:
     if not isinstance(content, list):
         return []
     return [part for p in content if isinstance(p, dict) and p.get("type") == "image_url"
             and (part := _image_part(p)) is not None]
 
 
-def _declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+def _declarations(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
     for tool in tools:
         fn = tool.get("function") if isinstance(tool, dict) else None
         if not isinstance(fn, dict) or not fn.get("name"):
             continue
-        decl: dict[str, Any] = {"name": fn["name"], "description": fn.get("description") or fn["name"]}
+        decl: dict[str, object] = {"name": fn["name"], "description": fn.get("description") or fn["name"]}
         schema = fn.get("parameters")
         empty_object = (isinstance(schema, dict) and schema.get("type") in (None, "object")
                         and not schema.get("properties")
@@ -229,12 +234,12 @@ class GeminiModel(ProviderModel):
             return ()
         return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
 
-    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+    def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         gen_cfg = body.setdefault("generationConfig", {})
         if isinstance(gen_cfg, dict):
             gen_cfg.update(output_schema.to_gemini_config())
 
-    def probe_models(self, body: dict[str, Any]) -> tuple[str, ...]:
+    def probe_models(self, body: dict[str, object]) -> tuple[str, ...]:
         raw = body.get("models")
         if not isinstance(raw, list):
             return ()
@@ -245,13 +250,13 @@ class GeminiModel(ProviderModel):
         return tuple(out)
 
     # --- 請求 ---------------------------------------------------------------
-    def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                   sampling: Sampling) -> dict[str, Any]:
+    def build_body(self, messages: list[dict[str, object]], tools: list[dict[str, object]],
+                   sampling: Sampling) -> dict[str, object]:
         system, rest = system_text(messages)
         contents = self._contents(rest)
         if not contents:
             raise ModelHTTPError(0, "沒有可以送給 Gemini 的內容：訊息清單是空的，或只有空白訊息。")
-        body: dict[str, Any] = {"contents": contents}
+        body: dict[str, object] = {"contents": contents}
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
         declarations = _declarations(tools)
@@ -263,8 +268,8 @@ class GeminiModel(ProviderModel):
             body = merge_dict(body, safe_extra, drop_none=True, strip_none=True)
         return body
 
-    def _generation_config(self, s: Sampling) -> dict[str, Any]:
-        config: dict[str, Any] = {}
+    def _generation_config(self, s: Sampling) -> dict[str, object]:
+        config: dict[str, object] = {}
         if not _ignores_sampling(self.name):
             for key, value in (("temperature", s.temperature), ("topP", s.top_p), ("topK", s.top_k)):
                 if value is not None:
@@ -274,7 +279,7 @@ class GeminiModel(ProviderModel):
             if value is not None:
                 config[key] = value
         if _supports_thinking(self.name):
-            thinking: dict[str, Any] = {"includeThoughts": True}   # 要思考摘要才有 ThinkingDelta；extra_body 可改
+            thinking: dict[str, object] = {"includeThoughts": True}   # 要思考摘要才有 ThinkingDelta；extra_body 可改
             if s.effort:
                 if _uses_thinking_level(self.name) and s.effort in GEMINI3_EFFORT_LEVELS:
                     thinking["thinkingLevel"] = s.effort.upper()
@@ -283,10 +288,10 @@ class GeminiModel(ProviderModel):
             config["thinkingConfig"] = thinking
         return config
 
-    def _contents(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        contents: list[dict[str, Any]] = []
+    def _contents(self, messages: list[dict[str, object]]) -> list[_GeminiContent]:
+        contents: list[_GeminiContent] = []
 
-        def push(role: str, parts: list[dict[str, Any]]) -> None:
+        def push(role: str, parts: list[dict[str, object]]) -> None:
             if not parts:
                 return
             if contents and contents[-1]["role"] == role:
@@ -297,7 +302,7 @@ class GeminiModel(ProviderModel):
         last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
         patch_signatures = _signature_required(self.name)
         names: dict[str, str] = {}          # tool_call_id → 函式名稱，tool 訊息的 functionResponse 要用
-        images: list[dict[str, Any]] = []   # 這一段連續 tool 訊息帶的圖片：等全部 functionResponse 之後才放
+        images: list[dict[str, object]] = []   # 這一段連續 tool 訊息帶的圖片：等全部 functionResponse 之後才放
         for i, m in enumerate(messages):
             role = m.get("role")
             if role != "tool" and images:
@@ -316,20 +321,23 @@ class GeminiModel(ProviderModel):
         return contents
 
     @staticmethod
-    def _model_parts(message: Mapping[str, Any], names: dict[str, str], patch: bool) -> list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = []
+    def _model_parts(message: Mapping[str, object], names: dict[str, str], patch: bool) -> list[dict[str, object]]:
+        parts: list[dict[str, object]] = []
         text = content_text(message.get("content"))
         if text.strip():
             parts.append({"text": text})
-        for n, tc in enumerate(message.get("tool_calls") or []):
-            fn = tc.get("function") or {}
+        raw_calls = message.get("tool_calls")
+        tool_calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
+        for n, tc in enumerate(tool_calls):
+            raw_fn = tc.get("function")
+            fn: dict[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
             name = str(fn.get("name") or "")
             cid = str(tc.get("id") or "")
             names[cid] = name
-            call: dict[str, Any] = {"name": name, "args": _args_object(fn.get("arguments"))}
+            call: dict[str, object] = {"name": name, "args": _args_object(fn.get("arguments"))}
             if cid and not cid.startswith(GENERATED_ID_PREFIX):
                 call["id"] = cid
-            part: dict[str, Any] = {"functionCall": call}
+            part: dict[str, object] = {"functionCall": call}
             signature = _signature_of(tc) or (DUMMY_THOUGHT_SIGNATURE if patch and n == 0 else "")
             if signature:
                 part["thoughtSignature"] = signature
@@ -337,20 +345,20 @@ class GeminiModel(ProviderModel):
         return parts
 
     @staticmethod
-    def _tool_result_part(message: Mapping[str, Any], names: Mapping[str, str]) -> dict[str, Any]:
+    def _tool_result_part(message: Mapping[str, object], names: Mapping[str, str]) -> dict[str, object]:
         cid = str(message.get("tool_call_id") or "")
         text = content_text(message.get("content"))
         name = names.get(cid)
         if name is None:     # 找不到對應的呼叫：functionResponse 沒有名稱可填，改成一般文字讓模型看得到
             return {"text": f"[工具 {cid} 的結果]\n{text}"}
-        response: dict[str, Any] = {"name": name, "response": {"result": text}}
+        response: dict[str, object] = {"name": name, "response": {"result": text}}
         if cid and not cid.startswith(GENERATED_ID_PREFIX):
             response["id"] = cid
         return {"functionResponse": response}
 
     # --- 回應 ---------------------------------------------------------------
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
-        usage: Mapping[str, Any] | None = None
+        usage: Mapping[str, object] | None = None
         calls = 0                       # 工具呼叫的序號，跨 chunk 累計
         finish = ""
         failure = ""
@@ -368,7 +376,8 @@ class GeminiModel(ProviderModel):
             if not isinstance(candidate, dict):
                 continue
             content = candidate.get("content")
-            for part in (content.get("parts") if isinstance(content, dict) else None) or []:
+            parts_raw = content.get("parts") if isinstance(content, dict) else None
+            for part in parts_raw if isinstance(parts_raw, list) else []:
                 if not isinstance(part, dict):
                     continue
                 call = part.get("functionCall")

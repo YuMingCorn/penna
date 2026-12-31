@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
 
 from penna.runtime.core.loop_guard import LoopGuard, LoopGuardConfig
 from penna.trace._redaction import (
@@ -17,6 +16,7 @@ from penna.trace._redaction import (
     safe_trace_path,
 )
 from penna.trace.diagnostics import (
+    ModelCallRecord,
     TraceRun,
     is_loop_guard_text,
     load_trace_json,
@@ -49,8 +49,8 @@ class DivergenceRecord:
     tool_name: str = ""
     tool_call_id: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, object]:
+        return {str(k): v for k, v in asdict(self).items()}
 
 
 @dataclass(frozen=True)
@@ -65,8 +65,8 @@ class ReplayTurnSummary:
     replayed_action: str
     divergences: int
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, object]:
+        return {str(k): v for k, v in asdict(self).items()}
 
 
 @dataclass(frozen=True)
@@ -85,8 +85,8 @@ class ReplayReport:
     turn_summaries: tuple[ReplayTurnSummary, ...]
     passed: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, object]:
+        return {str(k): v for k, v in asdict(self).items()}
 
 
 _STOP_REASON_ALIASES = {
@@ -104,29 +104,30 @@ def _normalize_stop_reason(raw: str) -> str:
     return _STOP_REASON_ALIASES.get(cleaned.lower(), cleaned)
 
 
-def _parse_args_dict(raw: object) -> dict[str, Any]:
+def _parse_args_dict(raw: object) -> dict[str, object]:
     if isinstance(raw, dict):
-        return raw
+        return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
-                return parsed
+                return {str(k): v for k, v in parsed.items()}
         except (ValueError, RecursionError):
             return {}
     return {}
 
 
-def _extract_tool_calls(resp_msg: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+def _extract_tool_calls(resp_msg: Mapping[str, object]) -> list[tuple[str, str, dict[str, object]]]:
     raw_calls = resp_msg.get("tool_calls")
     if not isinstance(raw_calls, list):
         return []
-    out: list[tuple[str, str, dict[str, Any]]] = []
+    out: list[tuple[str, str, dict[str, object]]] = []
     for tc in raw_calls:
         if not isinstance(tc, dict):
             continue
         tc_id = str(tc.get("id") or "")
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        raw_fn = tc.get("function")
+        fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
         name = str(fn.get("name") if fn else tc.get("name") or "")
         raw_args = fn.get("arguments") if fn else tc.get("arguments")
         if name:
@@ -134,16 +135,18 @@ def _extract_tool_calls(resp_msg: dict[str, Any]) -> list[tuple[str, str, dict[s
     return out
 
 
-def _unanswered_tool_calls(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
+def _unanswered_tool_calls(messages: Sequence[Mapping[str, object]]) -> list[tuple[str, str]]:
     open_calls: list[tuple[str, str]] = []
     for msg in messages:
         role = msg.get("role")
         if role == "assistant":
-            for tc in msg.get("tool_calls") or []:
-                if isinstance(tc, dict) and tc.get("id"):
-                    raw_fn = tc.get("function")
-                    fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
-                    open_calls.append((str(tc["id"]), str(fn.get("name") or "")))
+            raw_tcs = msg.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for tc in raw_tcs:
+                    if isinstance(tc, dict) and tc.get("id"):
+                        raw_fn = tc.get("function")
+                        fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
+                        open_calls.append((str(tc["id"]), str(fn.get("name") or "")))
         elif role == "tool":
             tcid = str(msg.get("tool_call_id") or "")
             idx = next((i for i in reversed(range(len(open_calls))) if open_calls[i][0] == tcid), None)
@@ -152,8 +155,8 @@ def _unanswered_tool_calls(messages: list[dict[str, Any]]) -> list[tuple[str, st
     return open_calls
 
 
-def _load_turn_messages(root: Path, message_shas: tuple[str, ...]) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
+def _load_turn_messages(root: Path, message_shas: tuple[str, ...]) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = []
     for raw_sha in message_shas:
         sha = valid_sha(raw_sha)
         if not sha:
@@ -163,11 +166,11 @@ def _load_turn_messages(root: Path, message_shas: tuple[str, ...]) -> list[dict[
         except (OSError, ValueError, RecursionError):
             continue
         if isinstance(loaded, dict):
-            messages.append(loaded)
+            messages.append({str(k): v for k, v in loaded.items()})
     return messages
 
 
-def _load_tool_output_text(root: Path, result_row: dict[str, Any] | None) -> str:
+def _load_tool_output_text(root: Path, result_row: Mapping[str, object] | None) -> str:
     if result_row is None:
         return ""
     output_path = str(result_row.get("output_path") or "")
@@ -187,8 +190,8 @@ def _load_tool_output_text(root: Path, result_row: dict[str, Any] | None) -> str
     return str(result_row.get("content") or "")
 
 
-def _recorded_tool_results_map(events: tuple[dict[str, Any], ...]) -> dict[tuple[str, str], dict[str, Any]]:
-    out: dict[tuple[str, str], dict[str, Any]] = {}
+def _recorded_tool_results_map(events: Sequence[Mapping[str, object]]) -> dict[tuple[str, str], Mapping[str, object]]:
+    out: dict[tuple[str, str], Mapping[str, object]] = {}
     for row in events:
         if row.get("type") != "tool_result":
             continue
@@ -200,11 +203,11 @@ def _recorded_tool_results_map(events: tuple[dict[str, Any], ...]) -> dict[tuple
 
 
 def _intervening_rows(
-    events: tuple[dict[str, Any], ...],
+    events: Sequence[Mapping[str, object]],
     agent: str,
     prev_seq: int,
     curr_seq: int,
-) -> list[dict[str, Any]]:
+) -> list[Mapping[str, object]]:
     return [
         row for row in events
         if prev_seq < safe_int(row.get("seq")) < curr_seq
@@ -243,11 +246,11 @@ def _replay_agent_calls(
     root: Path,
     run: TraceRun,
     agent: str,
-    calls: list[Any],
-    results_map: dict[tuple[str, str], dict[str, Any]],
+    calls: Sequence[ModelCallRecord],
+    results_map: Mapping[tuple[str, str], Mapping[str, object]],
     *,
     strict: bool,
-    effective_guards: Mapping[str, Any],
+    effective_guards: Mapping[str, object],
     redact: bool,
     secrets: tuple[str, ...],
 ) -> tuple[list[DivergenceRecord], list[ReplayTurnSummary], int, int, str, bool]:
@@ -301,12 +304,12 @@ def _replay_agent_calls(
                 ))
 
         resp_sha = valid_sha(call.response_sha)
-        resp_msg: dict[str, Any] | None = None
+        resp_msg: dict[str, object] | None = None
         if resp_sha:
             try:
                 loaded = load_trace_json(root, f"messages/{resp_sha}.json")
                 if isinstance(loaded, dict):
-                    resp_msg = loaded
+                    resp_msg = {str(k): v for k, v in loaded.items()}
             except (OSError, ValueError, RecursionError):
                 resp_msg = None
         if resp_msg is None:
@@ -417,7 +420,7 @@ def replay_trace(
     run_dir: Path | str,
     *,
     strict: bool = False,
-    guards: Mapping[str, Any] | None = None,
+    guards: Mapping[str, object] | None = None,
     redact: bool = True,
     known_secrets: Iterable[str] | None = None,
 ) -> ReplayReport:
@@ -426,12 +429,12 @@ def replay_trace(
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     # Load raw events internally for faithful LoopGuard hashes, then redact every reported string.
     run = load_trace_run(root, redact=False)
-    effective_guards = dict(run.guards)
+    effective_guards: dict[str, object] = dict(run.guards)
     if guards:
         effective_guards.update(guards)
 
     results_map = _recorded_tool_results_map(run.events)
-    turn_calls_by_agent: dict[str, list[Any]] = {}
+    turn_calls_by_agent: dict[str, list[ModelCallRecord]] = {}
     for mc in run.model_calls:
         if mc.role == "turn":
             turn_calls_by_agent.setdefault(mc.agent, []).append(mc)
@@ -494,13 +497,33 @@ def replay_trace(
     )
 
 
+@dataclass(frozen=True)
+class _ScriptedCall:
+    id: str
+    name: str
+    args: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _ScriptedCallsTurn:
+    calls: tuple[_ScriptedCall, ...]
+
+
+@dataclass(frozen=True)
+class _ScriptedTextTurn:
+    text: str
+
+
+_ScriptedTurn = _ScriptedCallsTurn | _ScriptedTextTurn
+
+
 def _extract_lead_script(
     root: Path,
     run: TraceRun,
     *,
     redact: bool,
     secrets: tuple[str, ...],
-) -> tuple[str, list[dict[str, Any]], dict[str, list[tuple[str, bool, int | None]]]]:
+) -> tuple[str, list[_ScriptedTurn], dict[str, list[tuple[str, bool, int | None]]]]:
     """Extract redacted lead prompt, scripted model turns, and per-tool canned outputs."""
     user_prompt = "Replayed task from execution trace"
     for row in run.events:
@@ -509,7 +532,7 @@ def _extract_lead_script(
             break
 
     lead_calls = [m for m in run.model_calls if m.agent == "lead" and m.role == "turn"]
-    scripted_turns: list[dict[str, Any]] = []
+    scripted_turns: list[_ScriptedTurn] = []
     tool_outputs: dict[str, list[tuple[str, bool, int | None]]] = {}
     results_map = _recorded_tool_results_map(run.events)
 
@@ -525,10 +548,10 @@ def _extract_lead_script(
             continue
         tcs = _extract_tool_calls(resp)
         if tcs:
-            turn_calls: list[dict[str, Any]] = []
+            turn_calls: list[_ScriptedCall] = []
             for tcid, name, args in tcs:
-                clean_args = redact_value(args, redact=redact, known_secrets=secrets)
-                turn_calls.append({"id": tcid, "name": name, "args": clean_args})
+                clean_args: dict[str, object] = redact_value(args, redact=redact, known_secrets=secrets)
+                turn_calls.append(_ScriptedCall(id=tcid, name=name, args=clean_args))
                 res_row = results_map.get(("lead", tcid))
                 if res_row is not None:
                     out_text = redact_text(
@@ -540,10 +563,10 @@ def _extract_lead_script(
                     ec_raw = res_row.get("exit_code")
                     ec = safe_int(ec_raw) if ec_raw is not None and not isinstance(ec_raw, bool) else None
                     tool_outputs.setdefault(name, []).append((out_text, is_err, ec))
-            scripted_turns.append({"kind": "calls", "calls": turn_calls})
+            scripted_turns.append(_ScriptedCallsTurn(calls=tuple(turn_calls)))
         else:
             content = redact_text(str(resp.get("content") or ""), redact=redact, known_secrets=secrets)
-            scripted_turns.append({"kind": "text", "text": content})
+            scripted_turns.append(_ScriptedTextTurn(text=content))
 
     clean_prompt = redact_text(user_prompt, redact=redact, known_secrets=secrets)
     return clean_prompt, scripted_turns, tool_outputs
@@ -605,18 +628,18 @@ def generate_pytest_fixture(
         "    turns = [",
     ]
     for turn in turns:
-        if turn["kind"] == "calls":
-            if len(turn["calls"]) == 1:
-                c = turn["calls"][0]
-                lines.append(f"        call({c['name']!r}, {c['args']!r}, {c['id']!r}),")
+        if isinstance(turn, _ScriptedCallsTurn):
+            if len(turn.calls) == 1:
+                c = turn.calls[0]
+                lines.append(f"        call({c.name!r}, {c.args!r}, {c.id!r}),")
             else:
                 parts = [
-                    f"*call({c['name']!r}, {c['args']!r}, {c['id']!r}, index={i})"
-                    for i, c in enumerate(turn["calls"])
+                    f"*call({c.name!r}, {c.args!r}, {c.id!r}, index={i})"
+                    for i, c in enumerate(turn.calls)
                 ]
                 lines.append(f"        [{', '.join(parts)}],")
         else:
-            lines.append(f"        text({turn['text']!r}),")
+            lines.append(f"        text({turn.text!r}),")
     lines.extend([
         "    ]",
         "    model = FakeModel(*turns)",

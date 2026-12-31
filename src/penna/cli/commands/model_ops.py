@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Literal, ParamSpec, TypedDict
 
 from rich.text import Text
 
@@ -120,11 +120,20 @@ _valid_env_name = valid_env_name
 
 _parse_tokens = parse_token_count
 
-def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
+class ModelAddOptions(TypedDict, total=False):
+    api_key_env: str
+    api_key: str
+    context_tokens: int
+    engine: str
+    timeout_s: float
+    provider: str
+
+
+def parse_model_add(tokens: list[str]) -> tuple[list[str], ModelAddOptions, str]:
     flags = {"--key-env": "api_key_env", "--api-key": "api_key", "--ctx": "context_tokens", "--engine": "engine",
              "--timeout": "timeout_s", "--provider": "provider"}
     positional: list[str] = []
-    opts: dict = {}
+    opts: ModelAddOptions = {}
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -143,24 +152,24 @@ def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
         if key == "api_key_env":
             if not _valid_env_name(value):
                 return [], {}, "--key-env 要填環境變數的名稱（例如 OPENAI_API_KEY），不是金鑰本身。"
-            opts[key] = value
+            opts["api_key_env"] = value
         elif key == "api_key":
             if not value.strip() or value.strip() == "local":
                 return [], {}, "--api-key 後面要接金鑰本身；金鑰放在環境變數的話改用 --key-env 變數名稱。"
-            opts[key] = value.strip()
+            opts["api_key"] = value.strip()
         elif key == "context_tokens":
             n = _parse_tokens(value)
             if n is None:
                 return [], {}, "--ctx 要填 1024 以上的 tokens 數（例如 32768 或 32k）。"
-            opts[key] = n
+            opts["context_tokens"] = n
         elif key == "engine":
             try:
-                opts[key] = parse_engine(value)
+                opts["engine"] = parse_engine(value)
             except ValueError as e:
                 return [], {}, str(e)
         elif key == "provider":
             try:
-                opts[key] = CONFIG_SPECS["provider"].coerce(value)
+                opts["provider"] = str(CONFIG_SPECS["provider"].coerce(value))
             except ValueError as e:
                 return [], {}, str(e)
         else:
@@ -170,7 +179,7 @@ def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
                 seconds = 0.0
             if not math.isfinite(seconds) or seconds <= 0:
                 return [], {}, "--timeout 要填大於 0 的秒數（例如 120）。"
-            opts[key] = seconds
+            opts["timeout_s"] = seconds
     if "api_key" in opts and "api_key_env" in opts:
         return [], {}, "--api-key 和 --key-env 只能擇一：金鑰直接給（寫進 ~/.penna/.env），或從你指定的環境變數讀。"
     return positional, opts, ""
@@ -255,12 +264,12 @@ def print_model_table(app: App) -> None:
                "角色", "狀態"]
     c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
 
-async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
+async def _probe_infos(app: App, names: list[str]) -> dict[str, EngineProbe]:
     """探測這幾個節點（空清單＝全部），回傳 節點 → 探測結果；不支援探測的節點不在結果裡。什麼都不印。"""
     pool = app.agent.services.model_pool
     if not names:
         return await pool.probe_all()
-    found = {}
+    found: dict[str, EngineProbe] = {}
     for nname in names:
         refresh = getattr(pool.models.get(nname), "refresh_probe", None)
         if refresh is not None:
@@ -288,7 +297,7 @@ async def probe_nodes(app: App, names: list[str]) -> Result:
                     data_table(["節點", "引擎", "層級", "視窗", "可用模型", "狀態"], rows, align="left")))
     return Result()
 
-def _scope_layers(app: App, attr: str, name: str) -> dict[str, Any]:
+def _scope_layers(app: App, attr: Literal["node_layers", "routing_layers"], name: str) -> dict[str, object]:
     """What each JSON layer holds right now for one node (`node_layers`) or one role's route (`routing_layers`)."""
     remote = is_remote_app(app)
     settings = load_settings(
@@ -296,9 +305,11 @@ def _scope_layers(app: App, attr: str, name: str) -> dict[str, Any]:
         restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
         include_project=not remote,
     )
-    return dict(getattr(settings, attr).get(name, {}))
+    if attr == "node_layers":
+        return dict(settings.node_layers.get(name, {}))
+    return dict(settings.routing_layers.get(name, {}))
 
-def _all_node_layers(app: App) -> dict[str, dict[str, Any]]:
+def _all_node_layers(app: App) -> dict[str, dict[str, dict[str, object]]]:
     remote = is_remote_app(app)
     settings = load_settings(
         app.agent.scope.workdir,
@@ -312,7 +323,7 @@ def _node_summary(entry: object) -> str:
         return str(entry)
     return str(entry.get("model") or entry.get("base_url") or entry.get("provider") or "(未指定)")
 
-def _node_shadow(app: App, name: str, scope: str, entry: dict[str, Any]) -> str:
+def _node_shadow(app: App, name: str, scope: str, entry: Mapping[str, object]) -> str:
     """Why a node written to `scope` is not the one in force (empty when it is): the resolver's sentence."""
     layers = _scope_layers(app, "node_layers", name)
     layers[scope] = entry
@@ -501,9 +512,12 @@ _TIER_CHOICES = (("tier1", "主力模型（優先）"), ("tier2", "輕量／輔�
 class _AddCancelled(Exception):
     """引導式 /model add 裡按了 Esc（或輸入已經結束）。"""
 
-async def _ask_step(ask: Callable[..., Awaitable[object]], prompt: str, *args: Any, **kwargs: Any) -> str:
+_AskP = ParamSpec("_AskP")
+
+
+async def _ask_step(ask: Callable[_AskP, Awaitable[object]], *args: _AskP.args, **kwargs: _AskP.kwargs) -> str:
     try:
-        answer = await ask(prompt, *args, **kwargs)
+        answer = await ask(*args, **kwargs)
     except EOFError as exc:
         raise _AddCancelled from exc
     return str(answer or "").strip()
@@ -630,12 +644,19 @@ async def guided_model_add(app: App, scope: str) -> None:
     except _AddCancelled:
         c.print(Text("已取消新增模型", style="yellow"))
         return
-    opts: dict[str, Any] = {"provider": preset.provider}
-    if key_env:
-        opts["api_key_env"] = key_env
-    if window:
-        opts["context_tokens"] = window
-    await register_node(app, scope, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
+    await register_node(
+        app,
+        scope,
+        ModelNodeConfig(
+            name=name,
+            base_url=url,
+            model=model,
+            tier=tier,
+            provider=preset.provider,
+            api_key_env=key_env,
+            context_tokens=window,
+        ),
+    )
     c.print(Text("可輸入 /model 在面板中指派主模型或角色路由。", style="dim"))
 
 async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:

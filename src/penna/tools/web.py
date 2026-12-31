@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Mapping
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from penna import __version__
@@ -58,7 +59,7 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
-def url_host(args: dict[str, Any]) -> str:
+def url_host(args: Mapping[str, object]) -> str:
     return (urlparse(str(args.get("url", ""))).hostname or "").lower()
 
 
@@ -92,7 +93,7 @@ def _decode(response: httpx.Response, data: bytes) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float | None = None) -> ToolOutput:
+async def _web_fetch(args: dict[str, object], ctx: ToolContext, *, timeout_s: float | None = None) -> ToolOutput:
     import httpx
 
     url = str(args["url"])
@@ -154,7 +155,9 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
     if nul_count:
         full += f"\n(stripped {nul_count} NUL byte(s) from response)"
     cut_off_note = f"\n[stopped reading after {int_constant('WEB_FETCH_MAX_BYTES')} bytes]" if cut_off else ""
-    shown = truncate(full, int(args.get("max_chars") or 30_000)) + cut_off_note
+    raw_max_chars = args.get("max_chars")
+    max_chars = int(raw_max_chars) if isinstance(raw_max_chars, (int, float, str)) and raw_max_chars else 30_000
+    shown = truncate(full, max_chars) + cut_off_note
     return ToolOutput(shown, r.status_code >= 400, untruncated=full + cut_off_note)
 
 

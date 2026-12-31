@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from penna.config.modes import normalize_mode
 from penna.context.frontmatter import (
@@ -57,7 +57,7 @@ def _tool_list(raw: str) -> tuple[str, ...]:
     return tuple(_frontmatter_list(_PAREN_RX.sub("", raw or "")))
 
 
-def read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+def read_json_dict(path: Path) -> tuple[dict[str, object] | None, str | None]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, RecursionError) as exc:
@@ -67,13 +67,27 @@ def read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     return raw, None
 
 
-def load_manifest(pack_root: Path) -> tuple[dict[str, Any] | None, Path | None, list[PluginNotice]]:
+def _try_resolve_root(pack_root: Path, resolved_root: Path | None) -> Path | None:
+    if resolved_root is not None:
+        return resolved_root
+    try:
+        return pack_root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def load_manifest(
+    pack_root: Path,
+    *,
+    resolved_root: Path | None = None,
+) -> tuple[dict[str, object] | None, Path | None, list[PluginNotice]]:
     notices: list[PluginNotice] = []
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     for rel in (Path(".claude-plugin") / "plugin.json", Path("plugin.json")):
         candidate = pack_root / rel
         if not os.path.lexists(candidate):
             continue
-        resolved = resolve_contained(pack_root, candidate)
+        resolved = resolve_contained(pack_root, candidate, resolved_root=root_resolved)
         if resolved is None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -97,8 +111,15 @@ def load_manifest(pack_root: Path) -> tuple[dict[str, Any] | None, Path | None, 
     return {}, None, notices
 
 
-def _check_manifest_declared_paths(pack_root: Path, prefix: str, manifest: dict[str, Any]) -> list[PluginNotice]:
+def _check_manifest_declared_paths(
+    pack_root: Path,
+    prefix: str,
+    manifest: Mapping[str, object],
+    *,
+    resolved_root: Path | None = None,
+) -> list[PluginNotice]:
     notices: list[PluginNotice] = []
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     for key in ("skills", "commands", "agents"):
         if key not in manifest or manifest[key] is None:
             continue
@@ -130,7 +151,7 @@ def _check_manifest_declared_paths(pack_root: Path, prefix: str, manifest: dict[
             continue
         for raw in paths:
             candidate = Path(raw) if Path(raw).is_absolute() else (pack_root / raw)
-            if resolve_contained(pack_root, candidate) is None:
+            if resolve_contained(pack_root, candidate, resolved_root=root_resolved) is None:
                 notices.append(PluginNotice(
                     code="security:containment",
                     pack=prefix,
@@ -146,9 +167,11 @@ def _read_contained_json_dict(
     candidate: Path,
     *,
     resolved_root: Path | None = None,
-) -> tuple[dict[str, Any] | None, Literal["ok", "missing", "containment", "error"], str | None]:
+) -> tuple[dict[str, object] | None, Literal["ok", "missing", "containment", "error"], str | None]:
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     try:
-        root_resolved = resolved_root if resolved_root is not None else pack_root.resolve(strict=True)
+        if root_resolved is None:
+            raise OSError("cannot resolve pack root")
         logical_cand = candidate.resolve(strict=False)
         lexically_outside = not logical_cand.is_relative_to(root_resolved)
     except (OSError, RuntimeError, ValueError):
@@ -157,7 +180,7 @@ def _read_contained_json_dict(
         return None, "containment", f"escapes pack root {pack_root}"
     if not os.path.lexists(candidate):
         return None, "missing", f"file does not exist: {candidate}"
-    resolved = resolve_contained(pack_root, candidate)
+    resolved = resolve_contained(pack_root, candidate, resolved_root=root_resolved)
     if resolved is None:
         return None, "containment", f"resolves outside pack root {pack_root}"
     if not resolved.is_file():
@@ -180,13 +203,19 @@ def _extract_exec_surface_config(
     default_dir: Path | None,
     manifest_val: object,
     notices: list[PluginNotice],
-) -> tuple[bool, dict[str, Any], str, Path | None]:
-    cfg: dict[str, Any] = {}
+    resolved_root: Path | None = None,
+) -> tuple[bool, dict[str, object], str, Path | None]:
+    cfg: dict[str, object] = {}
     has_surface = False
     src_label = ""
     src_path: Path | None = None
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
 
-    if default_dir is not None and os.path.lexists(default_dir) and resolve_contained(pack_root, default_dir) is None:
+    if (
+        default_dir is not None
+        and os.path.lexists(default_dir)
+        and resolve_contained(pack_root, default_dir, resolved_root=root_resolved) is None
+    ):
         notices.append(PluginNotice(
             code="security:containment",
             pack=prefix,
@@ -195,7 +224,7 @@ def _extract_exec_surface_config(
             severity="error",
         ))
     elif os.path.lexists(default_file):
-        parsed, status, err = _read_contained_json_dict(pack_root, default_file, resolved_root=pack_root)
+        parsed, status, err = _read_contained_json_dict(pack_root, default_file, resolved_root=root_resolved)
         if status == "containment":
             notices.append(PluginNotice(
                 code="security:containment",
@@ -258,7 +287,7 @@ def _extract_exec_surface_config(
             raw_ref = manifest_val.strip()
             if raw_ref:
                 cand = Path(raw_ref) if Path(raw_ref).is_absolute() else (pack_root / raw_ref)
-                parsed, status, err = _read_contained_json_dict(pack_root, cand, resolved_root=pack_root)
+                parsed, status, err = _read_contained_json_dict(pack_root, cand, resolved_root=root_resolved)
                 if status == "containment":
                     notices.append(PluginNotice(
                         code="security:containment",
@@ -314,10 +343,11 @@ def _extract_exec_surface_config(
 def _detect_executable_surfaces(
     pack_root: Path,
     prefix: str,
-    manifest: dict[str, Any],
+    manifest: Mapping[str, object],
     *,
     approved: bool = False,
-) -> tuple[list[PluginNotice], bool, bool, dict[str, Any], dict[str, Any]]:
+    resolved_root: Path | None = None,
+) -> tuple[list[PluginNotice], bool, bool, dict[str, object], dict[str, object]]:
     notices: list[PluginNotice] = []
 
     has_hooks, hooks_cfg, hooks_src, hooks_path = _extract_exec_surface_config(
@@ -328,6 +358,7 @@ def _detect_executable_surfaces(
         default_dir=pack_root / "hooks",
         manifest_val=manifest.get("hooks"),
         notices=notices,
+        resolved_root=resolved_root,
     )
     if has_hooks and not approved:
         notices.append(PluginNotice(
@@ -349,6 +380,7 @@ def _detect_executable_surfaces(
         default_dir=None,
         manifest_val=manifest.get("mcpServers"),
         notices=notices,
+        resolved_root=resolved_root,
     )
     if has_mcp and not approved:
         notices.append(PluginNotice(
@@ -369,9 +401,12 @@ def _scan_skill_siblings(
     skill_dir: Path,
     prefix: str,
     notices: list[PluginNotice],
+    *,
+    resolved_root: Path | None = None,
 ) -> tuple[Path, ...]:
     """Validate sibling files in a skill folder for containment and collect companion scripts without executing them."""
     scripts: list[Path] = []
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     scripts_dir = skill_dir / "scripts"
     scripts_dir_resolved: Path | None = None
     if scripts_dir.is_dir():
@@ -386,7 +421,7 @@ def _scan_skill_siblings(
             if dname.startswith("."):
                 continue
             sub = current / dname
-            if resolve_contained(pack_root, sub) is None:
+            if resolve_contained(pack_root, sub, resolved_root=root_resolved) is None:
                 notices.append(PluginNotice(
                     code="security:containment",
                     pack=prefix,
@@ -405,7 +440,7 @@ def _scan_skill_siblings(
             if fname.startswith(".") or fname == "SKILL.md":
                 continue
             fpath = current / fname
-            resolved = resolve_contained(pack_root, fpath)
+            resolved = resolve_contained(pack_root, fpath, resolved_root=root_resolved)
             if resolved is None:
                 notices.append(PluginNotice(
                     code="security:containment",
@@ -447,7 +482,7 @@ def _fallback_command_description(body: str) -> str:
     return ""
 
 
-def _declared_dirs(pack_root: Path, manifest: dict[str, Any], key: str, defaults: tuple[str, ...]) -> list[Path]:
+def _declared_dirs(pack_root: Path, manifest: Mapping[str, object], key: str, defaults: tuple[str, ...]) -> list[Path]:
     raw = manifest.get(key)
     rels: list[str] = []
     if isinstance(raw, str) and raw.strip():
@@ -474,10 +509,12 @@ def _read_contained_plugin_md(
     prefix: str,
     notices: list[PluginNotice],
     kind: str,
+    *,
+    resolved_root: Path | None = None,
 ) -> tuple[Path, str] | None:
     if not os.path.lexists(md_path):
         return None
-    resolved_md = resolve_contained(pack_root, md_path)
+    resolved_md = resolve_contained(pack_root, md_path, resolved_root=resolved_root)
     if resolved_md is None:
         notices.append(PluginNotice(
             code="security:containment",
@@ -506,11 +543,14 @@ def _load_pack_skill_entries(
     seen_folds: dict[str, PluginSkillAsset],
     assets: list[PluginSkillAsset],
     notices: list[PluginNotice],
+    *,
+    resolved_root: Path | None = None,
 ) -> None:
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     for skills_dir in skill_roots:
         if not os.path.lexists(skills_dir):
             continue
-        resolved_skills = resolve_contained(pack_root, skills_dir)
+        resolved_skills = resolve_contained(pack_root, skills_dir, resolved_root=root_resolved)
         if resolved_skills is None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -528,7 +568,9 @@ def _load_pack_skill_entries(
             if not entry.name.startswith(".")
         )
         for entry in candidates:
-            asset = _load_single_pack_skill(pack_root, entry, prefix, seen_folds, notices)
+            asset = _load_single_pack_skill(
+                pack_root, entry, prefix, seen_folds, notices, resolved_root=root_resolved
+            )
             if asset is not None:
                 seen_folds[asset.item_name.casefold()] = asset
                 assets.append(asset)
@@ -540,8 +582,11 @@ def _load_single_pack_skill(
     prefix: str,
     seen_folds: dict[str, PluginSkillAsset],
     notices: list[PluginNotice],
+    *,
+    resolved_root: Path | None = None,
 ) -> PluginSkillAsset | None:
-    resolved_entry = resolve_contained(pack_root, entry)
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
+    resolved_entry = resolve_contained(pack_root, entry, resolved_root=root_resolved)
     if resolved_entry is None:
         notices.append(PluginNotice(
             code="security:containment",
@@ -553,7 +598,9 @@ def _load_single_pack_skill(
         return None
     if not resolved_entry.is_dir():
         return None
-    loaded_md = _read_contained_plugin_md(pack_root, entry / "SKILL.md", prefix, notices, "skill")
+    loaded_md = _read_contained_plugin_md(
+        pack_root, entry / "SKILL.md", prefix, notices, "skill", resolved_root=root_resolved
+    )
     if loaded_md is None:
         return None
     resolved_md, raw_text = loaded_md
@@ -594,7 +641,7 @@ def _load_single_pack_skill(
             severity="warning",
         ))
         return None
-    scripts = _scan_skill_siblings(pack_root, resolved_entry, prefix, notices)
+    scripts = _scan_skill_siblings(pack_root, resolved_entry, prefix, notices, resolved_root=root_resolved)
     platforms = _parse_platforms(meta.get("platforms", ""), resolved_md, prefix, notices)
     tools = tuple(_frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", "")))
     return PluginSkillAsset(
@@ -603,7 +650,7 @@ def _load_single_pack_skill(
         item_name=item_name,
         description=desc,
         path=resolved_md,
-        pack_root=pack_root.resolve(),
+        pack_root=root_resolved if root_resolved is not None else pack_root.resolve(),
         asset_kind="skill",
         platforms=platforms,
         requires_tools=tools,
@@ -618,11 +665,14 @@ def _load_pack_command_entries(
     seen_folds: dict[str, PluginSkillAsset],
     assets: list[PluginSkillAsset],
     notices: list[PluginNotice],
+    *,
+    resolved_root: Path | None = None,
 ) -> None:
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     for commands_dir in command_roots:
         if not os.path.lexists(commands_dir):
             continue
-        resolved_cmds = resolve_contained(pack_root, commands_dir)
+        resolved_cmds = resolve_contained(pack_root, commands_dir, resolved_root=root_resolved)
         if resolved_cmds is None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -639,7 +689,9 @@ def _load_pack_command_entries(
         else:
             continue
         for entry in cmd_entries:
-            asset = _load_single_pack_command(pack_root, entry, prefix, seen_folds, notices)
+            asset = _load_single_pack_command(
+                pack_root, entry, prefix, seen_folds, notices, resolved_root=root_resolved
+            )
             if asset is not None:
                 seen_folds[asset.item_name.casefold()] = asset
                 assets.append(asset)
@@ -651,10 +703,15 @@ def _load_single_pack_command(
     prefix: str,
     seen_folds: dict[str, PluginSkillAsset],
     notices: list[PluginNotice],
+    *,
+    resolved_root: Path | None = None,
 ) -> PluginSkillAsset | None:
     if entry.name.startswith(".") or entry.suffix.lower() != ".md":
         return None
-    loaded_md = _read_contained_plugin_md(pack_root, entry, prefix, notices, "command")
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
+    loaded_md = _read_contained_plugin_md(
+        pack_root, entry, prefix, notices, "command", resolved_root=root_resolved
+    )
     if loaded_md is None:
         return None
     resolved_md, raw_text = loaded_md
@@ -701,7 +758,7 @@ def _load_single_pack_command(
         item_name=item_name,
         description=desc,
         path=resolved_md,
-        pack_root=pack_root.resolve(),
+        pack_root=root_resolved if root_resolved is not None else pack_root.resolve(),
         asset_kind="command",
         platforms=platforms,
         requires_tools=tools,
@@ -712,15 +769,22 @@ def _load_pack_skills(
     pack_root: Path,
     prefix: str,
     notices: list[PluginNotice],
-    manifest: dict[str, Any] | None = None,
+    manifest: Mapping[str, object] | None = None,
+    *,
+    resolved_root: Path | None = None,
 ) -> tuple[PluginSkillAsset, ...]:
     assets: list[PluginSkillAsset] = []
     seen_folds: dict[str, PluginSkillAsset] = {}
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     manifest = manifest or {}
     skill_roots = _declared_dirs(pack_root, manifest, "skills", ("skills", ".agents/skills", ".claude/skills"))
     command_roots = _declared_dirs(pack_root, manifest, "commands", ("commands",))
-    _load_pack_skill_entries(pack_root, prefix, skill_roots, seen_folds, assets, notices)
-    _load_pack_command_entries(pack_root, prefix, command_roots, seen_folds, assets, notices)
+    _load_pack_skill_entries(
+        pack_root, prefix, skill_roots, seen_folds, assets, notices, resolved_root=root_resolved
+    )
+    _load_pack_command_entries(
+        pack_root, prefix, command_roots, seen_folds, assets, notices, resolved_root=root_resolved
+    )
     return tuple(assets)
 
 
@@ -728,10 +792,13 @@ def _load_pack_agents(
     pack_root: Path,
     prefix: str,
     notices: list[PluginNotice],
-    manifest: dict[str, Any] | None = None,
+    manifest: Mapping[str, object] | None = None,
+    *,
+    resolved_root: Path | None = None,
 ) -> tuple[PluginAgentAsset, ...]:
     assets: list[PluginAgentAsset] = []
     seen_folds: dict[str, PluginAgentAsset] = {}
+    root_resolved = _try_resolve_root(pack_root, resolved_root)
     manifest = manifest or {}
 
     agent_dirs = _declared_dirs(pack_root, manifest, "agents", ("agents", ".claude/agents"))
@@ -739,7 +806,7 @@ def _load_pack_agents(
     for agents_dir in agent_dirs:
         if not os.path.lexists(agents_dir):
             continue
-        resolved_agents = resolve_contained(pack_root, agents_dir)
+        resolved_agents = resolve_contained(pack_root, agents_dir, resolved_root=root_resolved)
         if resolved_agents is None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -756,7 +823,7 @@ def _load_pack_agents(
     for entry in entries:
         if entry.name.startswith(".") or entry.suffix.lower() != ".md":
             continue
-        resolved_md = resolve_contained(pack_root, entry)
+        resolved_md = resolve_contained(pack_root, entry, resolved_root=root_resolved)
         if resolved_md is None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -906,7 +973,7 @@ def load_plugin_pack(
             ))
             return None, notices
 
-    manifest, manifest_path, manifest_notices = load_manifest(resolved_root)
+    manifest, manifest_path, manifest_notices = load_manifest(resolved_root, resolved_root=resolved_root)
     notices.extend(manifest_notices)
     if manifest is None:
         return None, notices
@@ -951,13 +1018,13 @@ def load_plugin_pack(
 
     # Never pre-approve by folder name / plugin_id; invoke callback only with validated manifest prefix.
     is_exec_approved = exec_approved or (exec_approved_fn(prefix) if exec_approved_fn is not None else False)
-    notices.extend(_check_manifest_declared_paths(resolved_root, prefix, manifest))
+    notices.extend(_check_manifest_declared_paths(resolved_root, prefix, manifest, resolved_root=resolved_root))
     exec_notices, has_hooks, has_mcp, hooks_cfg, mcp_cfg = _detect_executable_surfaces(
-        resolved_root, prefix, manifest, approved=is_exec_approved
+        resolved_root, prefix, manifest, approved=is_exec_approved, resolved_root=resolved_root
     )
     notices.extend(exec_notices)
-    skills = _load_pack_skills(resolved_root, prefix, notices, manifest=manifest)
-    agents = _load_pack_agents(resolved_root, prefix, notices, manifest=manifest)
+    skills = _load_pack_skills(resolved_root, prefix, notices, manifest=manifest, resolved_root=resolved_root)
+    agents = _load_pack_agents(resolved_root, prefix, notices, manifest=manifest, resolved_root=resolved_root)
 
     if not enabled:
         notices.append(PluginNotice(
@@ -968,14 +1035,16 @@ def load_plugin_pack(
             severity="info",
         ))
 
+    raw_version = manifest.get("version")
+    raw_description = manifest.get("description")
     pack = PluginPack(
         prefix=prefix,
         root=resolved_root,
         source=source,
         plugin_id=plugin_id or prefix,
         name=raw_prefix.strip() if isinstance(raw_prefix, str) and raw_prefix.strip() else prefix,
-        version=manifest["version"] if isinstance(manifest.get("version"), str) else "",
-        description=manifest["description"] if isinstance(manifest.get("description"), str) else "",
+        version=raw_version if isinstance(raw_version, str) else "",
+        description=raw_description if isinstance(raw_description, str) else "",
         manifest_path=manifest_path,
         enabled=enabled,
         removable=removable,

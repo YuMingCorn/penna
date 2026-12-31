@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 from penna.config.primitives import env_items
 
@@ -101,8 +101,8 @@ class SettingDef:
 
     key: str
     env: str
-    parse: Callable[[str], Any]             # 環境變數文字 → 值；ValueError ＝ 這個值不合格，略過它
-    default: Callable[[], Any]
+    parse: Callable[[str], object]          # 環境變數文字 → 值；ValueError ＝ 這個值不合格，略過它
+    default: Callable[[], object]
     field: str = ""                         # Config 的欄位名稱；空字串＝同 key
     empty_ok: bool = False                  # 空字串也算有設（AGENT_LANGUAGE= 是關掉語言指示）
     local_only: bool = False                # 環境變數只給本機／OpenAI 相容端點用（OPENAI_*）；雲端 provider 絕不採用
@@ -119,11 +119,11 @@ class SourceInputs:
 
     real_env: Mapping[str, str] = field(default_factory=dict, repr=False)
     dotenv: tuple[DotenvFile, ...] = field(default=(), repr=False)
-    flags: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    flags: Mapping[str, object] = field(default_factory=dict, repr=False)
 
     @classmethod
     def collect(cls, names: frozenset[str], dotenv: Iterable[DotenvFile], injected: Iterable[str],
-                flags: Mapping[str, Any]) -> "SourceInputs":
+                flags: Mapping[str, object]) -> "SourceInputs":
         """Real environment = os.environ minus the names that were copied in from .env files (those are not real)."""
         skip = set(injected)
         return cls({k: v for k, v in env_items() if k in names and k not in skip},
@@ -143,7 +143,7 @@ def _env_candidate(d: SettingDef, source: str, raw: str | None, origin: str,
 
 
 def resolve_settings(defs: Mapping[str, SettingDef], keys: Iterable[str], inputs: SourceInputs,
-                     layers: Mapping[str, Mapping[str, Any]] | None = None, flag_names: Mapping[str, str] | None = None,
+                     layers: Mapping[str, Mapping[str, object]] | None = None, flag_names: Mapping[str, str] | None = None,
                      is_cloud: Callable[[Resolved], bool] = lambda _r: False, first: str = "provider",
                      generated: Collection[str] = ()) -> dict[str, Resolved]:
     """One `Resolved` record per key. `layers` is `Settings.layers` (JSON values per scope). Keys flagged
@@ -209,7 +209,7 @@ def visible_shadowed(resolved: Resolved) -> tuple[Candidate, ...]:
                  if not c.generated and not (resolved.generated and c.value == resolved.value))
 
 
-def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str, with_generated: bool = True) -> str:
+def shadow_summary(resolved: Resolved, fmt: Callable[..., str] = str, with_generated: bool = True) -> str:
     """「user 範圍的設定 = x；使用者 .env 的 AGENT_MODEL = y」: the values `resolved` hides, highest first. Empty when none.
     With `with_generated` False only the `visible_shadowed` ones are listed."""
     shown = resolved.shadowed if with_generated else visible_shadowed(resolved)
@@ -223,7 +223,7 @@ def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
     return [c for c in resolved.shadowed if c.source in JSON_SOURCES and not c.generated and c.value != resolved.value]
 
 
-def written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], str] = str) -> str:
+def written_value_notice(resolved: Resolved, written: str, fmt: Callable[..., str] = str) -> str:
     """After a write to scope `written`: empty when nothing above that scope supplies the key (the write is in force,
     or it cleared the key to a lower source), else why it is not.
     「但 local 範圍的設定優先，目前值維持 0.9」「但 環境變數 AGENT_MODEL 優先，目前值維持 qwen」."""
@@ -233,7 +233,7 @@ def written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], 
     return f"但 {who}優先，目前值維持 {fmt(resolved.value)}" if resolved.source in JSON_SOURCES         else f"但 {who} 優先，目前值維持 {fmt(resolved.value)}"
 
 
-def scoped_value_notice(key: str, by_scope: Mapping[str, Any], written: str, fmt: Callable[[Any], str] = str) -> str:
+def scoped_value_notice(key: str, by_scope: Mapping[str, object], written: str, fmt: Callable[..., str] = str) -> str:
     """`written_value_notice` for a value only the three JSON layers can carry (a model node, a role's route): `by_scope`
     is what each layer holds for `key` right now, the just-written one included. Same resolver, same sentence."""
     candidates = [Candidate("default", None)] + [Candidate(s, v) for s, v in by_scope.items() if s in JSON_SOURCES]

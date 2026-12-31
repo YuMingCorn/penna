@@ -353,9 +353,11 @@ def test_input_router_routes_mid_turn_btw_immediately_bypassing_queue() -> None:
             router._deliver("follow up message")
             assert seen == ["quick side question"]
             assert notices == ["用法：/btw <問題>"]
-            assert router.drain_steer() == ["follow up message"]
+            # Strict HoL FIFO: /help at head of line blocks plain text behind it until /help is drained.
+            assert router.drain_steer() == []
             held = router.take_held()
             assert held == ["/help"]
+            assert router.drain_steer() == ["follow up message"]
             assert router.prompts.empty()
 
     asyncio.run(_run())

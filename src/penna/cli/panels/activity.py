@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
@@ -45,6 +45,8 @@ from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,
+    IDLE,
+    LIVE_STATUSES,
     MAIN,
     QUEUED,
     RUNNING,
@@ -104,6 +106,7 @@ class ActivityItem:
     exit_code: int | None = None
     stop_reason: str = ""
     blocked_reason: str = ""
+    idle_reason: str = ""
     error: str = ""
 
 
@@ -135,24 +138,52 @@ def coerce_activity_item(raw: object) -> ActivityItem:
         exit_code=getattr(raw, "exit_code", None),
         stop_reason=str(getattr(raw, "stop_reason", "") or ""),
         blocked_reason=str(getattr(raw, "blocked_reason", "") or ""),
+        idle_reason=str(getattr(raw, "idle_reason", "") or ""),
         error=str(getattr(raw, "error", "") or ""),
     )
 
 
 DETAIL_WRAP_MAX_CHARS = 65_536
 
+_DetailCacheFp = tuple[int, str, str, int, str, str, int, str]
+
+
+def _detail_cache_fingerprint(raw_lines: Sequence[str]) -> _DetailCacheFp:
+    """Compute an O(1) structural fingerprint of raw log lines for detail-wrap caching."""
+    n_raw = len(raw_lines)
+    if not n_raw:
+        return (0, "", "", 0, "", "", 0, "")
+    first = str(raw_lines[0])
+    last = str(raw_lines[-1])
+    if n_raw > 2:
+        mid = str(raw_lines[n_raw // 2])
+        mid_len = len(mid)
+        mid_sample = mid[:64]
+    else:
+        mid_len = len(last)
+        half = mid_len // 2
+        mid_sample = last[half : half + 64]
+    return (
+        len(first),
+        first[:64],
+        first[-64:],
+        len(last),
+        last[:64],
+        last[-128:],
+        mid_len,
+        mid_sample,
+    )
+
 
 def _bounded_tail_lines(raw_lines: Sequence[str], max_chars: int = DETAIL_WRAP_MAX_CHARS) -> tuple[list[str], bool]:
     """Slice raw log lines to a bounded tail character budget without copying megabytes."""
     if not raw_lines:
         return [], False
-    total = sum(len(ln) for ln in raw_lines)
-    if total <= max_chars:
-        return [str(ln) for ln in raw_lines], False
     kept: list[str] = []
     used = 0
-    for raw in reversed(raw_lines):
-        s = str(raw)
+    truncated = False
+    for idx in range(len(raw_lines) - 1, -1, -1):
+        s = str(raw_lines[idx])
         if used + len(s) <= max_chars:
             kept.append(s)
             used += len(s)
@@ -160,9 +191,10 @@ def _bounded_tail_lines(raw_lines: Sequence[str], max_chars: int = DETAIL_WRAP_M
             rem = max(0, max_chars - used)
             if rem > 0 or not kept:
                 kept.append(s[-(rem or max_chars):])
+            truncated = True
             break
     kept.reverse()
-    return kept, True
+    return kept, truncated
 
 
 def _kind_badge(item: ActivityItem) -> tuple[str, str]:
@@ -196,6 +228,10 @@ def _display_status(item: ActivityItem) -> tuple[str, str]:
         if item.kind == "monitor" or item.is_monitor:
             return "監控中", MONITOR_COLOR
         return "執行中", OK
+    if item.status == IDLE:
+        if item.idle_reason == "question":
+            return "等待回覆", WARN
+        return "待機中", DIM
     if item.status == DONE:
         if item.kind in ("shell", "monitor") and item.exit_code is not None:
             return f"完成 ({item.exit_code})", MUTED
@@ -222,6 +258,8 @@ def _glyph(item: ActivityItem) -> tuple[str, str]:
         return "○", WARN
     if item.status == RUNNING:
         return "●", OK if "等待核准" not in item.activity else WARN
+    if item.status == IDLE:
+        return "◇", OK
     if item.status == DONE:
         return "✓", OK
     if item.status == FAILED:
@@ -241,7 +279,7 @@ def _matches_filter(item: ActivityItem, status_filter: StatusFilter) -> bool:
     if status_filter == "all":
         return True
     if status_filter == "active":
-        return item.status in ACTIVE_STATUSES
+        return item.status in LIVE_STATUSES
     if status_filter == "done":
         return item.status == DONE
     return item.status in (FAILED, STOPPED)
@@ -317,7 +355,7 @@ class ActivityPanel:
 
     def __init__(
         self,
-        fetch_items: Callable[[], Sequence[Any]],
+        fetch_items: Callable[[], Sequence[object]],
         fetch_log: Callable[[str], Sequence[str]] | None = None,
         *,
         fetch_timeline: Callable[[str], TimelineSnapshot | None] | None = None,
@@ -326,7 +364,7 @@ class ActivityPanel:
         clear_item: Callable[[str], bool | tuple[bool, str] | None] | None = None,
         detach_monitor: Callable[[str], bool | tuple[bool, str]] | None = None,
         slot_summary_fn: Callable[[], tuple[int, int, int]] | None = None,
-        fetch_named_agents: Callable[[], Sequence[Any]] | None = None,
+        fetch_named_agents: Callable[[], Sequence[object]] | None = None,
         refresh_interval_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         initial_id: str | None = None,
@@ -355,7 +393,7 @@ class ActivityPanel:
 
         self._all_items: list[ActivityItem] = []
         self.items: list[ActivityItem] = []
-        self.named_agents: list[Any] = []
+        self.named_agents: list[object] = []
         self.cursor = 0
         self.agent_cursor = 0
         self.tab: Literal["activity", "agents"] = "activity"
@@ -379,7 +417,7 @@ class ActivityPanel:
         self._detail_expanded: bool = False
         self._spill_cache: dict[tuple[str, str, int], str] = {}
         self._detail_console = Console(highlight=False)
-        self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[Fragments]] | None = None
+        self._detail_wrap_cache: tuple[str, int, int, _DetailCacheFp, list[Fragments]] | None = None
         self._detail_timeline_cache: tuple[str, int, int, bool, str, list[Fragments]] | None = None
         self._last_refresh = -1e9
         self.refresh()
@@ -394,7 +432,7 @@ class ActivityPanel:
     def refresh(self) -> None:
         try:
             raw_items = list(self._fetch_items())
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError) as exc:
             self.message = (ERROR, f"無法讀取背景活動清單：{exc}")
             return
         prev_id = self._selected_id
@@ -408,7 +446,7 @@ class ActivityPanel:
         if self._fetch_named_agents is not None:
             try:
                 self.named_agents = list(self._fetch_named_agents())
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError) as exc:
                 self.message = (ERROR, f"無法讀取具名代理清單：{exc}")
             if self.named_agents:
                 self.agent_cursor = min(self.agent_cursor, len(self.named_agents) - 1)
@@ -501,7 +539,7 @@ class ActivityPanel:
     def _can_stop(self, item: ActivityItem | None) -> bool:
         return bool(
             item is not None
-            and item.status in ACTIVE_STATUSES
+            and item.status in LIVE_STATUSES
             and self._stop_item is not None
             and (item.kind != "agent" or item.background or item.stoppable)
         )
@@ -509,7 +547,7 @@ class ActivityPanel:
     def _can_clear(self, item: ActivityItem | None) -> bool:
         return bool(
             item is not None
-            and item.status not in ACTIVE_STATUSES
+            and item.status not in LIVE_STATUSES
             and self._clear_item is not None
         )
 
@@ -524,7 +562,7 @@ class ActivityPanel:
 
     def _row_buttons(self, item: ActivityItem) -> tuple[ActionButton, ...]:
         btns: list[ActionButton] = [ActionButton("view", "檢視", primary=True)]
-        if item.status in ACTIVE_STATUSES:
+        if item.status in LIVE_STATUSES:
             if self._can_detach(item):
                 btns.append(ActionButton("detach", "解除監控"))
             if self._can_stop(item):
@@ -795,7 +833,7 @@ class ActivityPanel:
 
     def _run_action(
         self,
-        action: Callable[[str], Any],
+        action: Callable[[str], bool | tuple[bool, str] | None],
         target_id: str,
         *,
         error_prefix: str,
@@ -804,7 +842,7 @@ class ActivityPanel:
     ) -> None:
         try:
             res = action(target_id)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"{error_prefix} {target_id} 失敗：{exc}")
             return
         if isinstance(res, tuple):
@@ -916,7 +954,7 @@ class ActivityPanel:
                 try:
                     active_bg, max_bg, _total = self._slot_summary_fn()
                     slot_note = f" · slots {active_bg}/{max_bg}"
-                except Exception:  # noqa: BLE001
+                except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError):
                     slot_note = ""
             filter_label = STATUS_FILTER_LABELS[self.status_filter]
             filter_note = (
@@ -1077,22 +1115,17 @@ class ActivityPanel:
             try:
                 fetched = self._fetch_log(item.id)
                 raw_lines = fetched if isinstance(fetched, Sequence) and not isinstance(fetched, (str, bytes)) else list(fetched)
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
                 raw_lines = (f"（讀取輸出失敗：{exc}）",)
 
         n_raw = len(raw_lines)
-        text_len = sum(len(ln) for ln in raw_lines) if n_raw else 0
-        tail_fp: tuple[Any, ...] = (
-            n_raw,
-            str(raw_lines[0])[:64] if n_raw else "",
-            str(raw_lines[-1])[-128:] if n_raw else "",
-        )
+        tail_fp = _detail_cache_fingerprint(raw_lines)
         cached = self._detail_wrap_cache
         if (
             cached is not None
             and cached[0] == item.id
             and cached[1] == wrap_w
-            and cached[2] == text_len
+            and cached[2] == n_raw
             and cached[3] == tail_fp
         ):
             plain_lines = cached[4]
@@ -1106,7 +1139,7 @@ class ActivityPanel:
             if not wrapped:
                 wrapped = ["（尚無輸出或工具紀錄）"]
             plain_lines = [[("", line)] for line in wrapped]
-            self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, plain_lines)
+            self._detail_wrap_cache = (item.id, wrap_w, n_raw, tail_fp, plain_lines)
         err_text = " ".join(item.error.split())
         if item.status == FAILED and err_text:
             err_lines: list[Fragments] = [
@@ -1156,7 +1189,7 @@ class ActivityPanel:
             return None
         try:
             snapshot = self._fetch_timeline(item.id)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             return [[(ERROR, f"（讀取逐字稿失敗：{exc}）")]]
         if snapshot is None:
             return None

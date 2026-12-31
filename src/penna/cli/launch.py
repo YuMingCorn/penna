@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
+    from rich.console import Console
+
     from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
     from penna.cli.screen import FullScreen
     from penna.context.config import LoadedEnv
@@ -35,15 +37,26 @@ def wants_fullscreen(args: argparse.Namespace) -> bool:
 
 
 class _LazyConsole:
-    def __init__(self, **options) -> None:
-        self._options = options
-        self._console = None
+    def __init__(self, *, highlight: bool = True) -> None:
+        self._highlight = highlight
+        self._console: Console | None = None
 
-    def __getattr__(self, name: str):
+    def _get(self) -> Console:
         if self._console is None:
             from rich.console import Console
-            self._console = Console(**self._options)
-        return getattr(self._console, name)
+
+            self._console = Console(highlight=self._highlight)
+        return self._console
+
+    @property
+    def encoding(self) -> str:
+        return self._get().encoding
+
+    def print(self, *objects: object, end: str = "\n") -> None:
+        self._get().print(*objects, end=end)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._get(), name)
 
 
 def load_startup_env(restricted: bool) -> LoadedEnv:
@@ -261,8 +274,12 @@ def _exit_interrupted(*, force: bool = False) -> None:
     sys.exit(130)
 
 
-def _import_asyncio_deferring_sigint() -> ModuleType:
-    """Import asyncio while deferring SIGINT to avoid the Windows Python 3.11 ssl import TypeError."""
+def _start_asyncio_runner_deferring_sigint() -> asyncio.Runner:
+    """Import asyncio and initialize its event loop while deferring SIGINT.
+
+    Prevents the Windows Python 3.11 ssl import TypeError and half-constructed
+    ProactorEventLoop._ssock AttributeError during GC if Ctrl+C hits early startup.
+    """
     import signal
 
     interrupted = False
@@ -280,14 +297,25 @@ def _import_asyncio_deferring_sigint() -> ModuleType:
             installed = True
     except (ValueError, OSError):
         pass
+    runner: asyncio.Runner | None = None
+    ready = False
     try:
         import asyncio
+
+        created = asyncio.Runner()
+        runner = created
+        created.get_loop()
+        ready = True
     finally:
-        if installed and prev_handler is not None:
-            signal.signal(signal.SIGINT, prev_handler)
+        try:
+            if (not ready or interrupted) and runner is not None:
+                runner.close()
+        finally:
+            if installed and prev_handler is not None:
+                signal.signal(signal.SIGINT, prev_handler)
     if interrupted:
         raise KeyboardInterrupt
-    return asyncio
+    return created
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:
@@ -351,11 +379,9 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                     early_alt = _emit_early_startup_frame()
                     if early_alt:
                         boot.mark("early_frame")
-                    asyncio = _import_asyncio_deferring_sigint()
-
                     workdir = target_workdir
-                    rc = asyncio.run(
-                        run_fullscreen(
+                    with _start_asyncio_runner_deferring_sigint() as runner:
+                        coro = run_fullscreen(
                             args,
                             boot,
                             workdir,
@@ -363,7 +389,10 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                             loaded_env=loaded_env,
                             early_handoff=handoff,
                         )
-                    )
+                        try:
+                            rc = runner.run(coro)
+                        finally:
+                            coro.close()
                 finally:
                     if early_alt and not handoff.handed_off:
                         _leave_early_startup_frame()
@@ -397,7 +426,7 @@ def _ensure_import_lock() -> threading.Lock:
     return _IMPORT_LOCK
 
 
-def _import_app():
+def _import_app() -> ModuleType:
     with _ensure_import_lock():
         import penna.cli.app as app_mod
     return app_mod
@@ -629,10 +658,10 @@ async def run_fullscreen(
             if sigint_guard.aborted:
                 rc = 130
                 return rc
-            rc = await app.run_session(
+            rc = int(await app.run_session(
                 args, boot, console, agent, cfg,
                 screen=screen, startup_notices=startup_buf,
-            )
+            ))
             return rc
         except asyncio.CancelledError:
             if not (sigint_guard.aborted or screen.forced_exit_requested):

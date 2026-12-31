@@ -7,7 +7,7 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, Never
@@ -57,6 +57,10 @@ class DeferredEchoPrompt:
 
 if TYPE_CHECKING:
     from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.completion import Completion
+    from prompt_toolkit.key_binding.key_bindings import NotImplementedOrNone
+    from prompt_toolkit.layout.controls import GetLinePrefixCallable
+    from prompt_toolkit.mouse_events import MouseEvent
     from prompt_toolkit.widgets import SearchToolbar
 
     from penna.cli.ask_form import QuestionForm
@@ -147,15 +151,22 @@ class OutputControl(UIControl):
             rows = split_lines(panel.render(width - 1, height))
             cursor = caret_point(rows)
             self.has_caret = cursor is not None
-            return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)),
-                             cursor_position=cursor, show_cursor=cursor is not None)
+            return UIContent(
+                get_line=lambda i: FormattedText(rows[i]) if i < len(rows) else FormattedText(),
+                line_count=max(1, len(rows)),
+                cursor_position=cursor,
+                show_cursor=cursor is not None,
+            )
         self.has_caret = False
         self.screen.resize(width, height)
         rows = self.screen.transcript.with_dropped_notice(self.screen.transcript.view())
-        return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)),
-                         show_cursor=False)
+        return UIContent(
+            get_line=lambda i: FormattedText(rows[i]) if i < len(rows) else FormattedText(),
+            line_count=max(1, len(rows)),
+            show_cursor=False,
+        )
 
-    def mouse_handler(self, mouse_event):
+    def mouse_handler(self, mouse_event: MouseEvent) -> NotImplementedOrNone:
         if mouse_event.event_type == MouseEventType.SCROLL_UP:
             self.screen.scroll(WHEEL_ROWS)
             return None
@@ -175,12 +186,18 @@ class WaitingControl(UIControl):
             return waiting_rows([], [], width, ordered=s.waiting_ordered())
         return waiting_rows(*s.waiting(), width)
 
-    def preferred_height(self, width, max_available_height, wrap_lines, get_line_prefix) -> int:
+    def preferred_height(
+        self,
+        width: int,
+        max_available_height: int,
+        wrap_lines: bool,
+        get_line_prefix: GetLinePrefixCallable | None,
+    ) -> int:
         return len(self._rows(width))
 
     def create_content(self, width: int, height: int) -> UIContent:
         rows = self._rows(width)
-        return UIContent(get_line=lambda i: rows[i], line_count=len(rows))
+        return UIContent(get_line=lambda i: FormattedText(rows[i]), line_count=len(rows))
 
 
 class CompletionMenuControl(UIControl):
@@ -192,7 +209,7 @@ class CompletionMenuControl(UIControl):
         self._last_state_id: int | None = None
         self._last_visible_count = 0
 
-    def _window_spec(self, max_available_height: int | None = None) -> tuple[list[Any], int | None, int, bool]:
+    def _window_spec(self, max_available_height: int | None = None) -> tuple[list[Completion], int | None, int, bool]:
         buf = self.screen.input_area.buffer
         state = buf.complete_state
         if self.screen.question is not None or state is None or not state.completions:
@@ -210,7 +227,7 @@ class CompletionMenuControl(UIControl):
 
         try:
             term_rows = self.screen.app.output.get_size().rows
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, AttributeError):
             term_rows = max_available_height or 24
 
         input_rows = min(10, max(1, buf.document.line_count))
@@ -239,7 +256,13 @@ class CompletionMenuControl(UIControl):
         self._last_visible_count = visible_count
         return completions, selected, visible_count, has_overflow
 
-    def preferred_height(self, width, max_available_height, wrap_lines, get_line_prefix) -> int:
+    def preferred_height(
+        self,
+        width: int,
+        max_available_height: int,
+        wrap_lines: bool,
+        get_line_prefix: GetLinePrefixCallable | None,
+    ) -> int:
         completions, _, visible_count, has_overflow = self._window_spec(max_available_height)
         if not completions:
             return 0
@@ -248,7 +271,7 @@ class CompletionMenuControl(UIControl):
     def create_content(self, width: int, height: int) -> UIContent:
         completions, selected, visible_count, has_overflow = self._window_spec(None)
         if not completions:
-            return UIContent(get_line=lambda i: [], line_count=0)
+            return UIContent(get_line=lambda i: FormattedText(), line_count=0)
 
         w = max(1, width)
         top = self._scroll_top
@@ -301,9 +324,12 @@ class CompletionMenuControl(UIControl):
             ind = f"  ↑↓ 捲動（{selected + 1}/{total}）" if selected is not None else f"  ↑↓ 捲動（共 {total} 項）"
             rows.append([("dim", cut_cells(ind, w))])
 
-        return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=len(rows))
+        return UIContent(
+            get_line=lambda i: FormattedText(rows[i]) if i < len(rows) else FormattedText(),
+            line_count=len(rows),
+        )
 
-    def mouse_handler(self, mouse_event):
+    def mouse_handler(self, mouse_event: MouseEvent) -> NotImplementedOrNone:
         buf = self.screen.input_area.buffer
         state = buf.complete_state
         if self.screen.question is not None or state is None or not state.completions:
@@ -333,7 +359,7 @@ class Question:
     free_mode: bool = False
     default: str = ""
     quiet_since: float = 0.0
-    future: asyncio.Future | None = None
+    future: asyncio.Future[str] | None = None
     on_highlight: Callable[[Choice], None] | None = None     # 上下移到另一個選項時呼叫（即時預覽）
     scroll_top: int = 0
 

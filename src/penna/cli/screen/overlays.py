@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import FormattedText
@@ -42,12 +42,18 @@ if TYPE_CHECKING:
     from penna.cli.clipboard import ClipboardReadResult
     from penna.cli.panels.btw import BtwOverlayState
     from penna.cli.screen.controls import Question
-    from penna.cli.tui_state import Activity, AppState
+    from penna.cli.tui_state import Activity, AppState, RunningTool
     from penna.utils.attachments import UserAttachment
 
     class _ClipboardApi(Protocol):
         def copy_text(self, text: str, *, stream: object = None) -> tuple[bool, str]: ...
         def read_clipboard_content(self, *, platform: str | None = None) -> ClipboardReadResult: ...
+
+    class DraftItemLike(Protocol):
+        @property
+        def text(self) -> str: ...
+        @property
+        def attachments(self) -> tuple[UserAttachment, ...]: ...
 
 
 SHORTCUTS: tuple[tuple[str, str], ...] = (
@@ -91,7 +97,7 @@ def activity_fragments(
     width: int,
     *,
     activity: Activity,
-    tools: tuple[Any, ...],
+    tools: Sequence[RunningTool],
     request_started: float | None,
     spin: int,
     spec: SpinnerSpec,
@@ -121,6 +127,7 @@ def activity_fragments(
     else:
         count_suffix = ""
 
+    started: float | None
     if tools and tools[-1].started is not None:
         started = tools[-1].started
     elif activity.thinking_started is not None:
@@ -639,16 +646,30 @@ def apply_prefill_text(
 
 def apply_restore_draft(
     buf: Buffer,
-    drained: list[str],
+    drained: Sequence[str | DraftItemLike],
     collapse_fn: Callable[[str], str],
     set_swapping: Callable[[bool], None],
     on_changed: Callable[[Buffer], None],
+    *,
+    attach_fn: Callable[[Sequence[UserAttachment]], list[str]] | None = None,
 ) -> str | None:
-    """Refill an empty composer with the last drained prompt or return a non-destructive notice."""
+    """Refill an empty composer with the last drained prompt (and attachments) or return a notice."""
     if not drained:
         return None
     if not buf.text.strip():
-        apply_prefill_text(buf, drained[-1], collapse_fn, set_swapping, on_changed)
+        last = drained[-1]
+        if isinstance(last, str):
+            text = last
+        else:
+            raw_text = last.text
+            atts = last.attachments
+            if atts and attach_fn is not None:
+                markers = attach_fn(atts)
+                prefix = " ".join(markers)
+                text = f"{prefix} {raw_text}".strip() if (prefix and raw_text) else (prefix or raw_text)
+            else:
+                text = raw_text
+        apply_prefill_text(buf, text, collapse_fn, set_swapping, on_changed)
         if len(drained) > 1:
             return f"已退隊 {len(drained)} 筆待處理項目（最後一筆已回填）"
         return None

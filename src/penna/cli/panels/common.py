@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from rich.console import Console, RenderableType
@@ -209,9 +210,10 @@ def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]
     return lines
 
 
-def split_lines(frags: Fragments) -> list[Fragments]:
+def split_lines(frags: Sequence[tuple[str, str] | tuple[str, str, object]]) -> list[Fragments]:
     lines: list[Fragments] = [[]]
-    for style, text in frags:
+    for frag in frags:
+        style, text = frag[0], frag[1]
         for i, part in enumerate(text.split("\n")):
             if i:
                 lines.append([])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import re
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from itertools import chain, groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from penna.cli.screen.fullscreen import FullScreen
 
 Fragments = list[tuple[str, str]]
+RowFragments = Sequence[tuple[str, str]]
 
 MAX_LINES = 5000
 WAITING_SHOWN = 2
@@ -34,7 +35,7 @@ def _has_escapes(text: str) -> bool:
     return "\x1b" in text or "\x01" in text or "\x9b" in text
 
 
-def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
+def wrap_fragments(frags: Sequence[tuple[str, str]], width: int) -> list[Fragments]:
     width = max(1, width)
     if sum(len(t) for _, t in frags) <= width and all(t.isascii() for _, t in frags):
         return [list(frags)]
@@ -404,7 +405,7 @@ class Transcript:
     def _count(self) -> int:
         return len(self.lines) + (1 if self.open else 0)
 
-    def _rows_of(self, k: int):
+    def _rows_of(self, k: int) -> Sequence[RowFragments]:
         if k < len(self.lines):
             w = self.wraps[k]
             if w is None or w[0] != self.width:
@@ -413,15 +414,15 @@ class Transcript:
             return w[1]
         return self._ensure_open_rows()
 
-    def _tail(self) -> tuple[list, int, int]:
+    def _tail(self) -> tuple[list[RowFragments], int, int]:
         need, width, wraps = self.height, self.width, self.wraps
         closed = len(wraps)
-        chunks = []
+        chunks: list[Sequence[RowFragments]] = []
         got = 0
         k = closed + (1 if self.open else 0) - 1
         while k >= 0:
             w = wraps[k] if k < closed else None
-            rows = w[1] if w is not None and w[0] == width else self._rows_of(k)
+            rows: Sequence[RowFragments] = w[1] if w is not None and w[0] == width else self._rows_of(k)
             chunks.append(rows)
             got += len(rows)
             if got >= need:
@@ -430,8 +431,8 @@ class Transcript:
         skip = max(0, got - need)
         return list(chain.from_iterable(reversed(chunks)))[skip:], max(k, 0), skip
 
-    def _gather(self, k: int, r: int, limit: int) -> list:
-        out: list = []
+    def _gather(self, k: int, r: int, limit: int) -> list[RowFragments]:
+        out: list[RowFragments] = []
         n = self._count()
         while k < n:
             rows = self._rows_of(k)

@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
 
 from penna.runtime.subagent.transcript import SubagentTimeline, TimelineSnapshot
 from penna.runtime.usage import UsageTracker
@@ -24,8 +23,9 @@ DONE_VISIBLE_S = 5.0
 SYSTEM_DONE_VISIBLE_S = 3.0
 KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
-RUNNING, QUEUED, DONE, FAILED, STOPPED = "running", "queued", "done", "failed", "stopped"
+RUNNING, QUEUED, IDLE, DONE, FAILED, STOPPED = "running", "queued", "idle", "done", "failed", "stopped"
 ACTIVE_STATUSES = frozenset({RUNNING, QUEUED})
+LIVE_STATUSES = frozenset({RUNNING, QUEUED, IDLE})
 MAIN = "main"
 SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "recall", "hook"})
 LONG_LIVED_KINDS = frozenset({"agent", "shell", "monitor"})
@@ -35,7 +35,7 @@ def _fmt_k(n: int) -> str:
     return fmt_tokens_si(n)
 
 
-def _args_summary(args: dict[str, Any]) -> str:
+def _args_summary(args: Mapping[str, object]) -> str:
     if not args:
         return ""
     val = next(iter(args.values())) if len(args) == 1 else ", ".join(f"{k}={v!r}" for k, v in args.items())
@@ -71,6 +71,11 @@ class AgentEntry:
     ended: Callable[[], str | None] | None = field(default=None, repr=False)   # 背景任務已結束時回傳狀態；開始前就被停掉時靠它收尾
     log: list[str] = field(default_factory=list, repr=False)    # 逐字稿：工具呼叫、結果第一行、最後報告
     timeline: SubagentTimeline = field(default_factory=SubagentTimeline, repr=False)
+    tombstoned: bool = False
+    idle_reason: str = ""
+    wake_count: int = 0
+    hop_count: int = 0
+    worktree_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,11 +99,17 @@ class AgentRow:
     finished_at: float | None = None
     blocked_reason: str = ""
     error: str = ""
+    tombstoned: bool = False
+    idle_reason: str = ""
+    wake_count: int = 0
+    hop_count: int = 0
+    worktree_id: str = ""
 
 
 class AgentRegistry:
     def __init__(self) -> None:
         self._entries: dict[str, AgentEntry] = {}
+        self._tombstoned_ids: set[str] = set()
         self._born = (time.monotonic(), time.time())    # 登記表隨 session 建立：main 的「自 …」與時間從這裡算
         self._listeners: list[Callable[[], None]] = []
 
@@ -131,6 +142,8 @@ class AgentRegistry:
     def start(self, name: str, *, title: str = "", description: str = "", model: str = "", background: bool = False,
               usage: UsageTracker | None = None, stop: Callable[[], bool] | None = None,
               kind: str = "agent", long_lived: bool | None = None) -> AgentEntry:
+        if self.is_tombstoned(name):
+            raise RuntimeError(f"cannot revive tombstoned subagent {name!r}")
         is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
         initial_activity = "思考中" if kind == "agent" else ""
         entry = AgentEntry(
@@ -153,6 +166,8 @@ class AgentRegistry:
         long_lived: bool | None = None,
     ) -> str:
         """登記短促系統活動或背景活動（summary/memory/recall/hook/shell）。"""
+        if self.is_tombstoned(activity_id):
+            raise RuntimeError(f"cannot revive tombstoned activity {activity_id!r}")
         is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
         stop_cb: Callable[[], bool] | None = None
         if cancel_fn is not None:
@@ -190,10 +205,13 @@ class AgentRegistry:
         blocked_reason: str | None = None,
     ) -> None:
         entry = self._entries.get(name)
-        if entry is None or entry.status not in ACTIVE_STATUSES:
+        if entry is None or entry.tombstoned or self.is_tombstoned(name) or entry.status not in LIVE_STATUSES:
             return
         prev = (entry.status, entry.blocked_reason, entry.activity)
         entry.status = status
+        if status == RUNNING:
+            entry.idle_reason = ""
+            entry.finished = None
         if blocked_reason is not None:
             entry.blocked_reason = blocked_reason
         elif status == RUNNING or status in (DONE, FAILED, STOPPED):
@@ -205,6 +223,81 @@ class AgentRegistry:
         if (entry.status, entry.blocked_reason, entry.activity) != prev:
             self._notify()
 
+    def set_idle(
+        self,
+        entry_id: str,
+        *,
+        reason: str = "turn_complete",
+        activity: str = "待機中",
+        worktree_id: str = "",
+    ) -> None:
+        """Transition a live entry to non-terminal ``idle`` without evicting it."""
+        entry = self._entries.get(entry_id)
+        if entry is None or entry.tombstoned or self.is_tombstoned(entry_id) or entry.status not in LIVE_STATUSES:
+            return
+        entry.status = IDLE
+        entry.idle_reason = reason
+        entry.activity = activity
+        entry.blocked_reason = ""
+        entry.finished = None
+        if worktree_id:
+            entry.worktree_id = worktree_id
+        self._notify()
+
+    def mark_tombstoned(self, entry_id: str, *, reason: str = "cancelled") -> None:
+        """Mark an entry irreversibly tombstoned so it can never return to active or idle."""
+        if not entry_id:
+            return
+        self._tombstoned_ids.add(entry_id)
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return
+        entry.tombstoned = True
+        if entry.status in LIVE_STATUSES:
+            entry.status = STOPPED
+            entry.finished = time.monotonic()
+            entry.activity = ""
+            entry.blocked_reason = ""
+            entry.stop = None
+            entry.ended = None
+            if reason:
+                entry.error = _short_error(reason)
+            entry.timeline.finish(STOPPED, reason=entry.error)
+            self._evict_finished()
+        elif reason and not entry.error:
+            entry.error = _short_error(reason)
+        self._notify()
+
+    def is_tombstoned(self, entry_id: str) -> bool:
+        """Return True if ``entry_id`` has been marked irreversibly tombstoned."""
+        if not entry_id:
+            return False
+        if entry_id in self._tombstoned_ids:
+            return True
+        entry = self._entries.get(entry_id)
+        return bool(entry is not None and entry.tombstoned)
+
+    def update_counts(
+        self,
+        entry_id: str,
+        *,
+        wake_count: int | None = None,
+        hop_count: int | None = None,
+    ) -> None:
+        """Update cumulative wake/hop counters displayed in snapshots."""
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return
+        changed = False
+        if wake_count is not None and entry.wake_count != wake_count:
+            entry.wake_count = wake_count
+            changed = True
+        if hop_count is not None and entry.hop_count != hop_count:
+            entry.hop_count = hop_count
+            changed = True
+        if changed:
+            self._notify()
+
     def set_model(self, name: str, model: str) -> None:
         entry = self._entries.get(name)
         if entry is not None and model and entry.model != model:
@@ -213,7 +306,7 @@ class AgentRegistry:
 
     def finish_activity(self, activity_id: str, *, status: str = DONE, summary: str = "") -> None:
         entry = self._entries.get(activity_id)
-        if entry is None or entry.status not in ACTIVE_STATUSES:
+        if entry is None or entry.status not in LIVE_STATUSES:
             return
         entry.status = status
         entry.finished = time.monotonic()
@@ -231,14 +324,14 @@ class AgentRegistry:
     def cancel_activity(self, activity_id: str) -> bool:
         """取消執行中的系統活動並立即收斂至 STOPPED；若為長任務則轉呼叫其 stop handle。"""
         entry = self._entries.get(activity_id)
-        if entry is None or entry.status not in ACTIVE_STATUSES:
+        if entry is None or entry.status not in LIVE_STATUSES:
             return False
         stop_cb = entry.stop
         if entry.long_lived:
             return bool(stop_cb is not None and stop_cb())
         if stop_cb is not None:
             stop_cb()
-        if entry.status in ACTIVE_STATUSES:
+        if entry.status in LIVE_STATUSES:
             self.finish_activity(activity_id, status=STOPPED, summary="已取消")
         return True
 
@@ -327,7 +420,7 @@ class AgentRegistry:
 
     def finish(self, name: str, status: str, reason: str = "") -> None:
         entry = self._entries.get(name)
-        if entry is None or entry.status not in ACTIVE_STATUSES:
+        if entry is None or entry.status not in LIVE_STATUSES:
             return
         clean_reason = _short_error(reason) if reason else ""
         if status == FAILED:
@@ -347,12 +440,12 @@ class AgentRegistry:
 
     def stop(self, name: str) -> bool:
         entry = self._entries.get(name)
-        return bool(entry and entry.status in ACTIVE_STATUSES and entry.stop is not None and entry.stop())
+        return bool(entry and entry.status in LIVE_STATUSES and entry.stop is not None and entry.stop())
 
     def clear(self, name: str) -> None:
-        """使用者按 x 提早清除已結束列；執行中的列不會被清掉。"""
+        """使用者按 x 提早清除已結束列；執行中或待機中的列不會被清掉。"""
         entry = self._entries.get(name)
-        if entry is not None and name != MAIN and entry.status not in ACTIVE_STATUSES:
+        if entry is not None and name != MAIN and entry.status not in LIVE_STATUSES:
             del self._entries[name]
             self._notify()
 
@@ -366,7 +459,7 @@ class AgentRegistry:
                 self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
-            if entry.finished is not None and not pause_eviction:
+            if entry.status != IDLE and entry.finished is not None and not pause_eviction:
                 if entry.long_lived and entry.status in (DONE, STOPPED, FAILED):
                     if now >= entry.finished + DONE_VISIBLE_S:
                         continue
@@ -380,8 +473,10 @@ class AgentRegistry:
                 background=entry.background, status=entry.status, activity=entry.activity,
                 since_wall=entry.started_wall, elapsed_s=max(0.0, end - entry.started),
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,
-                stoppable=entry.status in ACTIVE_STATUSES and entry.stop is not None,
+                stoppable=entry.status in LIVE_STATUSES and entry.stop is not None,
                 kind=entry.kind, long_lived=entry.long_lived, finished_at=entry.finished,
                 blocked_reason=entry.blocked_reason, error=entry.error,
+                tombstoned=entry.tombstoned, idle_reason=entry.idle_reason,
+                wake_count=entry.wake_count, hop_count=entry.hop_count, worktree_id=entry.worktree_id,
             ))
         return rows

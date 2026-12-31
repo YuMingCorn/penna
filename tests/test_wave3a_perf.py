@@ -102,18 +102,30 @@ def test_model_messages_preserves_identity_and_tracks_prefix_epoch(tmp_path: Pat
     assert v7[0] is not v6[0]
     assert v7[0]["content"] == "summary"
 
-    # reload_from_disk clears cached view and bumps prefix_epoch.
+    # Unchanged reload_from_disk preserves cached view and prefix_epoch; external disk change bumps prefix_epoch.
     epoch_before_reload = session.prefix_epoch
+    session.reload_from_disk()
+    v8_same = session.model_messages()
+    assert session.prefix_epoch == epoch_before_reload
+    assert v8_same == v7
+    assert v8_same[0] is v7[0]
+
+    other = Session.load(tmp_path, session.id)
+    try:
+        other.append({"role": "assistant", "content": "external reply"})
+    finally:
+        other.close()
     session.reload_from_disk()
     v8 = session.model_messages()
     assert session.prefix_epoch == epoch_before_reload + 1
-    assert v8 == v7
+    assert len(v8) == 2
+    assert v8[-1]["content"] == "external reply"
     # Direct same-length list reassignment is detected via list identity check.
     epoch_before_reassign = session.prefix_epoch
-    session.messages = [{"role": "user", "content": "reassigned"}]
+    session.messages = [{"role": "user", "content": "reassigned"}, {"role": "assistant", "content": "reassigned-2"}]
     v9 = session.model_messages()
     assert session.prefix_epoch == epoch_before_reassign + 1
-    assert v9 == [{"role": "user", "content": "reassigned"}]
+    assert v9 == [{"role": "user", "content": "reassigned"}, {"role": "assistant", "content": "reassigned-2"}]
     assert v9[0] is not v8[0]
 
 

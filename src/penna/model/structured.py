@@ -6,21 +6,22 @@ import copy
 import json
 import math
 import re
-from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
     from penna.model.sampling import Sampling
+    from penna.utils.events import Event
 
 
 class _StreamableModel(Protocol):
     @property
-    def stream(self) -> Callable[..., AsyncIterator[Any]]: ...
+    def stream(self) -> Callable[..., AsyncIterator[Event]]: ...
 
 STRUCTURED_OUTPUT_REJECTED_KEYS: frozenset[str] = frozenset({
     "response_format",
@@ -60,7 +61,7 @@ class OutputSchema:
     """Typed contract for schema-constrained model outputs (ADR 0004)."""
 
     name: str
-    schema: dict[str, Any]
+    schema: dict[str, object]
     strict: bool = True
 
     def __post_init__(self) -> None:
@@ -73,7 +74,7 @@ class OutputSchema:
         object.__setattr__(self, "schema", copy.deepcopy(self.schema))
         object.__setattr__(self, "strict", bool(self.strict))
 
-    def to_openai_response_format(self) -> dict[str, Any]:
+    def to_openai_response_format(self) -> dict[str, object]:
         """OpenAI / vLLM / SGLang / llama.cpp / LM Studio Chat Completions `response_format`."""
         return {
             "type": "json_schema",
@@ -84,18 +85,18 @@ class OutputSchema:
             },
         }
 
-    def to_ollama_format(self) -> dict[str, Any]:
+    def to_ollama_format(self) -> dict[str, object]:
         """Ollama `format` parameter accepting the raw JSON schema object."""
         return copy.deepcopy(self.schema)
 
-    def to_gemini_config(self) -> dict[str, Any]:
+    def to_gemini_config(self) -> dict[str, object]:
         """Gemini `generationConfig` structured-output fields."""
         return {
             "responseMimeType": "application/json",
             "responseSchema": _strip_meta_schema(self.schema),
         }
 
-    def to_codex_text_format(self) -> dict[str, Any]:
+    def to_codex_text_format(self) -> dict[str, object]:
         """OpenAI Responses API `text.format` structured-output descriptor."""
         return {
             "type": "json_schema",
@@ -154,14 +155,14 @@ def matches_structured_rejection(message: str, param_tokens: tuple[str, ...], *,
     return status == 422 or bool(_SCHEMA_REJECT_PHRASE_RX.search(text))
 
 
-def append_system_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+def append_system_instruction(messages: list[dict[str, object]], instruction: str) -> list[dict[str, object]]:
     """Return a shallow copy of `messages` with `instruction` appended to the system prompt."""
     if not instruction:
         return messages
     for idx, msg in enumerate(messages):
         if msg.get("role") == "system":
             existing = msg.get("content")
-            merged: str | list[Any]
+            merged: str | list[object]
             if isinstance(existing, str):
                 merged = f"{existing}\n\n{instruction}" if existing else instruction
             elif isinstance(existing, list):
@@ -174,20 +175,19 @@ def append_system_instruction(messages: list[dict[str, Any]], instruction: str) 
 
 def call_stream(
     model: _StreamableModel,
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
     *,
     output_schema: OutputSchema | None = None,
     sampling: Sampling | None = None,
-) -> AsyncIterator[Any]:
+) -> AsyncIterator[Event]:
     """Invoke `model.stream(...)`, forwarding optional kwargs only when accepted by the model."""
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, object] = {}
     if sampling is not None and accepts_kwarg(model.stream, "sampling"):
         kwargs["sampling"] = sampling
     if output_schema is not None and accepts_kwarg(model.stream, "output_schema"):
         kwargs["output_schema"] = output_schema
-    stream: AsyncIterator[Any] = model.stream(messages, tools, **kwargs)
-    return stream
+    return model.stream(messages, tools, **kwargs)
 
 
 def extract_structured_json(text: str) -> object:
@@ -250,7 +250,7 @@ def _check_type(value: object, expected: object, path: str) -> list[str]:
     return []
 
 
-def _check_object(value: dict[str, Any], schema: Mapping[str, Any], path: str) -> list[str]:
+def _check_object(value: Mapping[object, object], schema: Mapping[object, object], path: str) -> list[str]:
     errors: list[str] = []
     required = schema.get("required")
     if isinstance(required, list):
@@ -273,7 +273,7 @@ def _check_object(value: dict[str, Any], schema: Mapping[str, Any], path: str) -
     return errors
 
 
-def _check_array(value: list[Any], schema: Mapping[str, Any], path: str) -> list[str]:
+def _check_array(value: list[object], schema: Mapping[object, object], path: str) -> list[str]:
     errors: list[str] = []
     min_items = schema.get("minItems")
     if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
@@ -288,7 +288,7 @@ def _check_array(value: list[Any], schema: Mapping[str, Any], path: str) -> list
     return errors
 
 
-def _check_string(value: str, schema: Mapping[str, Any], path: str) -> list[str]:
+def _check_string(value: str, schema: Mapping[object, object], path: str) -> list[str]:
     errors: list[str] = []
     min_len = schema.get("minLength")
     if isinstance(min_len, int) and not isinstance(min_len, bool) and len(value) < min_len:
@@ -306,7 +306,7 @@ def _check_string(value: str, schema: Mapping[str, Any], path: str) -> list[str]
     return errors
 
 
-def _check_number(value: int | float, schema: Mapping[str, Any], path: str) -> list[str]:
+def _check_number(value: int | float, schema: Mapping[object, object], path: str) -> list[str]:
     errors: list[str] = []
     minimum = schema.get("minimum")
     if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and value < minimum:

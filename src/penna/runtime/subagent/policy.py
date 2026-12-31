@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from penna.config.defaults import int_constant
 from penna.config.modes import normalize_mode
@@ -41,7 +41,7 @@ class _SpillableSession(Protocol):
 
 class _ChildSessionLike(Protocol):
     @property
-    def messages(self) -> Sequence[Mapping[str, Any]]: ...
+    def messages(self) -> Sequence[Mapping[str, object]]: ...
 
     @property
     def path(self) -> Path | str | None: ...
@@ -72,7 +72,9 @@ NO_ASK_NOTE = ("You cannot ask the user questions: AskUser is not available to y
 PARENT_MODE_WINS = frozenset({"bypassPermissions", "acceptEdits", "auto", "plan"})
 
 _CONTROL_TAG_RE = re.compile(
-    r"<(/?(?:system-reminder|task-reminder|after-tool-hook)\b[^>]*)>",
+    r"<(/?(?:system-reminder|task-reminder|after-tool-hook|user-steering|background-task-done"
+    r"|assigned-task|lead-message|subagent-question|barrier-resolved|subagent-escalation"
+    r"|user-prompt-submit-hook|user-shell-command)\b[^>]*)>",
     re.IGNORECASE,
 )
 
@@ -111,7 +113,7 @@ def child_permission_mode(parent_mode: str, requested: object) -> tuple[str | No
     return mode, ""
 
 
-def child_mode(parent_mode: str, args: dict[str, Any], adef: AgentDef | None) -> tuple[str | None, str]:
+def child_mode(parent_mode: str, args: Mapping[str, object], adef: AgentDef | None) -> tuple[str | None, str]:
     """呼叫的 permission_mode 與定義檔的 permissionMode 都先經 child_permission_mode；兩者都有時取較嚴格的。"""
     if adef is not None and adef.strict_read_only:
         raw = str(args.get("permission_mode") or "").strip()
@@ -168,7 +170,7 @@ def with_stopped_jobs(note: str, stopped: list[str]) -> str:
 
 def escape_subagent_control_tags(text: str) -> str:
     """Neutralize internal control tags in subagent output before injecting into parent context."""
-    if not text:
+    if not text or "<" not in text:
         return text
     return _CONTROL_TAG_RE.sub(r"&lt;\1>", text)
 
@@ -186,7 +188,7 @@ def _is_tool_error_text(text: str) -> bool:
     return any(low.startswith(prefix) for prefix in _TOOL_ERROR_PREFIXES)
 
 
-def _extract_tool_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
+def _extract_tool_paths(tool_name: str, args: Mapping[str, object]) -> list[str]:
     paths: list[str] = []
     fp = args.get("file_path")
     if isinstance(fp, str) and fp.strip():
@@ -202,7 +204,7 @@ def _extract_tool_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
     return paths
 
 
-def _compact_arg_hint(args: Mapping[str, Any]) -> str:
+def _compact_arg_hint(args: Mapping[str, object]) -> str:
     for key in ("file_path", "path", "pattern", "command", "query", "task_id", "url"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
@@ -211,7 +213,7 @@ def _compact_arg_hint(args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _parse_tool_call_entry(tc: object) -> tuple[str, str, dict[str, Any]] | None:
+def _parse_tool_call_entry(tc: object) -> tuple[str, str, dict[str, object]] | None:
     if not isinstance(tc, Mapping):
         return None
     tc_id = str(tc.get("id") or "")
@@ -220,14 +222,14 @@ def _parse_tool_call_entry(tc: object) -> tuple[str, str, dict[str, Any]] | None
         return None
     tname = str(fn.get("name") or "")
     raw_args = fn.get("arguments")
-    parsed: dict[str, Any] = {}
+    parsed: dict[str, object] = {}
     if isinstance(raw_args, Mapping):
-        parsed = dict(raw_args)
+        parsed = {str(k): v for k, v in raw_args.items()}
     elif isinstance(raw_args, str) and raw_args.strip():
         try:
             loaded = json.loads(raw_args)
             if isinstance(loaded, dict):
-                parsed = loaded
+                parsed = {str(k): v for k, v in loaded.items()}
         except ValueError:
             parsed = {}
     if not tc_id:
@@ -236,24 +238,26 @@ def _parse_tool_call_entry(tc: object) -> tuple[str, str, dict[str, Any]] | None
 
 
 def _record_assistant_message(
-    msg: Mapping[str, Any],
-    calls_by_id: dict[str, tuple[str, dict[str, Any]]],
+    msg: Mapping[str, object],
+    calls_by_id: dict[str, tuple[str, dict[str, object]]],
     last_assistant: str,
 ) -> str:
     text = _message_text(msg.get("content")).strip()
     if text and text not in _SYNTHETIC_ASSISTANT_NOTES:
         last_assistant = text
-    for tc in msg.get("tool_calls") or ():
-        entry = _parse_tool_call_entry(tc)
-        if entry is not None:
-            tc_id, tname, parsed = entry
-            calls_by_id[tc_id] = (tname, parsed)
+    raw_tcs = msg.get("tool_calls")
+    if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes)):
+        for tc in raw_tcs:
+            entry = _parse_tool_call_entry(tc)
+            if entry is not None:
+                tc_id, tname, parsed = entry
+                calls_by_id[tc_id] = (tname, parsed)
     return last_assistant
 
 
 def _record_tool_message(
-    msg: Mapping[str, Any],
-    calls_by_id: Mapping[str, tuple[str, dict[str, Any]]],
+    msg: Mapping[str, object],
+    calls_by_id: Mapping[str, tuple[str, dict[str, object]]],
     modified_files: list[str],
     modified_seen: set[str],
     outcomes: list[str],
@@ -276,14 +280,14 @@ def _record_tool_message(
 
 
 def build_partial_handoff(
-    messages: Sequence[Mapping[str, Any]],
+    messages: Sequence[Mapping[str, object]],
     *,
     stop_reason: str,
     turns: int,
     transcript_path: Path | str | None = None,
 ) -> str:
     """Synthesize a zero-LLM deterministic Partial Handoff from a child session's messages."""
-    calls_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    calls_by_id: dict[str, tuple[str, dict[str, object]]] = {}
     modified_files: list[str] = []
     modified_seen: set[str] = set()
     outcomes: list[str] = []
@@ -434,7 +438,7 @@ def format_subagent_report(
     done: ev.Done | None,
     note: str,
     *,
-    metrics: Mapping[str, Any] | None = None,
+    metrics: Mapping[str, object] | None = None,
     child_session: _ChildSessionLike | None = None,
     full_output_path: Path | None = None,
 ) -> tuple[str, str, int, str]:
@@ -528,7 +532,7 @@ class SubagentSpawnPlan:
     bound_task: Task | None
 
 
-def _resolve_isolation_mode(args: Mapping[str, Any], mode: str, adef: AgentDef | None) -> tuple[str, bool] | ToolOutput:
+def _resolve_isolation_mode(args: Mapping[str, object], mode: str, adef: AgentDef | None) -> tuple[str, bool] | ToolOutput:
     raw_iso = str(args.get("isolation") or "").strip().lower()
     if raw_iso and raw_iso not in ("auto", "worktree", "none", "shared"):
         return ToolOutput(
@@ -564,7 +568,7 @@ def _check_budget_available(scope: AgentScope) -> ToolOutput | None:
     return None
 
 
-def resolve_bound_task(parent: Agent, args: dict[str, Any], mode: str) -> Task | None | ToolOutput:
+def resolve_bound_task(parent: Agent, args: Mapping[str, object], mode: str) -> Task | None | ToolOutput:
     spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
     if not spawn_task_id:
         return None
@@ -586,7 +590,7 @@ def resolve_bound_task(parent: Agent, args: dict[str, Any], mode: str) -> Task |
 def parse_spawn_request(
     parent: Agent,
     active_defs: AgentDefs,
-    args: dict[str, Any],
+    args: Mapping[str, object],
 ) -> SubagentSpawnPlan | ToolOutput:
     desc = str(args.get("description") or "subtask").strip()[:60]
     prompt = str(args.get("prompt") or "").strip()

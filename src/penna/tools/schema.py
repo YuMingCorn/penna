@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, TypeGuard
+from collections.abc import Mapping
+from typing import TypeGuard
 
 KNOWN_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "null"})
 PASSTHROUGH_KEYS = ("$ref", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "const")
@@ -82,7 +83,7 @@ def _coerce_lossless(kind: str, value: object) -> tuple[bool, object]:
     return False, value
 
 
-def _is_checkable_schema(schema: object) -> TypeGuard[dict[str, Any]]:
+def _is_checkable_schema(schema: object) -> TypeGuard[Mapping[str, object]]:
     return isinstance(schema, dict) and not any(k in schema for k in PASSTHROUGH_KEYS)
 
 
@@ -120,13 +121,13 @@ def _check(schema: object, value: object, path: str, check_items: bool) -> tuple
     return value, errors
 
 
-def validate_args(schema: dict[str, Any], args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def validate_args(schema: Mapping[str, object], args: Mapping[str, object]) -> tuple[dict[str, object], list[str]]:
     if not isinstance(schema, dict) or not isinstance(args, dict):
-        return args, []
+        return (args if isinstance(args, dict) else dict(args)), []
     props = schema.get("properties")
     props = props if isinstance(props, dict) else {}
-    required = schema.get("required")
-    required = [k for k in required if isinstance(k, str)] if isinstance(required, list) else []
+    raw_required = schema.get("required")
+    required = list(dict.fromkeys(k for k in raw_required if isinstance(k, str))) if isinstance(raw_required, list) else []
     errors: list[str] = []
     missing = [k for k in required if k not in args]
     if missing:
@@ -166,7 +167,7 @@ def _example_value(prop_schema: object) -> object:
     return "..."
 
 
-def build_example_args(schema: dict[str, Any], example_args: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_example_args(schema: Mapping[str, object], example_args: Mapping[str, object] | None = None) -> dict[str, object]:
     if example_args is not None:
         return dict(example_args)
     if not isinstance(schema, dict):
@@ -178,6 +179,8 @@ def build_example_args(schema: dict[str, Any], example_args: dict[str, Any] | No
     return {key: _example_value(props.get(key)) for key in required_keys}
 
 
-def format_example_hint(tool_name: str, schema: dict[str, Any], example_args: dict[str, Any] | None = None) -> str:
+def format_example_hint(
+    tool_name: str, schema: Mapping[str, object], example_args: Mapping[str, object] | None = None
+) -> str:
     example = build_example_args(schema, example_args)
     return f"Valid JSON example for {tool_name}: {json.dumps(example, ensure_ascii=False)}"

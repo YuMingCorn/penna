@@ -19,6 +19,34 @@ interface MemoryPanelProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+export function formatMiddleTruncatedPath(rawPath: string, maxChars = 46): string {
+  if (!rawPath || rawPath.length <= maxChars) return rawPath;
+  const sep = rawPath.includes("\\") ? "\\" : "/";
+  const parts = rawPath.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) {
+    const tailLen = Math.max(12, maxChars - 10);
+    return `${rawPath.slice(0, maxChars - tailLen - 1)}…${rawPath.slice(-tailLen)}`;
+  }
+  const hasLeadingSlash = rawPath.startsWith("/");
+  const prefix = hasLeadingSlash ? `/${parts[0]}` : parts[0];
+  let tail = parts.slice(-2).join(sep);
+  if (prefix.length + tail.length + 3 > maxChars) {
+    const lastSeg = parts[parts.length - 1];
+    const parentSeg = parts[parts.length - 2];
+    if (prefix.length + lastSeg.length + 3 <= maxChars) {
+      const budgetForParent = maxChars - prefix.length - lastSeg.length - 5;
+      tail =
+        budgetForParent >= 6
+          ? `${parentSeg.slice(-budgetForParent)}${sep}${lastSeg}`
+          : lastSeg;
+    } else {
+      const tailBudget = Math.max(12, maxChars - prefix.length - 3);
+      return `${prefix}${sep}…${tail.slice(-tailBudget)}`;
+    }
+  }
+  return `${prefix}${sep}…${sep}${tail}`;
+}
+
 export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify }) => {
   const [store, setStore] = useState<MemoryStorePayload | null>(null);
   const [selectedRel, setSelectedRel] = useState("MEMORY.md");
@@ -409,13 +437,14 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
                   style={{ fontSize: 11.5 }}
                   title={store.root}
                 >
-                  {store.root}
+                  {formatMiddleTruncatedPath(store.root)}
                 </span>
               )}
             </div>
             <button
               type="button"
               className="btn btn-primary"
+              style={{ flexShrink: 0 }}
               disabled={!dirty || saving}
               onClick={() => void handleSave()}
             >

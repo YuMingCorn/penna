@@ -10,7 +10,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
     import httpx
@@ -71,7 +71,9 @@ _STDIO_TRANSPORT_NAMES = frozenset({"stdio"})
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _JSONRPC_INVALID_PARAMS = -32602
 _JSONRPC_INTERNAL_ERROR = -32603
-_JsonDict = dict[str, Any]
+_JsonDict = dict[str, object]
+_JsonMapping = Mapping[str, object]
+_MAX_PAGINATION_PAGES = 100
 MCP_RESOURCE_TOOL_NAMES: tuple[str, str] = ("ListMcpResources", "ReadMcpResource")
 _MCP_UI_MIME_TYPE = "text/html+mcp"
 _MCP_UI_URI_PREFIX = "ui://"
@@ -119,7 +121,7 @@ class _MCPBaseClient:
         self.name = name
         self.timeout = timeout
         self.protocol_version = protocol_version
-        self.server_capabilities: dict[str, Any] = {}
+        self.server_capabilities: _JsonDict = {}
         self.ask_user = ask_user
         self.elicitation_handler = elicitation_handler
         self._next_id = 0
@@ -127,10 +129,10 @@ class _MCPBaseClient:
     async def start(self) -> None:
         raise NotImplementedError
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(self, method: str, params: _JsonMapping | None = None) -> None:
         raise NotImplementedError
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, params: _JsonMapping | None = None) -> _JsonDict:
         raise NotImplementedError
 
     async def close(self) -> None:
@@ -140,33 +142,33 @@ class _MCPBaseClient:
         pass
 
     @staticmethod
-    def _envelope(method: str, params: dict[str, Any] | None, rid: int | None = None) -> dict[str, Any]:
-        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+    def _envelope(method: str, params: _JsonMapping | None, rid: int | None = None) -> _JsonDict:
+        msg: _JsonDict = {"jsonrpc": "2.0", "method": method}
         if rid is not None:
             msg["id"] = rid
         if params is not None:
-            msg["params"] = params
+            msg["params"] = dict(params)
         return msg
 
     @staticmethod
-    def _response_envelope(rid: object, result: dict[str, Any]) -> dict[str, Any]:
+    def _response_envelope(rid: object, result: _JsonDict) -> _JsonDict:
         return {"jsonrpc": "2.0", "id": rid, "result": result}
 
     @staticmethod
-    def _error_envelope(rid: object, code: int, message: str) -> dict[str, Any]:
+    def _error_envelope(rid: object, code: int, message: str) -> _JsonDict:
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
-    def _client_capabilities(self) -> dict[str, Any]:
+    def _client_capabilities(self) -> _JsonDict:
         if self.elicitation_handler is not None or self.ask_user is not None:
             return {"elicitation": {"form": {}, "url": {}}}
         return {}
 
-    async def _build_server_response(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _build_server_response(self, msg: _JsonMapping) -> _JsonDict:
         rid = msg.get("id")
         method = msg.get("method")
         if method == "elicitation/create":
             raw_params = msg.get("params")
-            params = raw_params if isinstance(raw_params, dict) else {}
+            params: _JsonDict = {str(k): v for k, v in raw_params.items()} if isinstance(raw_params, Mapping) else {}
             try:
                 result = await handle_elicitation_create(
                     params,
@@ -176,18 +178,20 @@ class _MCPBaseClient:
                 )
             except ValueError as exc:
                 return self._error_envelope(rid, _JSONRPC_INVALID_PARAMS, str(exc))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - isolate elicitation callback errors into JSON-RPC error response
                 return self._error_envelope(rid, _JSONRPC_INTERNAL_ERROR, scrub_error_text(str(exc)))
             return self._response_envelope(rid, result)
         return self._error_envelope(rid, _JSONRPC_METHOD_NOT_FOUND, f"unsupported method: {method}")
 
-    def _unpack_response(self, msg: dict[str, Any]) -> dict[str, Any]:
+    def _unpack_response(self, msg: _JsonMapping) -> _JsonDict:
         if "error" in msg:
-            err = msg["error"] or {}
+            raw_err = msg["error"]
+            err = raw_err if isinstance(raw_err, Mapping) else {}
             raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
-        return msg.get("result") or {}
+        raw_res = msg.get("result")
+        return {str(k): v for k, v in raw_res.items()} if isinstance(raw_res, Mapping) else {}
 
-    async def initialize(self) -> dict[str, Any]:
+    async def initialize(self) -> _JsonDict:
         await self.start()
         requested = self.protocol_version
         result = await self.request("initialize", {
@@ -200,7 +204,7 @@ class _MCPBaseClient:
         except ValueError as exc:
             raise MCPError(f"MCP {self.name!r}: {exc}") from None
         caps = result.get("capabilities")
-        self.server_capabilities = caps if isinstance(caps, dict) else {}
+        self.server_capabilities = {str(k): v for k, v in caps.items()} if isinstance(caps, Mapping) else {}
         await self.notify("notifications/initialized")
         return result
 
@@ -208,49 +212,59 @@ class _MCPBaseClient:
     def supports_resources(self) -> bool:
         return isinstance(self.server_capabilities.get("resources"), dict)
 
-    async def list_tools(self) -> list[dict[str, Any]]:
-        tools: list[dict[str, Any]] = []
-        cursor = None
-        while True:
-            result = await self.request("tools/list", {"cursor": cursor} if cursor else {})
-            tools.extend(result.get("tools") or [])
-            cursor = result.get("nextCursor")
-            if not cursor:
-                return tools
-
-    async def list_resources(self) -> list[dict[str, object]]:
-        resources: list[dict[str, object]] = []
+    async def list_tools(self) -> list[_JsonDict]:
+        tools: list[_JsonDict] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
-        while True:
-            params: dict[str, object] = {"cursor": cursor} if cursor else {}
+        for _ in range(_MAX_PAGINATION_PAGES):
+            params: _JsonDict = {"cursor": cursor} if cursor else {}
+            result = await self.request("tools/list", params)
+            raw_tools = result.get("tools")
+            if isinstance(raw_tools, list):
+                for item in raw_tools:
+                    if isinstance(item, Mapping):
+                        tools.append({str(k): v for k, v in item.items()})
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                return tools
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return tools
+
+    async def list_resources(self) -> list[_JsonDict]:
+        resources: list[_JsonDict] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(_MAX_PAGINATION_PAGES):
+            params: _JsonDict = {"cursor": cursor} if cursor else {}
             result = await self.request("resources/list", params)
             raw_items = result.get("resources")
             if isinstance(raw_items, list):
                 for item in raw_items:
-                    if isinstance(item, dict):
+                    if isinstance(item, Mapping):
                         resources.append({str(k): v for k, v in item.items()})
             next_cursor = result.get("nextCursor")
             if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
                 return resources
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+        return resources
 
-    async def read_resource(self, uri: str) -> dict[str, object]:
+    async def read_resource(self, uri: str) -> _JsonDict:
         result = await self.request("resources/read", {"uri": uri})
-        if not isinstance(result, dict):
-            return {}
         return {str(k): v for k, v in result.items()}
 
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
+    async def call_tool(self, name: str, arguments: _JsonMapping | None = None) -> _JsonDict:
+        return await self.request("tools/call", {"name": name, "arguments": dict(arguments) if arguments else {}})
 
     async def __aenter__(self) -> Self:
+        entered = False
         try:
             await self.initialize()
-        except BaseException:
-            await self.close()
-            raise
+            entered = True
+        finally:
+            if not entered:
+                await self.close()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -380,19 +394,20 @@ class MCPClient(_MCPBaseClient):
                     continue
                 if not isinstance(msg, dict):
                     continue
-                if "method" in msg and "id" in msg and msg["id"] is not None:
-                    task = asyncio.create_task(self._handle_server_request(msg))
+                rpc_msg: _JsonDict = {str(k): v for k, v in msg.items()}
+                if "method" in rpc_msg and "id" in rpc_msg and rpc_msg["id"] is not None:
+                    task = asyncio.create_task(self._handle_server_request(rpc_msg))
                     self._server_req_tasks.add(task)
                     task.add_done_callback(self._server_req_tasks.discard)
                     continue
-                if "method" in msg:
+                if "method" in rpc_msg:
                     continue
-                rid = msg.get("id")
+                rid = rpc_msg.get("id")
                 if isinstance(rid, int) and not isinstance(rid, bool):
                     fut = self._pending.pop(rid, None)
                     if fut is not None and not fut.done():
                         try:
-                            fut.set_result(self._unpack_response(msg))
+                            fut.set_result(self._unpack_response(rpc_msg))
                         except MCPError as exc:
                             fut.set_exception(exc)
         except asyncio.CancelledError:
@@ -409,17 +424,17 @@ class MCPClient(_MCPBaseClient):
         self._closed_error = err
         self._fail_pending(err)
 
-    async def _send(self, msg: dict[str, Any]) -> None:
+    async def _send(self, msg: _JsonMapping) -> None:
         async with self._write_lock:
             if self._proc is None or not self.running or self._proc.stdin is None:
                 raise MCPError(f"MCP server {self.name!r} is not running")
-            self._proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._proc.stdin.write((json.dumps(dict(msg), ensure_ascii=False) + "\n").encode("utf-8"))
             await self._proc.stdin.drain()
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(self, method: str, params: _JsonMapping | None = None) -> None:
         await self._send(self._envelope(method, params))
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, params: _JsonMapping | None = None) -> _JsonDict:
         if self._proc is None or not self.running or self._proc.stdout is None:
             if self._closed_error is not None:
                 raise self._closed_error
@@ -484,13 +499,17 @@ class MCPClient(_MCPBaseClient):
                 pass
 
 
-def _result_to_output(result: dict[str, Any]) -> ToolOutput:
-    parts = []
-    for item in result.get("content") or []:
-        if item.get("type") == "text":
-            parts.append(str(item.get("text", "")))
-        else:
-            parts.append(f"[{item.get('type', 'unknown')} content]")
+def _result_to_output(result: _JsonMapping) -> ToolOutput:
+    parts: list[str] = []
+    raw_content = result.get("content")
+    if isinstance(raw_content, list):
+        for item in raw_content:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            else:
+                parts.append(f"[{item.get('type', 'unknown')} content]")
     if not parts and "structuredContent" in result:
         parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
     return ToolOutput("\n".join(parts), is_error=bool(result.get("isError")))
@@ -502,22 +521,33 @@ _SERVER_ERROR_MARGIN_S = 10
 async def mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool = False) -> list[Tool]:
     """trusted：設定裡標了 "trust": true 的伺服器。只有它宣告的 readOnlyHint 才算數；伺服器自己的宣告不可信，
     沒標的伺服器工具一律不是唯讀（預設模式詢問、plan 模式拒絕）。"""
-    out = []
+    out: list[Tool] = []
     for spec in await client.list_tools():
-        tool_name = spec["name"]
+        raw_name = spec.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            raise MCPError(f"MCP {client.name!r}: tool entry missing string name")
+        tool_name = raw_name
 
-        async def run(args: dict[str, Any], ctx: ToolContext, _n: str = tool_name) -> ToolOutput:
+        async def run(args: dict[str, object], ctx: ToolContext, _n: str = tool_name) -> ToolOutput:
             try:
                 return _result_to_output(await client.call_tool(_n, args))
             except MCPError as e:
                 return ToolOutput(f"Error: {e}", is_error=True)
 
         annotations = spec.get("annotations")
-        read_only = trusted and isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+        read_only = trusted and isinstance(annotations, Mapping) and annotations.get("readOnlyHint") is True
+        raw_desc = spec.get("description")
+        desc = str(raw_desc) if raw_desc else f"MCP tool {tool_name} from {client.name}"
+        raw_schema = spec.get("inputSchema")
+        params_schema: _JsonDict = (
+            {str(k): v for k, v in raw_schema.items()}
+            if isinstance(raw_schema, Mapping)
+            else {"type": "object", "properties": {}}
+        )
         out.append(Tool(
             name=f"{MCP_TOOL_PREFIX}{client.name}__{tool_name}",
-            description=spec.get("description") or f"MCP tool {tool_name} from {client.name}",
-            parameters=spec.get("inputSchema") or {"type": "object", "properties": {}},
+            description=desc,
+            parameters=params_schema,
             run=run, kind="other", read_only=read_only, defer=True,
             timeout_s=min(float_constant("MAX_TOOL_TIMEOUT"), client.timeout + _SERVER_ERROR_MARGIN_S)))
     return out
@@ -623,16 +653,17 @@ class MCPHttpClient(_MCPBaseClient):
         except ValueError as exc:
             raise MCPError(f"MCP {self.name!r}: {exc}") from None
 
-    def _parse_json_body(self, text: str, rid: int) -> dict[str, Any]:
+    def _parse_json_body(self, text: str, rid: int) -> _JsonDict:
         try:
             msg = loads_untrusted(text)
         except ValueError as e:
             raise MCPError(f"MCP {self.name!r}: invalid JSON response: {e}") from None
         if not isinstance(msg, dict) or "method" in msg or (msg.get("id") is not None and msg.get("id") != rid):
             raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")
-        return self._unpack_response(msg)
+        rpc_msg: _JsonDict = {str(k): v for k, v in msg.items()}
+        return self._unpack_response(rpc_msg)
 
-    async def _post_jsonrpc_message(self, msg: dict[str, Any]) -> None:
+    async def _post_jsonrpc_message(self, msg: _JsonMapping) -> None:
         if self._client is None:
             return
         import httpx
@@ -640,13 +671,13 @@ class MCPHttpClient(_MCPBaseClient):
         try:
             await self._client.post(
                 self.url,
-                json=msg,
+                json=dict(msg),
                 headers=self._req_headers(authorization=auth),
             )
         except httpx.HTTPError:
             pass
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(self, method: str, params: _JsonMapping | None = None) -> None:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
@@ -660,24 +691,25 @@ class MCPHttpClient(_MCPBaseClient):
         except httpx.HTTPError:
             pass
 
-    async def _consume_sse(self, resp: httpx.Response, rid: int) -> dict[str, Any]:
+    async def _consume_sse(self, resp: httpx.Response, rid: int) -> _JsonDict:
         async for msg in iter_sse_messages(resp.aiter_lines()):
-            if "method" in msg and "id" in msg and msg["id"] is not None:
-                reply = await self._build_server_response(msg)
+            rpc_msg: _JsonDict = {str(k): v for k, v in msg.items()}
+            if "method" in rpc_msg and "id" in rpc_msg and rpc_msg["id"] is not None:
+                reply = await self._build_server_response(rpc_msg)
                 await self._post_jsonrpc_message(reply)
                 continue
-            if msg.get("id") != rid or "method" in msg:
+            if rpc_msg.get("id") != rid or "method" in rpc_msg:
                 continue
-            return self._unpack_response(msg)
+            return self._unpack_response(rpc_msg)
         raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
 
     async def _send_request_once(
         self,
         method: str,
-        payload: dict[str, Any],
+        payload: _JsonDict,
         rid: int,
         auth: str | None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
+    ) -> tuple[_JsonDict | None, str | None]:
         """Execute one POST. Returns `(result, www_authenticate)` where `www_authenticate` signals a 401 retry."""
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
@@ -709,7 +741,7 @@ class MCPHttpClient(_MCPBaseClient):
                 scrub_error_text(f"MCP {self.name!r}: HTTP request failed: {e}", self._known_secrets())
             ) from None
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, params: _JsonMapping | None = None) -> _JsonDict:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         self._next_id += 1
@@ -762,11 +794,16 @@ class MCPHttpClient(_MCPBaseClient):
     async def close(self) -> None:
         c, self._client = self._client, None
         sid, self.session_id = self.session_id, None
-        if c is not None:
-            if sid:
-                await self._delete_session(c, sid)
+        if c is None:
+            return
+        if sid:
+            await self._delete_session(c, sid)
+        import httpx
+        try:
             async with asyncio.timeout(1.0):
                 await c.aclose()
+        except (TimeoutError, httpx.HTTPError, OSError, RuntimeError):
+            pass
 
 
 @dataclass(frozen=True)
@@ -780,7 +817,7 @@ class MCPServerStatus:
 class MCPManager:
     def __init__(
         self,
-        configs: dict[str, dict[str, Any]] | None = None,
+        configs: Mapping[str, Mapping[str, object]] | None = None,
         *,
         workdir: Path | None = None,
         child_env: ChildEnv | None = None,
@@ -791,7 +828,10 @@ class MCPManager:
         oauth_authorize: AuthorizationCallback | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.configs: dict[str, dict[str, Any]] = dict(configs or {})
+        self.configs: dict[str, _JsonDict] = {
+            name: {str(k): v for k, v in cfg.items()}
+            for name, cfg in (configs or {}).items()
+        }
         self.workdir = Path(workdir) if workdir is not None else None
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.sandbox_policy = sandbox_policy
@@ -815,13 +855,34 @@ class MCPManager:
         else:
             target.unregister(*MCP_RESOURCE_TOOL_NAMES)
 
-    def _record(self, name: str, **fields: Any) -> MCPServerStatus:
-        st = self.statuses[name] = MCPServerStatus(name=name, **fields)
+    def _unregister_server_tools(self, name: str, registry: ToolRegistry | None = None) -> None:
+        target = registry if registry is not None else self._registry
+        if target is None:
+            return
+        prefix = f"{MCP_TOOL_PREFIX}{name}__"
+        stale_names = [k for k in target.tools if k.startswith(prefix)]
+        if stale_names:
+            target.unregister(*stale_names)
+
+    def _record(
+        self,
+        name: str,
+        *,
+        connected: bool,
+        tool_count: int = 0,
+        error: str = "",
+    ) -> MCPServerStatus:
+        st = self.statuses[name] = MCPServerStatus(
+            name=name,
+            connected=connected,
+            tool_count=tool_count,
+            error=error,
+        )
         return st
 
-    def _build_oauth_client(self, url: str, cfg: dict[str, Any], timeout: float) -> MCPOAuthClient | None:
+    def _build_oauth_client(self, url: str, cfg: _JsonMapping, timeout: float) -> MCPOAuthClient | None:
         raw_oauth = cfg.get("oauth")
-        if not isinstance(raw_oauth, dict) or raw_oauth.get("enabled") is False:
+        if not isinstance(raw_oauth, Mapping) or raw_oauth.get("enabled") is False:
             return None
         raw_scopes = raw_oauth.get("scopes")
         scopes = tuple(str(s) for s in raw_scopes) if isinstance(raw_scopes, list) else ()
@@ -840,11 +901,20 @@ class MCPManager:
             timeout=timeout,
         )
 
-    def _build_client(self, name: str, cfg: dict[str, Any]) -> MCPClient | MCPHttpClient | str:
+    def _build_client(self, name: str, cfg: _JsonMapping) -> MCPClient | MCPHttpClient | str:
         raw_transport = str(cfg.get("transport") or "").strip().lower()
         url = str(cfg.get("url") or "").strip()
         cmd = str(cfg.get("command") or "").strip()
-        timeout = float(cfg.get("timeout") or 30.0)
+        raw_timeout = cfg.get("timeout")
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+            timeout = float(raw_timeout) if raw_timeout else 30.0
+        elif isinstance(raw_timeout, str) and raw_timeout.strip():
+            try:
+                timeout = float(raw_timeout) or 30.0
+            except ValueError:
+                return f"invalid timeout {raw_timeout!r}"
+        else:
+            timeout = 30.0
 
         if raw_transport and raw_transport not in _HTTP_TRANSPORT_NAMES and raw_transport not in _STDIO_TRANSPORT_NAMES:
             return f"unsupported transport {raw_transport!r}"
@@ -854,7 +924,7 @@ class MCPManager:
             if not url:
                 return "missing url for HTTP MCP server"
             raw_h = cfg.get("headers")
-            headers = {str(k): str(v) for k, v in raw_h.items()} if isinstance(raw_h, dict) else {}
+            headers = {str(k): str(v) for k, v in raw_h.items()} if isinstance(raw_h, Mapping) else {}
             origin = str(cfg["origin"]).strip() if cfg.get("origin") else None
             raw_allowed = cfg.get("allowed_origins")
             allowed_origins = (
@@ -879,9 +949,12 @@ class MCPManager:
 
         if not cmd:
             return "missing stdio command or url"
-        args = [str(a) for a in (cfg.get("args") or [])]
-        env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
-        cwd = cfg.get("cwd") or self.workdir
+        raw_args = cfg.get("args")
+        args = [str(a) for a in raw_args] if isinstance(raw_args, (list, tuple)) else []
+        raw_env = cfg.get("env")
+        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) and raw_env else None
+        raw_cwd = cfg.get("cwd")
+        cwd: str | Path | None = raw_cwd if isinstance(raw_cwd, (str, Path)) else self.workdir
         return MCPClient(
             name,
             cmd,
@@ -895,9 +968,12 @@ class MCPManager:
             elicitation_handler=self.elicitation_handler,
         )
 
-    async def start_one(self, name: str, cfg: dict[str, Any], registry: ToolRegistry) -> MCPServerStatus:
+    async def start_one(self, name: str, cfg: _JsonMapping, registry: ToolRegistry) -> MCPServerStatus:
         self._registry = registry
         if cfg.get("disabled"):
+            while (previous := self.clients.pop(name, None)) is not None:
+                await previous.close()
+            self._unregister_server_tools(name, registry)
             self._sync_resource_tools(registry)
             return self._record(name, connected=False, error="disabled")
         built = self._build_client(name, cfg)
@@ -908,10 +984,14 @@ class MCPManager:
         try:
             await client.initialize()
             tools = await mcp_tools_from_client(client, trusted=cfg.get("trust") is True)
+            while (previous := self.clients.pop(name, None)) is not None:
+                if previous is not client:
+                    await previous.close()
+            self._unregister_server_tools(name, registry)
             registry.add(*tools)
             self.clients[name] = client
             return self._record(name, connected=True, tool_count=len(tools))
-        except Exception as e:  # noqa: BLE001
+        except (MCPError, OSError, ValueError, RuntimeError, TimeoutError) as e:
             await client.close()
             return self._record(name, connected=False, error=scrub_error_text(str(e)))
         finally:
@@ -945,9 +1025,7 @@ class MCPManager:
                 old = self.clients.pop(n, None)
                 if old is not None:
                     await old.close()
-                prefix = f"{MCP_TOOL_PREFIX}{n}__"
-                for stale in [k for k in registry.tools if k.startswith(prefix)]:
-                    registry.tools.pop(stale, None)
+                self._unregister_server_tools(n, registry)
                 out.append(await self.start_one(n, self.configs[n], registry))
             return out
         finally:
@@ -969,6 +1047,7 @@ class MCPManager:
             self._registry = registry
         client = self.clients.pop(name, None)
         self.statuses.pop(name, None)
+        self._unregister_server_tools(name, registry)
         self._sync_resource_tools(registry)
         if client is None:
             return
@@ -985,7 +1064,7 @@ class MCPManager:
         async def close_one(name: str, c: MCPClient | MCPHttpClient) -> None:
             try:
                 await c.close()
-            except Exception as exc:
+            except (MCPError, OSError, RuntimeError, TimeoutError) as exc:
                 self._record(name, connected=False, error=f"close failed: {type(exc).__name__}: {exc}")
                 return
             self._record(name, connected=False, error="closed")

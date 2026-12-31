@@ -53,7 +53,7 @@ A **Subagent** explicitly opted into synchronous execution that pauses the paren
 _Avoid_: Default subagent mode, synchronous shell job
 
 **Background Subagent**:
-A **Subagent** that runs outside the main conversation turn while the user and parent continue working. It submits approval requests to the **Permission Queue** and delivers its result when finished.
+A **Subagent** that runs outside the main conversation **Turn** while the user and lead continue working, submitting tool approvals to the **Permission Queue**, pausing into idle when finished or asking the lead a question, and resuming from its **Session Inbox** on lead **Follow-up** or **Steering**.
 _Avoid_: Shell job, background job
 
 **Named Agent**:
@@ -125,8 +125,16 @@ The single ordered user-facing input queue for an active **Turn**, backed by the
 _Avoid_: Dual input queue, mid-turn abort
 
 **Session Inbox**:
-The durable, event-sourced log of undelivered messages belonging to a session inside its **Session Bundle**, backing **Turn Queue** delivery via **Steering** and **Follow-up** as well as inter-agent messages for **Subagents**, without auto-running unclaimed items after crash recovery.
+The durable, event-sourced log of undelivered messages with monotonic sequence and consumption offsets inside a **Session Bundle**, backing **Turn Queue** delivery via **Steering** and **Follow-up** as well as hub-and-spoke bidirectional messaging between the lead and **Subagents**, clearing unclaimed items on cancellation and never auto-running recovered items after a crash.
 _Avoid_: In-memory prompt queue, ephemeral steer buffer
+
+**Priority Mailbox**:
+The priority-ordered dispatch view over an agent's **Session Inbox** and runtime signals that processes cancellation ahead of interactive user input, ahead of **Subagent** questions and **Steering**, and ahead of background completion or **Join Barrier** notices.
+_Avoid_: Unordered event queue, FIFO-only background queue
+
+**Join Barrier**:
+A non-blocking synchronization point registered by the lead agent over a set of **Background Subagents** that releases the lead into idle, suppresses individual completion wakes without blocking urgent user input or **Subagent** questions, and wakes the lead once with a combined summary after every target settles.
+_Avoid_: Blocking wait_all, synchronous subagent barrier, busy-wait poll
 
 **Steering**:
 The batch delivery of pending plain-text input from the **Turn Queue** at the next **Step** boundary within an active **Turn**, appending to **Conversation History** without rewriting earlier prefixes or interrupting the current **Step**, and downgrading to a **Follow-up** when it misses the final **Step** boundary.

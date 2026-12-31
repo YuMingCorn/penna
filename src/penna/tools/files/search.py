@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import os
@@ -10,9 +11,8 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import PROJECT_DIR_NAME, env_present, env_raw
@@ -37,6 +37,14 @@ AGENT_RECORD_DIRS = frozenset({"traces"})
 LOCAL_SETTINGS_NAME = "settings.local.json"
 GREP_MODES = ("content", "files_with_matches", "count")
 _MAGIC = re.compile(r"[*?\[]")
+_RG_LINE_RE = re.compile(r"^((?:[A-Za-z]:)?[^:]+):(\d+):")
+_RG_CTX_RE = re.compile(r"([:-])(\d+)\1")
+_REMOTE_RG_LINE_RE = re.compile(r"^([^:]+):(\d+):")
+_REMOTE_RG_CTX_RE = re.compile(r"^([^:]+?)([:-])(\d+)\2")
+_MOUNT_POINT_TAG: int | None = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+_PATH_ISJUNCTION: Callable[[str | Path], bool] | None = getattr(os.path, "isjunction", None)
+_IGNORED_LSTAT_ERRNOS = frozenset((errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP))
+_IGNORED_LSTAT_WINERRORS = frozenset((21, 123, 1921))
 
 
 def _is_local_settings_name(name: str) -> bool:
@@ -44,7 +52,10 @@ def _is_local_settings_name(name: str) -> bool:
 
 
 def _is_local_settings_path(path: str | Path) -> bool:
-    parts = Path(path).parts
+    s = str(path)
+    if PROJECT_DIR_NAME not in s.lower():
+        return False
+    parts = path.parts if isinstance(path, Path) else Path(s).parts
     return any(
         a.lower() == PROJECT_DIR_NAME and _is_local_settings_name(b)
         for a, b in zip(parts, parts[1:])
@@ -83,27 +94,37 @@ def ignored_dirs(workdir: Path) -> frozenset[str]:
 
 
 def _is_junction_path(path: str | Path) -> bool:
-    isj = getattr(os.path, "isjunction", None)
-    if isj is not None:
+    if _PATH_ISJUNCTION is not None:
         try:
-            return bool(isj(path))
+            return bool(_PATH_ISJUNCTION(path))
         except OSError:
             return False
+    if _MOUNT_POINT_TAG is None:
+        return False
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    tag = getattr(st, "st_reparse_tag", 0)
-    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    return getattr(st, "st_reparse_tag", 0) == _MOUNT_POINT_TAG
 
 
-def _is_link_path(path: Path) -> bool:
+def _is_link_path(path: str | Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
-    except OSError:
+        st = os.lstat(path)
+    except OSError as err:
+        if err.errno in _IGNORED_LSTAT_ERRNOS or getattr(err, "winerror", None) in _IGNORED_LSTAT_WINERRORS:
+            return False
         return True
-    return _is_junction_path(path)
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if _MOUNT_POINT_TAG is not None:
+        return getattr(st, "st_reparse_tag", 0) == _MOUNT_POINT_TAG
+    if _PATH_ISJUNCTION is not None:
+        try:
+            return bool(_PATH_ISJUNCTION(path))
+        except OSError:
+            return False
+    return False
 
 
 def _is_link_entry(entry: os.DirEntry[str]) -> bool:
@@ -118,7 +139,13 @@ def _is_link_entry(entry: os.DirEntry[str]) -> bool:
             return bool(isj())
         except OSError:
             return True
-    return _is_junction_path(entry.path)
+    if _MOUNT_POINT_TAG is not None:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return True
+        return getattr(st, "st_reparse_tag", 0) == _MOUNT_POINT_TAG
+    return False
 
 
 def _real_path(entry: os.DirEntry[str]) -> Path:
@@ -128,6 +155,51 @@ def _real_path(entry: os.DirEntry[str]) -> Path:
 def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
     agent = ctx.agent
     return None if agent is None else agent.services.permissions.read_deny_filter(agent.check_scope())
+
+
+def _enqueue_walk_dir(
+    entry: os.DirEntry[str],
+    name: str,
+    dir_real: Path,
+    root_resolved: Path,
+    depth: int,
+    *,
+    dir_name_lower: str,
+    dir_is_penna: bool,
+    under_local_settings: bool,
+    skip: frozenset[str],
+    max_depth: int | None,
+    is_nt: bool,
+    visited_paths: set[str],
+    visited_inodes: set[tuple[int, int]],
+    stack: list[tuple[str, Path, int, bool]],
+) -> None:
+    if name in AGENT_RECORD_DIRS and dir_name_lower == PROJECT_DIR_NAME:
+        return
+    if name in skip or (max_depth is not None and depth >= max_depth):
+        return
+    has_tilde = is_nt and "~" in name
+    if has_tilde:
+        child_real = _real_path(entry)
+        if not child_real.is_relative_to(root_resolved):
+            return
+    else:
+        child_real = dir_real / name
+    norm_dir = os.path.normcase(str(child_real))
+    if norm_dir in visited_paths:
+        return
+    st = entry.stat(follow_symlinks=False)
+    ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
+    if ino_key is not None and ino_key in visited_inodes:
+        return
+    visited_paths.add(norm_dir)
+    if ino_key is not None:
+        visited_inodes.add(ino_key)
+    child_local = under_local_settings or (
+        (dir_is_penna and _is_local_settings_name(name))
+        or (has_tilde and _is_local_settings_path(child_real))
+    )
+    stack.append((entry.path, child_real, depth + 1, child_local))
 
 
 def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
@@ -145,6 +217,7 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
     stack: list[tuple[str, Path, int, bool]] = [
         (str(root), root_resolved, 0, _is_local_settings_path(root_resolved))
     ]
+    is_nt = os.name == "nt"
     while stack:
         d, dir_real, depth, under_local_settings = stack.pop()
         dir_name_lower = os.path.basename(d).lower()
@@ -155,50 +228,46 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
             continue
         with it:
             for e in it:
-                if not hidden and e.name.startswith("."):
+                name = e.name
+                if not hidden and name.startswith("."):
                     continue
                 try:
                     if _is_link_entry(e):
                         continue
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in AGENT_RECORD_DIRS and dir_name_lower == PROJECT_DIR_NAME:
-                            continue
-                        if e.name not in skip and (max_depth is None or depth < max_depth):
-                            child_real = Path(os.path.realpath(e.path))
-                            if not child_real.is_relative_to(root_resolved):
-                                continue
-                            norm_dir = os.path.normcase(str(child_real))
-                            if norm_dir in visited_paths:
-                                continue
-                            st = os.stat(child_real)
-                            ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
-                            if ino_key is not None and ino_key in visited_inodes:
-                                continue
-                            visited_paths.add(norm_dir)
-                            if ino_key is not None:
-                                visited_inodes.add(ino_key)
-                            child_local = under_local_settings or (
-                                (dir_is_penna and _is_local_settings_name(e.name))
-                                or _is_local_settings_path(child_real)
-                            )
-                            stack.append((e.path, child_real, depth + 1, child_local))
+                        _enqueue_walk_dir(
+                            e,
+                            name,
+                            dir_real,
+                            root_resolved,
+                            depth,
+                            dir_name_lower=dir_name_lower,
+                            dir_is_penna=dir_is_penna,
+                            under_local_settings=under_local_settings,
+                            skip=skip,
+                            max_depth=max_depth,
+                            is_nt=is_nt,
+                            visited_paths=visited_paths,
+                            visited_inodes=visited_inodes,
+                            stack=stack,
+                        )
                     elif e.is_file(follow_symlinks=False):
                         if file_filter is not None and not file_filter(e):
                             continue
-                        if under_local_settings or is_secret_env_name(e.name):
+                        if under_local_settings or is_secret_env_name(name):
                             continue
-                        if dir_is_penna and _is_local_settings_name(e.name):
+                        if dir_is_penna and _is_local_settings_name(name):
                             continue
-                        if os.name == "nt" and "~" in e.name:
+                        if is_nt and "~" in name:
                             resolved = _real_path(e)
                             if not resolved.is_relative_to(root_resolved) or _is_local_settings_path(resolved):
                                 continue
-                        else:
-                            resolved = dir_real / e.name
-                            if not resolved.is_relative_to(root_resolved):
+                            if denied and denied(resolved):
                                 continue
-                        if denied and denied(resolved):
-                            continue
+                        elif denied is not None:
+                            resolved = dir_real / name
+                            if not resolved.is_relative_to(root_resolved) or denied(resolved):
+                                continue
                         yield e
                 except OSError:
                     continue
@@ -246,7 +315,7 @@ def glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]:
     return base.joinpath(*parts[:i]), parts[i:]
 
 
-def glob_target(args: dict[str, Any], workdir: Path) -> Path:
+def glob_target(args: Mapping[str, object], workdir: Path) -> Path:
     """權限檢查的目標：path 加上樣式的固定前綴（"../outside/*.txt" 的搜尋起點是 ../outside，不是 path）。"""
     base = resolve_path(workdir, str(args.get("path") or "."))
     pattern = str(args.get("pattern") or "").replace("\\", "/")
@@ -267,7 +336,7 @@ def _prefix_crosses_link(base: Path, parts: list[str]) -> bool:
     return False
 
 
-def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
+def glob_files(args: Mapping[str, object], ctx: ToolContext) -> str:
     raw_base = str(args.get("path") or ".")
     if bad := validate_path_input(raw_base):
         return f"Error: {bad}"
@@ -275,7 +344,7 @@ def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
         base = resolve_path(ctx.workdir, raw_base)
     except (OSError, ValueError) as e:
         return f"Error: {e}"
-    pattern = args["pattern"].replace("\\", "/")
+    pattern = str(args["pattern"]).replace("\\", "/")
     if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
         return "Error: pattern must be relative; put the directory in path"
     parts = [p for p in pattern.split("/") if p not in ("", ".")]
@@ -321,25 +390,65 @@ def _ripgrep_found(which: Callable[[str], str | None], path_env: str | None) -> 
     return bool(which("rg"))
 
 
-def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:
+def _resolve_rg_candidate(
+    raw_file: str,
+    workdir: Path,
+    workdir_resolved: Path,
+    *,
+    same_workdir: bool = False,
+) -> Path:
     p = Path(raw_file)
     if p.is_absolute():
         return p
     cand = workdir_resolved / p
+    if same_workdir:
+        return cand
     return cand if cand.exists() or _is_link_path(cand) else (workdir / p)
 
 
-def _has_link_between(base: Path, cand: Path) -> bool:
-    try:
-        rel = cand.relative_to(base)
-    except ValueError:
-        return _is_link_path(cand)
-    cur = base
-    for part in rel.parts:
-        cur = cur / part
+def _has_link_in_parts(
+    base_str: str,
+    parts: Sequence[str],
+    link_cache: dict[str, bool] | None = None,
+) -> bool:
+    sep = os.sep
+    cur = base_str
+    if link_cache is not None:
+        cache_get = link_cache.get
+        for part in parts:
+            cur = f"{cur}{sep}{part}"
+            cached = cache_get(cur)
+            if cached is None:
+                cached = _is_link_path(cur)
+                link_cache[cur] = cached
+            if cached:
+                return True
+        return False
+    for part in parts:
+        cur = f"{cur}{sep}{part}"
         if _is_link_path(cur):
             return True
     return False
+
+
+def _has_link_between(
+    base: Path,
+    cand: Path,
+    link_cache: dict[str, bool] | None = None,
+) -> bool:
+    try:
+        rel = cand.relative_to(base)
+    except ValueError:
+        cand_str = str(cand)
+        if link_cache is not None:
+            cached = link_cache.get(cand_str)
+            if cached is not None:
+                return cached
+            res = _is_link_path(cand_str)
+            link_cache[cand_str] = res
+            return res
+        return _is_link_path(cand_str)
+    return _has_link_in_parts(str(base).rstrip("\\/"), rel.parts, link_cache)
 
 
 def _extract_rg_file(ln: str, *, files_only: bool, count: bool, context: int,
@@ -350,10 +459,10 @@ def _extract_rg_file(ln: str, *, files_only: bool, count: bool, context: int,
         head, sep, tail = ln.rpartition(":")
         return head if sep and tail.isdigit() else None
     if not context:
-        m = re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+):", ln)
+        m = _RG_LINE_RE.match(ln)
         return m.group(1) if m else None
     first: str | None = None
-    for m in re.finditer(r"([:-])(\d+)\1", ln):
+    for m in _RG_CTX_RE.finditer(ln):
         cand = ln[:m.start()]
         if first is None:
             first = cand
@@ -376,24 +485,71 @@ def filter_rg_lines(
         return raw_lines
     root_resolved = Path(os.path.realpath(base))
     workdir_resolved = Path(os.path.realpath(workdir))
+    same_workdir = workdir == workdir_resolved
+    same_base = base == root_resolved
+    is_nt = os.name == "nt"
+    base_str = str(base).rstrip("\\/")
+    fast_str_ok = same_workdir and same_base and denied is None and PROJECT_DIR_NAME not in base_str.lower()
     cache: dict[str, bool] = {}
+    link_cache: dict[str, bool] = {}
 
     def allowed_file(raw_file: str) -> bool:
         cached = cache.get(raw_file)
         if cached is not None:
             return cached
-        cand = _resolve_rg_candidate(raw_file, workdir, workdir_resolved)
+        if (
+            fast_str_ok
+            and raw_file
+            and raw_file[0] not in "/\\"
+            and "\\" not in raw_file
+            and ":" not in raw_file
+            and not (is_nt and "~" in raw_file)
+        ):
+            parts = raw_file.split("/")
+            if all(p and p not in (".", "..") for p in parts):
+                ok = True
+                try:
+                    if is_secret_env_name(parts[-1]):
+                        ok = False
+                    elif PROJECT_DIR_NAME in raw_file.lower() and _is_local_settings_path(raw_file):
+                        ok = False
+                    elif _has_link_in_parts(base_str, parts, link_cache):
+                        ok = False
+                except OSError:
+                    ok = False
+                cache[raw_file] = ok
+                return ok
+        cand = _resolve_rg_candidate(raw_file, workdir, workdir_resolved, same_workdir=same_workdir)
         ok = True
         try:
-            if is_secret_env_name(cand.name) or _is_local_settings_path(cand) or _has_link_between(base, cand):
+            if (
+                is_secret_env_name(cand.name)
+                or _is_local_settings_path(cand)
+                or _has_link_between(base, cand, link_cache)
+            ):
                 ok = False
             else:
-                resolved = Path(os.path.realpath(cand))
-                if (not resolved.is_relative_to(root_resolved)
+                rel_parts: tuple[str, ...] | None = None
+                if same_base and denied is None:
+                    try:
+                        rel_parts = cand.relative_to(root_resolved).parts
+                    except ValueError:
+                        rel_parts = None
+                if (
+                    rel_parts is not None
+                    and ".." not in rel_parts
+                    and not (is_nt and any("~" in part for part in rel_parts))
+                ):
+                    resolved = cand
+                else:
+                    resolved = Path(os.path.realpath(cand))
+                    if (
+                        not resolved.is_relative_to(root_resolved)
                         or is_secret_env_name(resolved.name)
-                        or _is_local_settings_path(resolved)):
-                    ok = False
-                elif denied and denied(resolved):
+                        or _is_local_settings_path(resolved)
+                    ):
+                        ok = False
+                if ok and denied and denied(resolved):
                     ok = False
         except OSError:
             ok = False
@@ -421,18 +577,37 @@ def filter_rg_lines(
 
 def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
                   denied: Callable[[Path], bool] | None = None) -> list[Path]:
+    return [Path(path) for path, _ in _grep_target_entries(workdir, base, file_glob, denied)]
+
+
+def _grep_target_entries(
+    workdir: Path,
+    base: Path,
+    file_glob: str | None,
+    denied: Callable[[Path], bool] | None = None,
+) -> list[tuple[str, int | None]]:
     if base.is_file():
         resolved = Path(os.path.realpath(base))
         if denied and denied(resolved):
             return []
-        return [base]
+        try:
+            size: int | None = base.stat().st_size
+        except OSError:
+            size = None
+        return [(str(base), size)]
     file_filter: Callable[[os.DirEntry[str]], bool] | None = None
     if file_glob:
         def file_filter(e: os.DirEntry[str]) -> bool:
             return fnmatch.fnmatch(e.name, file_glob)
-    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied,
-                                        file_filter=file_filter)]
-    return [Path(p) for p in sorted(paths)]
+    entries: list[tuple[str, int | None]] = []
+    for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied, file_filter=file_filter):
+        try:
+            entry_size: int | None = e.stat(follow_symlinks=False).st_size
+        except OSError:
+            entry_size = None
+        entries.append((e.path, entry_size))
+    entries.sort(key=lambda item: item[0])
+    return entries
 
 
 def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> list[str]:
@@ -469,26 +644,44 @@ def _py_grep(
         whole = rx if not any(c in pattern for c in ".^$*+?{}[]\\|()") else None
     except re.error as e:
         return f"Error: bad regex: {e}"
+    literal_bytes: bytes | None = None
+    if whole is not None and not ignore_case:
+        try:
+            literal_bytes = pattern.encode("utf-8")
+        except UnicodeEncodeError:
+            literal_bytes = None
     out: list[str] = []
-    for f in _grep_targets(workdir, base, file_glob, denied):
+    for path_str, size in _grep_target_entries(workdir, base, file_glob, denied):
         if max_results is not None and len(out) >= max_results:
             break
         try:
-            if f.stat().st_size > MAX_TEXT_FILE_BYTES:
+            if size is None:
+                size = os.stat(path_str).st_size
+            if size > MAX_TEXT_FILE_BYTES:
                 continue
-            data = f.read_bytes()
-            if looks_binary(data):
-                continue
-            text = data.replace(b"\x00", b"").decode("utf-8")
+            with open(path_str, "rb") as fh:
+                data = fh.read()
+            if b"\x00" in data:
+                if looks_binary(data):
+                    continue
+                data = data.replace(b"\x00", b"")
+                if literal_bytes is not None and literal_bytes not in data:
+                    continue
+            else:
+                if literal_bytes is not None and literal_bytes not in data:
+                    continue
+                if looks_binary(data):
+                    continue
+            text = data.decode("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
-        if whole is not None and not whole.search(text):
+        if whole is not None and literal_bytes is None and not whole.search(text):
             continue
         lines = text.splitlines()
         hits = [n for n, line in enumerate(lines) if rx.search(line)]
         if not hits:
             continue
-        rel = rel_path(workdir, f)
+        rel = rel_path(workdir, Path(path_str))
         if files_only:
             out.append(rel)
         elif count:
@@ -498,7 +691,7 @@ def _py_grep(
     return out
 
 
-def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
+def grep_files(args: Mapping[str, object], ctx: ToolContext) -> str:
     workdir = ctx.workdir
     raw_base = str(args.get("path") or ".")
     if bad := validate_path_input(raw_base):
@@ -507,16 +700,26 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
         base = resolve_path(workdir, raw_base)
     except (OSError, ValueError) as e:
         return f"Error: {e}"
-    pattern, file_glob = args["pattern"], args.get("glob")
+    pattern = str(args["pattern"])
+    raw_glob = args.get("glob")
+    file_glob = raw_glob if isinstance(raw_glob, str) and raw_glob else None
     ignore_case = bool(args.get("ignore_case"))
-    mode = args.get("output_mode") or ("files_with_matches" if args.get("files_only") else "content")
+    raw_mode = args.get("output_mode")
+    mode = raw_mode if isinstance(raw_mode, str) and raw_mode else (
+        "files_with_matches" if args.get("files_only") else "content"
+    )
     if mode not in GREP_MODES:
         return f"Error: output_mode must be one of {', '.join(GREP_MODES)}"
     files_only, count = mode == "files_with_matches", mode == "count"
-    context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
+    context = max(0, min(_int_search_arg(args, "context", 0), 20)) if mode == "content" else 0
     raw_limit = args.get("head_limit")
-    limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or int_constant("GLOB_MAX_MATCHES")), 2000))
-    skip = max(0, int(args.get("offset") or 0))
+    if raw_limit is not None and _int_search_arg(args, "head_limit", 0) == 0:
+        limit: int | None = None
+    else:
+        default_lim = int_constant("GLOB_MAX_MATCHES")
+        parsed_lim = _int_search_arg(args, "head_limit", default_lim)
+        limit = max(1, min(parsed_lim or default_lim, 2000))
+    skip = max(0, _int_search_arg(args, "offset", 0))
     denied = denied_reads(ctx)
     if _ripgrep_found(shutil.which, env_raw("PATH") if env_present("PATH") else None) and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
@@ -606,9 +809,9 @@ def _extract_remote_grep_file(
         head, sep, tail = ln.rpartition(":")
         return head if sep and tail.isdigit() else None
     if not context:
-        m = re.match(r"^([^:]+):(\d+):", ln)
+        m = _REMOTE_RG_LINE_RE.match(ln)
         return m.group(1) if m else None
-    m = re.match(r"^([^:]+?)([:-])(\d+)\2", ln)
+    m = _REMOTE_RG_CTX_RE.match(ln)
     return m.group(1) if m else None
 
 

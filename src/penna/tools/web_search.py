@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlparse, urlsplit
 
 from penna import __version__
@@ -38,6 +39,8 @@ _RECENCY_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _DOMAIN_SPLIT_RE = re.compile(r"[/?#]")
 _MAX_DOMAIN_LEN = 253
+_QueryParams = dict[str, str | int]
+_JsonBody = dict[str, object]
 
 
 class SearchError(ValueError):
@@ -60,6 +63,8 @@ class SearchQuery:
     @property
     def effective_allowed_domains(self) -> tuple[str, ...]:
         if self.allowed_domains and self.domains:
+            if self.allowed_domains is self.domains or self.allowed_domains == self.domains:
+                return self.allowed_domains
             return tuple(dict.fromkeys((*self.domains, *self.allowed_domains)))
         return self.allowed_domains or self.domains
 
@@ -90,7 +95,7 @@ class SearchProvider(Protocol):
 
     def build_request(
         self, query: SearchQuery, config: SearchConfig
-    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
+    ) -> tuple[str, str, dict[str, str], _QueryParams | None, _JsonBody | None]:
         ...
 
     def parse_response(self, payload: object, max_results: int) -> list[SearchResult]: ...
@@ -235,8 +240,8 @@ class SearXNGProvider:
 
     def build_request(
         self, query: SearchQuery, config: SearchConfig
-    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
-        params: dict[str, Any] = {
+    ) -> tuple[str, str, dict[str, str], _QueryParams | None, _JsonBody | None]:
+        params: _QueryParams = {
             "q": _with_domain_filter(query.query, query.effective_allowed_domains, query.blocked_domains),
             "format": "json",
         }
@@ -271,8 +276,8 @@ class BraveProvider:
 
     def build_request(
         self, query: SearchQuery, config: SearchConfig
-    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
-        params: dict[str, Any] = {
+    ) -> tuple[str, str, dict[str, str], _QueryParams | None, _JsonBody | None]:
+        params: _QueryParams = {
             "q": _with_domain_filter(query.query, query.effective_allowed_domains, query.blocked_domains),
             "count": query.max_results,
         }
@@ -314,8 +319,8 @@ class TavilyProvider:
 
     def build_request(
         self, query: SearchQuery, config: SearchConfig
-    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
-        body: dict[str, Any] = {
+    ) -> tuple[str, str, dict[str, str], _QueryParams | None, _JsonBody | None]:
+        body: _JsonBody = {
             "query": query.query,
             "max_results": query.max_results,
             "search_depth": "basic",
@@ -360,8 +365,8 @@ class ExaProvider:
 
     def build_request(
         self, query: SearchQuery, config: SearchConfig
-    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
-        body: dict[str, Any] = {
+    ) -> tuple[str, str, dict[str, str], _QueryParams | None, _JsonBody | None]:
+        body: _JsonBody = {
             "query": query.query,
             "numResults": query.max_results,
             "contents": {"text": {"maxCharacters": MAX_SNIPPET_CHARS}},
@@ -414,8 +419,7 @@ def get_search_provider(name: str) -> SearchProvider:
     return provider
 
 
-def validate_search_config(config: SearchConfig) -> str:
-    """Validate search provider configuration and return its resolved endpoint URL."""
+def _validate_provider_config(config: SearchConfig) -> SearchProvider:
     provider = get_search_provider(config.provider)
     if provider.requires_base_url and not config.base_url.strip():
         raise SearchError(f"search provider {provider.name!r} requires base_url")
@@ -423,7 +427,12 @@ def validate_search_config(config: SearchConfig) -> str:
         raise SearchError(f"search provider {provider.name!r} requires api_key")
     if config.timeout_s <= 0 or config.timeout_s > MAX_TIMEOUT_S:
         raise SearchError(f"search timeout_s must be in (0, {MAX_TIMEOUT_S:g}], got {config.timeout_s!r}")
-    return provider.endpoint_url(config)
+    return provider
+
+
+def validate_search_config(config: SearchConfig) -> str:
+    """Validate search provider configuration and return its resolved endpoint URL."""
+    return _validate_provider_config(config).endpoint_url(config)
 
 
 def search_endpoint_host(config: SearchConfig) -> str:
@@ -466,7 +475,7 @@ def _parse_domain_list(raw: object, *, field_name: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(_parse_domain(item, field_name=field_name) for item in raw))
 
 
-def parse_search_query(args: dict[str, Any]) -> SearchQuery:
+def parse_search_query(args: Mapping[str, object]) -> SearchQuery:
     raw_query = args.get("query")
     if not isinstance(raw_query, str):
         raise SearchError("query must be a string")
@@ -553,8 +562,7 @@ async def run_search(
 ) -> list[SearchResult]:
     import httpx
 
-    validate_search_config(config)
-    provider = get_search_provider(config.provider)
+    provider = _validate_provider_config(config)
     method, url, headers, params, body = provider.build_request(query, config)
     secrets = (config.api_key,) if config.api_key else ()
     try:
@@ -603,7 +611,7 @@ def web_search_tool(
     provider_label = (config.provider or "").strip().lower() or "unconfigured"
     fallback_counter = CallCounter()
 
-    async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    async def _run(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
         try:
             query = parse_search_query(args)
         except SearchError as exc:

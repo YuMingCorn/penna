@@ -8,7 +8,7 @@ import logging
 import re
 import shlex
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -46,6 +46,7 @@ from penna.cli.commands.workspace_cmd import (
     cmd_init,
     cmd_worktrees,
 )
+from penna.cli.inbox_wiring import restore_recovered_inbox
 from penna.cli.lifecycle import live_background_count
 from penna.cli.pager import PagerPanel
 from penna.cli.theme import current_theme
@@ -384,7 +385,7 @@ def _session_preview(path: Path) -> tuple[int, str, bool]:
 
 
 def _recent_replay_messages(
-    messages: list[dict[str, object]],
+    messages: Sequence[Mapping[str, object]],
     max_turns: int = 4,
 ) -> tuple[list[tuple[str, str]], int]:
     """取出最近 max_turns 輪的 user／assistant 文字訊息，回傳 (清單, 前面略過的訊息數)。"""
@@ -421,6 +422,10 @@ async def _switch_session(app: App, new: Session) -> Result:
             logger.debug("old session controller lease release failed", exc_info=True)
     app.agent.adopt_session(new)
     restore_session_permission_mode(app, new)
+    layer = app.input_layer
+    set_session = getattr(layer, "set_session", None)
+    if callable(set_session):
+        set_session(new)
     if getattr(new, "persist", False) or getattr(new, "controller_read_only", False):
         if getattr(new, "controller_lease", None) is None and callable(acq_fn := getattr(new, "acquire_controller", None)):
             acq_fn("cli")
@@ -428,10 +433,9 @@ async def _switch_session(app: App, new: Session) -> Result:
         new_layout = getattr(new, "layout", None)
         raw_spills = getattr(new_layout, "spills_dir", None) if getattr(new, "persist", False) else None
         app.renderer.spills_dir = raw_spills if isinstance(raw_spills, Path) else None
-    if new.messages:
-        screen = active_screen(app)
-        if screen is not None and callable(getattr(screen, "clear_transcript", None)):
-            screen.clear_transcript()
+    screen = active_screen(app)
+    if new.messages and screen is not None and callable(getattr(screen, "clear_transcript", None)):
+        screen.clear_transcript()
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
     if getattr(new, "controller_read_only", False):
         holder = getattr(new, "controller_holder", None)
@@ -442,6 +446,7 @@ async def _switch_session(app: App, new: Session) -> Result:
         )
     for line in new.recovery.notices():
         app.console.print(Text(line, style="yellow"), soft_wrap=True)
+    restore_recovered_inbox(new, layer, screen, app.console, emit_notices=False)
     if new.messages:
         recent, omitted = _recent_replay_messages(new.messages, max_turns=4)
         if omitted > 0:
@@ -552,11 +557,11 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     base_url = str(getattr(active_lead, "base_url", "") or getattr(app.cfg, "base_url", "") or "")
     try:
         fact = window_fact(app.agent)
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError):
         fact = None
     try:
         ctx_tokens = effective_window(app.agent, app.cfg) if configured else 0
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError, ValueError):
         ctx_tokens = 0
     sandbox_status = getattr(app.agent.services, "sandbox_status", None)
     sandbox_label = sandbox_status.label() if sandbox_status is not None else ""

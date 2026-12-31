@@ -10,7 +10,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from penna.cli.term import flush_stdio, restore_windows_console
 
@@ -177,11 +177,17 @@ def close_router(router: object) -> None:
         executor.shutdown(wait=False, cancel_futures=True)
 
 
+class _CancellableTask(Protocol):
+    def done(self) -> bool: ...
+    def cancelling(self) -> int: ...
+    def cancel(self) -> bool: ...
+
+
 class RequestInterrupter:
     """REPL 自己接管 SIGINT（serve），不借用 asyncio.run 為單次執行設計的處理方式（第二次 SIGINT 會取消所有 task）。"""
 
     def __init__(self) -> None:
-        self.request: asyncio.Task[Any] | None = None
+        self.request: _CancellableTask | None = None
         self.quit_requested = False
         self.forced_exit = False
         self._restore: Callable[[], None] | None = None
@@ -194,7 +200,7 @@ class RequestInterrupter:
             task.cancel()
         return True
 
-    def serve(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task[Any], *,
+    def serve(self, loop: asyncio.AbstractEventLoop, main_task: _CancellableTask, *,
               on_quit: Callable[[], None] | None = None) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
@@ -255,7 +261,13 @@ class _TeardownAppProto(Protocol):
 
 
 class _TeardownTraceProto(Protocol):
-    def lifecycle(self, stage: str, **fields: object) -> object: ...
+    def lifecycle(
+        self,
+        stage: str,
+        *,
+        status: str = ...,
+        exit_code: int | None = ...,
+    ) -> object: ...
     def sample_resources(self, active_children: int = ..., active_tasks: int = ..., **fields: object) -> object: ...
     def record_error(self, exc: BaseException, *, component: str, operation: str, fatal: bool) -> object: ...
     def close(self) -> object: ...

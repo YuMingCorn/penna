@@ -7,9 +7,9 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 from penna.config.primitives import env_copy
 
@@ -20,6 +20,27 @@ TREE_ID = re.compile(r"[0-9a-f]{1,64}")
 
 def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
+
+def _as_int(raw: object) -> int:
+    if isinstance(raw, (int, float, str, bytes, bytearray)):
+        return int(raw)
+    raise TypeError(f"expected int-convertible value, got {type(raw).__name__}")
+
+
+class _CheckpointRecordBase(TypedDict):
+    id: int
+    tree_sha: str
+    label: str
+    turn: int
+    files: list[str]
+    file_count: int
+    undo: bool
+
+
+class CheckpointRecord(_CheckpointRecordBase, total=False):
+    msg_index: int
+    epoch: int
 
 
 @dataclass(frozen=True)
@@ -34,16 +55,24 @@ class Checkpoint:
     msg_index: int | None = None
     epoch: int = 0
 
-    def record(self) -> dict[str, Any]:
-        out: dict[str, Any] = {**asdict(self), "files": list(self.files)}
-        if self.msg_index is None:
-            out.pop("msg_index", None)
-        if not self.epoch:
-            out.pop("epoch", None)
+    def record(self) -> CheckpointRecord:
+        out: CheckpointRecord = {
+            "id": self.id,
+            "tree_sha": self.tree_sha,
+            "label": self.label,
+            "turn": self.turn,
+            "files": list(self.files),
+            "file_count": self.file_count,
+            "undo": self.undo,
+        }
+        if self.msg_index is not None:
+            out["msg_index"] = self.msg_index
+        if self.epoch:
+            out["epoch"] = self.epoch
         return out
 
     @classmethod
-    def from_record(cls, r: Mapping[str, Any]) -> Checkpoint | None:
+    def from_record(cls, r: Mapping[str, object]) -> Checkpoint | None:
         try:
             tree_sha = str(r["tree_sha"])
             if not TREE_ID.fullmatch(tree_sha):
@@ -54,21 +83,28 @@ class Checkpoint:
             elif isinstance(raw_msg_index, bool):
                 return None
             else:
-                msg_index = int(raw_msg_index)
+                msg_index = _as_int(raw_msg_index)
             raw_epoch = r.get("epoch", 0)
             if raw_epoch is None:
                 epoch = 0
             elif isinstance(raw_epoch, bool):
                 return None
             else:
-                epoch = int(raw_epoch)
+                epoch = _as_int(raw_epoch)
+            raw_files = r.get("files")
+            if not raw_files:
+                files: tuple[str, ...] = ()
+            elif isinstance(raw_files, Iterable) and not isinstance(raw_files, (str, bytes)):
+                files = tuple(str(f) for f in raw_files)
+            else:
+                return None
             return cls(
-                id=int(r["id"]),
+                id=_as_int(r["id"]),
                 tree_sha=tree_sha,
                 label=str(r.get("label") or ""),
-                turn=int(r.get("turn") or 0),
-                files=tuple(str(f) for f in r.get("files") or ()),
-                file_count=int(r.get("file_count") or 0),
+                turn=_as_int(r.get("turn") or 0),
+                files=files,
+                file_count=_as_int(r.get("file_count") or 0),
                 undo=bool(r.get("undo")),
                 msg_index=msg_index,
                 epoch=epoch,
@@ -217,7 +253,7 @@ class CheckpointManager:
             return []
         return [line for line in res.stdout.splitlines() if line]
 
-    def adopt(self, records: Iterable[Mapping[str, Any]]) -> None:
+    def adopt(self, records: Iterable[Mapping[str, object]]) -> None:
         adopted: list[Checkpoint] = []
         for r in records:
             cp = Checkpoint.from_record(r)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, overload
+from typing import overload
 
 from penna.config.primitives import (
     SECRET_NAME_PATTERN,
@@ -49,9 +49,9 @@ def redact_text(text: str, *, redact: bool = True, known_secrets: Iterable[str] 
 
 
 @overload
-def redact_value(value: dict[str, Any], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> dict[str, Any]: ...
+def redact_value(value: dict[str, object], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> dict[str, object]: ...
 @overload
-def redact_value(value: list[Any], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> list[Any]: ...
+def redact_value(value: list[object], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> list[object]: ...
 @overload
 def redact_value(value: str, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> str: ...
 @overload

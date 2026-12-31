@@ -473,9 +473,9 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
             disk_lines = _read_spill_head(card.spill_path, result_budget, False)
             if disk_lines is not None:
                 display_res = disk_lines
-        for i, ln in enumerate(display_res[:result_budget]):
+        for i, res_line in enumerate(display_res[:result_budget]):
             prefix = "    ■ " if i == 0 else "      "
-            out_lines.append(Text(prefix + ln, style="dim"))
+            out_lines.append(Text(prefix + res_line, style="dim"))
         if total_res_lines > result_budget:
             spill_hint = f" · 完整輸出已存至 {card.spill_path}（/pager 檢視）" if card.spill_path else ""
             out_lines.append(

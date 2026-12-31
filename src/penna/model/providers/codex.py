@@ -33,7 +33,6 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
 
 import httpx
 
@@ -82,17 +81,18 @@ class CodexModel(ProviderModel):
     def effort_levels(self) -> tuple[str, ...]:
         return CODEX_EFFORT_LEVELS
 
-    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+    def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         text_cfg = body.setdefault("text", {})
         if isinstance(text_cfg, dict):
             text_cfg["format"] = output_schema.to_codex_text_format()
 
-    def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                   sampling: Sampling) -> dict[str, Any]:
+    def build_body(self, messages: list[dict[str, object]], tools: list[dict[str, object]],
+                   sampling: Sampling) -> dict[str, object]:
         instructions, rest = system_text(messages)
-        body: dict[str, Any] = {"model": self.name, "stream": True, "store": False,
-                                "include": ["reasoning.encrypted_content"],
-                                "reasoning": {"summary": "auto"}}
+        reasoning: dict[str, object] = {"summary": "auto"}
+        body: dict[str, object] = {"model": self.name, "stream": True, "store": False,
+                                   "include": ["reasoning.encrypted_content"],
+                                   "reasoning": reasoning}
         if instructions:
             body["instructions"] = instructions
         body["input"] = _input_items(rest)
@@ -105,7 +105,7 @@ class CodexModel(ProviderModel):
         if sampling.top_p is not None:
             body["top_p"] = sampling.top_p
         if sampling.effort and sampling.effort in self.effort_levels():
-            body["reasoning"]["effort"] = sampling.effort
+            reasoning["effort"] = sampling.effort
         safe_extra = sanitize_extra_body(sampling.extra_body)
         if safe_extra:
             body = merge_dict(body, safe_extra, drop_none=True)
@@ -125,14 +125,15 @@ class CodexModel(ProviderModel):
 
 # --- 請求 ------------------------------------------------------------------------------
 
-def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
-    fn = tool["function"]
+def _tool_schema(tool: dict[str, object]) -> dict[str, object]:
+    raw_fn = tool["function"]
+    fn = raw_fn if isinstance(raw_fn, dict) else {}
     return {"type": "function", "name": fn.get("name") or "", "description": fn.get("description") or "",
             "parameters": fn.get("parameters") or {"type": "object", "properties": {}}, "strict": False}
 
 
-def _input_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
+def _input_items(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
     for m in messages:
         role = m.get("role")
         if role == "user":
@@ -145,7 +146,7 @@ def _input_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-def _image_part(part: dict[str, Any]) -> dict[str, Any]:
+def _image_part(part: dict[str, object]) -> dict[str, object]:
     image = part.get("image_url")
     url = image_url_of(part)
     detail = image.get("detail") if isinstance(image, dict) else None
@@ -158,10 +159,10 @@ def _image_part(part: dict[str, Any]) -> dict[str, Any]:
             "detail": detail if detail in _IMAGE_DETAILS else "auto"}
 
 
-def _user_parts(content: object) -> list[dict[str, Any]]:
+def _user_parts(content: object) -> list[dict[str, object]]:
     if isinstance(content, str) or content is None:
         return [{"type": "input_text", "text": content or ""}]
-    parts: list[dict[str, Any]] = []
+    parts: list[dict[str, object]] = []
     for p in content if isinstance(content, list) else [content]:
         if isinstance(p, str):
             parts.append({"type": "input_text", "text": p})
@@ -172,7 +173,7 @@ def _user_parts(content: object) -> list[dict[str, Any]]:
     return parts or [{"type": "input_text", "text": ""}]
 
 
-def _tool_output(content: object) -> str | list[dict[str, Any]]:
+def _tool_output(content: object) -> str | list[dict[str, object]]:
     """工具結果：純文字就送字串；有圖才送 input_text／input_image 清單（function_call_output 的 output 兩種都收）。"""
     if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
         return _user_parts(content)
@@ -185,26 +186,27 @@ def _args_text(arguments: object) -> str:
     return "{}" if arguments is None else json.dumps(arguments, ensure_ascii=False)
 
 
-def _carried(call: dict[str, Any]) -> dict[str, Any]:
+def _carried(call: dict[str, object]) -> dict[str, object]:
     """工具呼叫的 extra_content 裡屬於這個 provider 的那一份。"""
     extra = call.get("extra_content")
     data = extra.get(EXTRA_KEY) if isinstance(extra, dict) else None
     return data if isinstance(data, dict) else {}
 
 
-def _reasoning_of(call: dict[str, Any]) -> list[dict[str, Any]]:
+def _reasoning_of(call: dict[str, object]) -> list[dict[str, object]]:
     items = _carried(call).get("reasoning")
     return [dict(i) for i in items if isinstance(i, dict) and i.get("type") == "reasoning"] \
         if isinstance(items, list) else []
 
 
-def _assistant_items(m: dict[str, Any]) -> list[dict[str, Any]]:
-    calls = [tc for tc in (m.get("tool_calls") or []) if isinstance(tc, dict)]
+def _assistant_items(m: dict[str, object]) -> list[dict[str, object]]:
+    raw_calls = m.get("tool_calls")
+    calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
     text = content_text(m.get("content"))
-    out: list[dict[str, Any]] = _reasoning_of(calls[0]) if calls else []
+    out: list[dict[str, object]] = _reasoning_of(calls[0]) if calls else []
     if text:
-        message: dict[str, Any] = {"type": "message", "role": "assistant",
-                                   "content": [{"type": "output_text", "text": text}]}
+        message: dict[str, object] = {"type": "message", "role": "assistant",
+                                      "content": [{"type": "output_text", "text": text}]}
         phase = _carried(calls[0]).get("phase") if calls else None
         if phase in _PHASES:
             message["phase"] = phase
@@ -212,7 +214,8 @@ def _assistant_items(m: dict[str, Any]) -> list[dict[str, Any]]:
     for i, call in enumerate(calls):
         if i:
             out.extend(_reasoning_of(call))
-        fn = call.get("function") or {}
+        raw_fn = call.get("function")
+        fn = raw_fn if isinstance(raw_fn, dict) else {}
         out.append({"type": "function_call", "call_id": str(call.get("id") or ""),
                     "name": str(fn.get("name") or ""), "arguments": _args_text(fn.get("arguments"))})
     return out
@@ -220,21 +223,21 @@ def _assistant_items(m: dict[str, Any]) -> list[dict[str, Any]]:
 
 # --- 串流 ------------------------------------------------------------------------------
 
-def _replayable_reasoning(item: dict[str, Any]) -> dict[str, Any] | None:
+def _replayable_reasoning(item: dict[str, object]) -> dict[str, object] | None:
     """只留得住重放的欄位。沒有 encrypted_content 的項目（store=false 時伺服器查不到 id）回傳 None。"""
     encrypted, item_id = item.get("encrypted_content"), item.get("id")
     if not isinstance(encrypted, str) or not encrypted or not isinstance(item_id, str) or not item_id:
         return None
     summary = item.get("summary")
-    kept: dict[str, Any] = {"type": "reasoning", "id": item_id, "encrypted_content": encrypted,
-                            "summary": [s for s in summary if isinstance(s, dict)] if isinstance(summary, list) else []}
+    kept: dict[str, object] = {"type": "reasoning", "id": item_id, "encrypted_content": encrypted,
+                               "summary": [s for s in summary if isinstance(s, dict)] if isinstance(summary, list) else []}
     content = item.get("content")
     if isinstance(content, list) and content:
         kept["content"] = content
     return kept
 
 
-def _message_text(item: dict[str, Any]) -> str:
+def _message_text(item: dict[str, object]) -> str:
     content = item.get("content")
     parts = content if isinstance(content, list) else []
     return "".join(str(p.get("text") or p.get("refusal") or "") for p in parts
@@ -253,11 +256,11 @@ class _ResponseReader:
         self.by_output: dict[int, int] = {}     # output_index → penna index；事件沒帶 item_id 時用
         self.args_seen: set[int] = set()        # 已經送過引數文字的呼叫
         self.text_items: set[str] = set()       # 已經串流過文字的 message 項目
-        self.pending: list[dict[str, Any]] = [] # 已完成、還沒附到工具呼叫上的 reasoning 項目
+        self.pending: list[dict[str, object]] = [] # 已完成、還沒附到工具呼叫上的 reasoning 項目
         self.phase = ""                         # 最近一則完成的 message 項目帶的 phase，還沒附到工具呼叫上
         self.thinking_started = False
 
-    def feed(self, ev: dict[str, Any]) -> list[Event]:
+    def feed(self, ev: dict[str, object]) -> list[Event]:
         kind = ev.get("type")
         if kind in ("response.output_text.delta", "response.refusal.delta"):
             return self._text(ev)
@@ -291,14 +294,14 @@ class _ResponseReader:
             self._fail(ev, "error")
         return []
 
-    def _text(self, ev: dict[str, Any]) -> list[Event]:
+    def _text(self, ev: dict[str, object]) -> list[Event]:
         text = ev.get("delta")
         if not isinstance(text, str) or not text:
             return []
         self.text_items.add(str(ev.get("item_id") or ""))
         return [TextDelta(text=text)]
 
-    def _slot(self, ev: dict[str, Any]) -> int | None:
+    def _slot(self, ev: dict[str, object]) -> int | None:
         item_id, output_index = ev.get("item_id"), ev.get("output_index")
         if isinstance(item_id, str) and item_id in self.by_item:
             return self.by_item[item_id]
@@ -306,16 +309,16 @@ class _ResponseReader:
             return self.by_output[output_index]
         return None
 
-    def _take_carried(self) -> dict[str, Any] | None:
+    def _take_carried(self) -> dict[str, object] | None:
         """下一個工具呼叫要帶走的資料：已完成的 reasoning 項目與 message 的 phase。沒有就是 None。"""
-        carried: dict[str, Any] = {}
+        carried: dict[str, object] = {}
         if self.pending:
             carried["reasoning"], self.pending = self.pending, []
         if self.phase:
             carried["phase"], self.phase = self.phase, ""
         return {EXTRA_KEY: carried} if carried else None
 
-    def _start_call(self, item: dict[str, Any], output_index: object) -> list[Event]:
+    def _start_call(self, item: dict[str, object], output_index: object) -> list[Event]:
         item_id = str(item.get("id") or "")
         index, self.calls = self.calls, self.calls + 1
         if item_id:
@@ -331,7 +334,7 @@ class _ResponseReader:
             events.append(ToolCallArgsDelta(index=index, text=arguments))
         return events
 
-    def _args(self, ev: dict[str, Any], text: object, *, only_if_empty: bool = False) -> list[Event]:
+    def _args(self, ev: dict[str, object], text: object, *, only_if_empty: bool = False) -> list[Event]:
         index = self._slot(ev)
         if index is None or not isinstance(text, str) or not text:
             return []
@@ -340,7 +343,7 @@ class _ResponseReader:
         self.args_seen.add(index)
         return [ToolCallArgsDelta(index=index, text=text)]
 
-    def _item_done(self, ev: dict[str, Any]) -> list[Event]:
+    def _item_done(self, ev: dict[str, object]) -> list[Event]:
         item = ev.get("item")
         if not isinstance(item, dict):
             return []
@@ -363,7 +366,7 @@ class _ResponseReader:
             return [TextDelta(text=text)] if text else []
         return []
 
-    def _usage(self, ev: dict[str, Any]) -> list[Event]:
+    def _usage(self, ev: dict[str, object]) -> list[Event]:
         response = ev.get("response")
         usage = response.get("usage") if isinstance(response, dict) else None
         if not isinstance(usage, dict):
@@ -376,7 +379,7 @@ class _ResponseReader:
             cached_tokens=details.get("cached_tokens") if isinstance(details, dict) else None,
         )]
 
-    def _incomplete(self, ev: dict[str, Any]) -> list[Event]:
+    def _incomplete(self, ev: dict[str, object]) -> list[Event]:
         response = ev.get("response")
         details = response.get("incomplete_details") if isinstance(response, dict) else None
         reason = str(details.get("reason") or "") if isinstance(details, dict) else ""
@@ -389,7 +392,7 @@ class _ResponseReader:
         self.failure = ModelHTTPError(0, scrub_error_text(message, self.secrets))
         return self._usage(ev)     # 失敗前先把用量送出去，花掉的 token 還是要記帳
 
-    def _fail(self, error: dict[str, Any], kind: str) -> None:
+    def _fail(self, error: dict[str, object], kind: str) -> None:
         message, code = str(error.get("message") or ""), str(error.get("code") or "")
         text = f"{message}（{code}）" if message and code else message or code or f"{kind}：伺服器沒有說明原因"
         self.failure = ModelHTTPError(0, scrub_error_text(text, self.secrets))

@@ -15,11 +15,11 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, overload
+from typing import TYPE_CHECKING, Protocol, overload
 
 if TYPE_CHECKING:
     from penna.trace.recorder import Trace
@@ -48,7 +48,7 @@ class TraceableSession(Protocol):
     @property
     def workspace_key(self) -> str | None: ...
     @property
-    def sandbox_status(self) -> dict[str, Any] | None: ...
+    def sandbox_status(self) -> dict[str, object] | None: ...
 
 
 _TRACE_FACTORY: Callable[[TraceableSession], Trace | None] | None = None
@@ -66,7 +66,9 @@ def trace_for_session(session: TraceableSession) -> Trace | None:
 
 
 @overload
-def scrub(value: dict[str, Any], depth: int = 0) -> dict[str, Any]: ...
+def scrub(value: dict[str, object], depth: int = 0) -> dict[str, object]: ...
+@overload
+def scrub(value: list[object], depth: int = 0) -> list[object]: ...
 @overload
 def scrub(value: object, depth: int = 0) -> object: ...
 def scrub(value: object, depth: int = 0) -> object:
@@ -87,7 +89,7 @@ def scrub(value: object, depth: int = 0) -> object:
 class ObservabilityLog:
     def __init__(
         self,
-        sink: Callable[[dict[str, Any]], Any] | None = None,
+        sink: Callable[[dict[str, object]], object] | None = None,
         path: Path | None = None,
         *,
         max_bytes: int = DEFAULT_OBS_MAX_BYTES,
@@ -153,8 +155,8 @@ class ObservabilityLog:
         """Release any resources held by this log (file-backed writes open per append)."""
         return
 
-    def emit(self, category: str, **fields: Any) -> dict[str, Any]:
-        record: dict[str, Any] = {"category": category, **scrub(fields)}
+    def emit(self, category: str, **fields: object) -> dict[str, object]:
+        record: dict[str, object] = {"category": category, **scrub(fields)}
         if self._sink is not None:
             self._sink(record)
         elif self.path is not None:
@@ -180,57 +182,60 @@ class ObservabilityLog:
 
     # 1. lifecycle
     def lifecycle(self, stage: str, *, phase: str = "", status: str = "ok", elapsed_ms: float | None = None,
-                  exit_code: int | None = None, detail: str = "") -> dict[str, Any]:
-        fields: dict[str, Any] = {"stage": stage, "phase": phase or stage, "status": status,
-                                  "elapsed_ms": self.elapsed_ms() if elapsed_ms is None else elapsed_ms,
-                                  "pid": os.getpid(), "detail": detail}
+                  exit_code: int | None = None, detail: str = "") -> dict[str, object]:
+        fields: dict[str, object] = {"stage": stage, "phase": phase or stage, "status": status,
+                                     "elapsed_ms": self.elapsed_ms() if elapsed_ms is None else elapsed_ms,
+                                     "pid": os.getpid(), "detail": detail}
         if exit_code is not None:
             fields["exit_code"] = exit_code
         return self.emit("lifecycle", **fields)
 
     # 2. path
-    def path_entry(self, path: str, component: str, **fields: Any) -> dict[str, Any]:
+    def path_entry(self, path: str, component: str, **fields: object) -> dict[str, object]:
         return self.emit("path", path=path, component=component, event="entry", **fields)
 
-    def path_checkpoint(self, path: str, checkpoint: str, component: str, **fields: Any) -> dict[str, Any]:
+    def path_checkpoint(self, path: str, checkpoint: str, component: str, **fields: object) -> dict[str, object]:
         return self.emit("path", path=path, component=component, event="checkpoint", checkpoint=checkpoint, **fields)
 
     def path_exit(self, path: str, component: str, status: str = "ok", duration_ms: float = 0.0,
-                  **fields: Any) -> dict[str, Any]:
+                  **fields: object) -> dict[str, object]:
         return self.emit("path", path=path, component=component, event="exit", status=status,
                          duration_ms=duration_ms, **fields)
 
     @contextmanager
-    def span(self, path: str, component: str, **fields: Any) -> Iterator[ObservabilityLog]:
+    def span(self, path: str, component: str, **fields: object) -> Iterator[ObservabilityLog]:
         self.path_entry(path, component, **fields)
         started = time.perf_counter()
+        completed = False
         try:
             yield self
-        except BaseException as e:
+            completed = True
+        finally:
             ms = round((time.perf_counter() - started) * 1000, 3)
-            self.path_exit(path, component, status="error", duration_ms=ms,
-                           error=f"{type(e).__name__}: {e}", **fields)
-            raise
-        ms = round((time.perf_counter() - started) * 1000, 3)
-        self.path_exit(path, component, duration_ms=ms, **fields)
+            if completed:
+                self.path_exit(path, component, status="ok", duration_ms=ms, **fields)
+            else:
+                exc = sys.exc_info()[1]
+                err = f"{type(exc).__name__}: {exc}" if exc is not None else ""
+                self.path_exit(path, component, status="error", duration_ms=ms, error=err, **fields)
 
     # 3. dataflow
     def dataflow(self, source: str, target: str, kind: str, *, size_before: int | None = None,
                  size_after: int | None = None, truncated: bool = False, redacted: bool = False,
-                 **meta: Any) -> dict[str, Any]:
+                 **meta: object) -> dict[str, object]:
         after = size_before if size_after is None else size_after
         return self.emit("dataflow", source=source, target=target, kind=kind, size_before=size_before,
                          size_after=after, truncated=truncated, redacted=redacted, **meta)
 
     # 4. resource
     def resource(self, snapshot: ResourceSnapshot, anomalies: list[str], rss_delta_bytes: int = 0,
-                 **fields: Any) -> dict[str, Any]:
+                 **fields: object) -> dict[str, object]:
         return self.emit("resource", **asdict(snapshot), rss_delta_bytes=rss_delta_bytes,
                          anomaly=bool(anomalies), anomalies=list(anomalies), **fields)
 
     # 5. error
-    def error(self, exc: BaseException, *, component: str, operation: str, state: dict[str, Any] | None = None,
-              fatal: bool = False) -> dict[str, Any]:
+    def error(self, exc: BaseException, *, component: str, operation: str, state: Mapping[str, object] | None = None,
+              fatal: bool = False) -> dict[str, object]:
         chain: list[dict[str, str]] = []
         seen = {id(exc)}
         cur: BaseException | None = exc
@@ -348,6 +353,6 @@ class ResourceMonitor:
         nums = [int(v) for v in values if v is not None]
         return all(b > a for a, b in zip(nums, nums[1:])) and nums[-1] - nums[0] >= threshold
 
-    def record(self, obs: ObservabilityLog, snap: ResourceSnapshot, **fields: Any) -> dict[str, Any]:
+    def record(self, obs: ObservabilityLog, snap: ResourceSnapshot, **fields: object) -> dict[str, object]:
         anomalies, delta = self.observe(snap)
         return obs.resource(snap, anomalies, rss_delta_bytes=delta, **fields)

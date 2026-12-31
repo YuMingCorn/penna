@@ -35,7 +35,16 @@ export function filterSubagentRows(rows: SubagentRow[]): SubagentRow[] {
 }
 
 export function isActiveSubagentStatus(status: SubagentRow["status"]): boolean {
-  return status === "running" || status === "queued" || status === "waiting";
+  return status === "running" || status === "queued" || status === "waiting" || status === "idle";
+}
+
+export function formatSubagentStatusLabel(
+  row: Pick<SubagentRow, "status" | "idleReason">
+): string {
+  if (row.status === "idle") {
+    return row.idleReason === "question" ? "等待主代理回覆" : "待機中";
+  }
+  return row.status;
 }
 
 const renderTimelineItem = (item: TimelineItem, idx: number): React.ReactNode => {
@@ -211,7 +220,8 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
             </div>
           ) : (
             rows.map((row) => {
-              const running = isActiveSubagentStatus(row.status);
+              const active = isActiveSubagentStatus(row.status);
+              const spinning = active && row.status !== "idle";
               return (
                 <div
                   key={row.id}
@@ -226,19 +236,23 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                 >
                   <div className="card-head" style={{ marginBottom: 4 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      {running && <Loader2 size={13} className="spin" color="var(--accent)" />}
+                      {spinning && <Loader2 size={13} className="spin" color="var(--accent)" />}
                       <strong style={{ fontSize: 13 }}>{row.title || row.name}</strong>
                     </div>
                     <span
                       className={`badge ${
                         row.status === "failed" || row.error
                           ? "badge-danger"
-                          : running
+                          : row.status === "idle"
+                          ? row.idleReason === "question"
+                            ? "badge-warn"
+                            : "badge-muted"
+                          : active
                           ? "badge-info"
                           : "badge-ok"
                       }`}
                     >
-                      {row.status}
+                      {formatSubagentStatusLabel(row)}
                     </span>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 6 }}>
@@ -255,7 +269,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                         {formatTokensSI(row.completionTokens)}
                       </span>
                     </span>
-                    {row.stoppable && running && (
+                    {row.stoppable && active && (
                       <button
                         type="button"
                         className="btn btn-danger subagent-stop-btn"

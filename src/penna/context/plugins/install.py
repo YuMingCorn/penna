@@ -840,8 +840,10 @@ def remove_plugin_pack(prefix: str, plugins_dir: Path, *, home: Path | None = No
             if not resolved_target.is_relative_to(resolved_dir) or resolved_target == resolved_dir:
                 raise PluginInstallError(f"Refusing to remove path outside {plugins_dir}: {match}")
             manifest, _, _ = load_manifest(resolved_target)
-            if isinstance(manifest, dict) and isinstance(manifest.get("name"), str) and manifest["name"].strip():
-                revoked_prefixes.add(manifest["name"].strip())
+            if isinstance(manifest, dict):
+                raw_name = manifest.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    revoked_prefixes.add(raw_name.strip())
         remove_path(match)
     _sync_revoke_plugin_exec(revoked_prefixes, plugins_dir, home=home)
     return True

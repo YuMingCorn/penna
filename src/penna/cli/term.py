@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 from penna.config.primitives import env_copy, env_raw
 
 if TYPE_CHECKING:
+    from prompt_toolkit.output import DummyOutput as _SyncOutputBase
     from prompt_toolkit.output import Output
+else:
+    _SyncOutputBase = object
 
 BSU = "\x1b[?2026h"                 # begin synchronized update
 ESU = "\x1b[?2026l"                 # end synchronized update
@@ -47,7 +50,7 @@ def is_vt_output(output: object) -> bool:
     return False
 
 
-class SyncOutput:
+class SyncOutput(_SyncOutputBase):
     def __init__(self, inner: Output) -> None:
         self.inner = inner
         self.enabled = False
@@ -76,12 +79,13 @@ class SyncOutput:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
-    @property
-    def __class__(self) -> type:
-        """isinstance(output, Windows10_Output) 對包裝也成立。prompt_toolkit 的 Windows 滑鼠事件（Keys.WindowsMouseEvent，
-        舊式主控台視窗裡真正的滑鼠記錄）用 isinstance 判斷輸出的種類，不成立就當作沒有處理器：包了之後滑鼠會整個失效。
-        isinstance(output, SyncOutput) 仍然成立（isinstance 先看 type(output)）。"""
-        return type(self.inner)
+    if not TYPE_CHECKING:
+        @property
+        def __class__(self) -> type:
+            """isinstance(output, Windows10_Output) 對包裝也成立。prompt_toolkit 的 Windows 滑鼠事件（Keys.WindowsMouseEvent，
+            舊式主控台視窗裡真正的滑鼠記錄）用 isinstance 判斷輸出的種類，不成立就當作沒有處理器：包了之後滑鼠會整個失效。
+            isinstance(output, SyncOutput) 仍然成立（isinstance 先看 type(output)）。"""
+            return type(self.inner)
 
 
 REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)     # 國旗由兩個區域指示符號組成（🇹🇼 = U+1F1F9 U+1F1FC）
@@ -166,11 +170,13 @@ _LINK = re.compile(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
 _LINK_CLOSE = "\x1b]8;;\x1b\\"
 
 
-def _fix_escape(m: re.Match) -> str:
+def _fix_escape(m: re.Match[str]) -> str:
     link, n = m.group(1), m.group(2)
-    if link is not None:
+    if isinstance(link, str):
         return link + "\x1b\\"          # 收尾字元統一成 ST：BEL 是控制字元，下一步會被丟掉
-    return "" if n is None else " " * min(int(n.split(";", 1)[0] or 0), 9999)
+    if not isinstance(n, str):
+        return ""
+    return " " * min(int(n.split(";", 1)[0] or 0), 9999)
 
 
 def _close_link(raw: str) -> str:
@@ -203,8 +209,11 @@ def setup_windows_console() -> None:
     except (OSError, AttributeError):
         pass
     for stream in (sys.stdout, sys.stderr, sys.stdin):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            reconfigure(encoding="utf-8", errors="replace")
         except (OSError, AttributeError):
             pass
 

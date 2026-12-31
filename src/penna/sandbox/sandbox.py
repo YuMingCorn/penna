@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import IO
 from urllib.parse import urlsplit, urlunsplit
 
 from penna.sandbox.proxy import proxy_env_for_url
@@ -208,7 +208,7 @@ class SandboxStatus:
     def label(self) -> str:
         return f"{self.tier.value} ({self.backend.value})"
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "tier": self.tier.value,
             "backend": self.backend.value,
@@ -1153,11 +1153,14 @@ async def spawn_sandboxed_argv(
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str],
     policy: SandboxPolicy | None = None,
-    **kwargs: Any,
+    stdin: int | IO[bytes] | None = None,
+    stdout: int | IO[bytes] | None = None,
+    stderr: int | IO[bytes] | None = None,
+    limit: int = 64 * 1024,
 ) -> tuple[asyncio.subprocess.Process, ProcessTree | SandboxedProcessTree]:
     """Spawn a direct executable argv under the configured SandboxPolicy (used for stdio MCP)."""
     if policy is None or policy.unsandboxed:
-        return await spawn_tree(*argv, cwd=cwd, env=env, **kwargs)
+        return await spawn_tree(*argv, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, limit=limit)
     status = detect_sandbox_status(policy)
     child_env = _effective_child_env(env, policy, status)
     if status.backend == SandboxBackend.MXC:
@@ -1165,7 +1168,9 @@ async def spawn_sandboxed_argv(
         spawned = False
         try:
             wrapped = wrap_argv(policy, argv, status=status, policy_path=mxc_policy_path)
-            proc, tree = await spawn_tree(*wrapped, cwd=cwd, env=child_env, **kwargs)
+            proc, tree = await spawn_tree(
+                *wrapped, cwd=cwd, env=child_env, stdin=stdin, stdout=stdout, stderr=stderr, limit=limit,
+            )
             spawned = True
         finally:
             if not spawned:
@@ -1173,8 +1178,12 @@ async def spawn_sandboxed_argv(
         return proc, SandboxedProcessTree(tree, status, cleanup_paths=(mxc_policy_path,))
     if status.backend in (SandboxBackend.BWRAP, SandboxBackend.SEATBELT, SandboxBackend.DOCKER, SandboxBackend.WSL):
         wrapped = wrap_argv(policy, argv, status=status)
-        proc, tree = await spawn_tree(*wrapped, cwd=cwd, env=child_env, **kwargs)
+        proc, tree = await spawn_tree(
+            *wrapped, cwd=cwd, env=child_env, stdin=stdin, stdout=stdout, stderr=stderr, limit=limit,
+        )
         return proc, SandboxedProcessTree(tree, status)
-    proc, tree = await spawn_tree(*argv, cwd=cwd, env=child_env, **kwargs)
+    proc, tree = await spawn_tree(
+        *argv, cwd=cwd, env=child_env, stdin=stdin, stdout=stdout, stderr=stderr, limit=limit,
+    )
     job = _attach_windows_job(proc.pid, policy) if status.backend == SandboxBackend.WINDOWS_JOB else None
     return proc, SandboxedProcessTree(tree, status, job=job)

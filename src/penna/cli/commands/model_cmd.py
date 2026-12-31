@@ -133,9 +133,11 @@ async def _cmd_model_switch(app: App, raw: str) -> Result:
         target_node = prefix if sep and prefix in pool.models and rest.strip() else pool.role_node_name("lead")
         wanted = rest.strip() if target_node == prefix and sep else raw
         target = pool.models.get(target_node)
-        if hasattr(target, "check_model"):           # 雲端：和 Claude Code 一樣先認別名、先確認模型存在再換
-            wanted = target.full_name(wanted)
-            refused = await target.check_model(wanted)
+        check_model_fn = getattr(target, "check_model", None)
+        full_name_fn = getattr(target, "full_name", None)
+        if target is not None and callable(check_model_fn) and callable(full_name_fn):           # 雲端：和 Claude Code 一樣先認別名、先確認模型存在再換
+            wanted = str(full_name_fn(wanted))
+            refused = await check_model_fn(wanted)
             if refused:
                 cur_name = getattr(app.agent.scope.model, "name", "") or "(未設定)"
                 c.print(Text(f"沒有切換：找不到模型 {wanted}（{refused}）；仍使用 {cur_name}",
@@ -225,7 +227,7 @@ async def cmd_effort(app: App, args: str) -> Result | None:
                     return Result()
                 want = str(panel.selected_value).lower()
         if not want:
-            if can_prompt(app):
+            if can_prompt(app) and app.input_layer is not None:
                 choices = [Choice("default", "default", "回復 provider 預設", value="default")]
                 choices.extend(Choice(lv, lv, value=lv) for lv in levels)
                 default_choice = current if current in levels else "default"
@@ -258,7 +260,7 @@ async def cmd_language(app: App, args: str) -> Result | None:
         app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效）")
         return Result()
     if not raw:
-        if can_prompt(app):
+        if can_prompt(app) and app.input_layer is not None:
             choices = [
                 Choice("1", "繁體中文", value="繁體中文"),
                 Choice("2", "English", value="English"),
@@ -286,3 +288,4 @@ async def cmd_language(app: App, args: str) -> Result | None:
         return Result()
     app.agent.reconfigure(language=raw)
     app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效）")
+    return Result()

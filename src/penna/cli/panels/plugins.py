@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import subprocess
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -86,6 +87,40 @@ def _notice_style(notice: PluginNotice) -> str:
     return MUTED
 
 
+class _MarketplaceEntryLike(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def marketplace(self) -> str: ...
+    @property
+    def version(self) -> str: ...
+    @property
+    def description(self) -> str: ...
+
+
+class _MarketplaceLike(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def root(self) -> object: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def entries(self) -> Sequence[_MarketplaceEntryLike]: ...
+    @property
+    def error(self) -> str: ...
+
+
+def _clamp_block_top(blocks: Sequence[Sequence[object]], current_top: int, cursor: int, rows_h: int) -> int:
+    """Advance the first visible row index until blocks[top..cursor] fit in rows_h in O(N) time."""
+    top = max(0, min(current_top, cursor, len(blocks) - 1))
+    visible_height = sum(len(blocks[i]) for i in range(top, cursor + 1))
+    while top < cursor and visible_height > rows_h:
+        visible_height -= len(blocks[top])
+        top += 1
+    return top
+
+
 class PluginsPanel:
     """Plugin Packs 檢視、啟用/停用切換、授權與本機套件移除面板（純六鍵 D-pad）。"""
 
@@ -100,7 +135,7 @@ class PluginsPanel:
         on_trust: Callable[[PluginPack, bool], bool | tuple[bool, str]] | None = None,
         on_install: Callable[[str], bool | tuple[bool, str]] | None = None,
         on_update: Callable[[PluginPack], Awaitable[bool | tuple[bool, str]] | bool | tuple[bool, str]] | None = None,
-        fetch_marketplaces: Callable[[], Sequence[Any]] | None = None,
+        fetch_marketplaces: Callable[[], Sequence[_MarketplaceLike]] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
@@ -127,8 +162,8 @@ class PluginsPanel:
         self.strip = RowStripState()
 
         self.packs: list[PluginPack] = []
-        self.marketplaces: list[Any] = []
-        self.discover_entries: list[Any] = []
+        self.marketplaces: list[_MarketplaceLike] = []
+        self.discover_entries: list[_MarketplaceEntryLike] = []
         self.global_notices: list[PluginNotice] = []
         self.cursor = 0
         self.tab_cursor = 0
@@ -147,7 +182,7 @@ class PluginsPanel:
     def refresh(self) -> None:
         try:
             raw = self._fetch_discovery()
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"無法讀取 Plugin Packs：{exc}")
             return
         prev_prefix = self._selected_prefix
@@ -161,8 +196,8 @@ class PluginsPanel:
         if self._fetch_marketplaces is not None:
             try:
                 self.marketplaces = list(self._fetch_marketplaces())
-                self.discover_entries = [e for m in self.marketplaces for e in getattr(m, "entries", ())]
-            except Exception:  # noqa: BLE001
+                self.discover_entries = [e for m in self.marketplaces for e in m.entries]
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError):
                 self.marketplaces = []
                 self.discover_entries = []
 
@@ -456,7 +491,7 @@ class PluginsPanel:
     ) -> tuple[bool, object]:
         try:
             return True, action(*args)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, subprocess.SubprocessError) as exc:
             self.message = (ERROR, f"{error_prefix}失敗：{exc}")
             return False, None
 
@@ -678,10 +713,7 @@ class PluginsPanel:
         if not blocks:
             return 0, []
         cursor = max(0, min(cursor, len(blocks) - 1))
-        top = min(self._tab_top, cursor)
-        top = max(0, min(top, len(blocks) - 1))
-        while top < cursor and sum(len(blocks[i]) for i in range(top, cursor + 1)) > rows_h:
-            top += 1
+        top = _clamp_block_top(blocks, self._tab_top, cursor, rows_h)
         out: list[Fragments] = []
         used = 0
         for i in range(top, len(blocks)):
@@ -842,10 +874,7 @@ class PluginsPanel:
             self._pack_row_lines(i, width, focused=(body_focused and i == self.cursor), accent=accent)
             for i in range(len(self.packs))
         ]
-        top = min(self._list_top, self.cursor)
-        top = max(0, min(top, len(self.packs) - 1))
-        while top < self.cursor and sum(len(row_blocks[i]) for i in range(top, self.cursor + 1)) > rows_h:
-            top += 1
+        top = _clamp_block_top(row_blocks, self._list_top, self.cursor, rows_h)
         self._list_top = top
 
         used = 0

@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 _OLLAMA_CAVEAT = (
     "Ollama 的 OpenAI 相容介面不能設定上下文視窗。penna 現在用的 {window} tokens 不是伺服器回報的實際視窗"
@@ -91,7 +91,7 @@ def native_paths(names: Sequence[str] | None = None) -> list[str]:
 _OWNED_BY, _NATIVE, _LISTING_SHAPE = 3, 2, 1
 
 
-def detect(items: Sequence[Mapping[str, Any]], native: Mapping[str, Any]) -> str | None:
+def detect(items: Sequence[Mapping[str, object]], native: Mapping[str, object]) -> str | None:
     """從探測到的內容挑出引擎：items 是 /v1/models 的項目，native 是 {原生端點路徑: 回應 JSON}（只含回 200 的）。
     每個方言取它最強的一個訊號；強度最高的勝出，同強度依 DIALECTS 的順序。沒有任何訊號回 None。"""
     best: tuple[int, int] | None = None
@@ -126,7 +126,7 @@ class EngineProbe:
     healthy: bool = True
     error: str = ""
     window_pending: bool = False
-    default_sampling: dict[str, Any] = field(default_factory=dict)
+    default_sampling: dict[str, object] = field(default_factory=dict)
 
 
 WINDOW_SOURCE_LABELS = {"engine": "引擎回報", "engine-train-limit": "引擎回報的訓練上限",
@@ -212,7 +212,7 @@ def resolve_window(setting: int | None, probe: EngineProbe | None, default: int,
     return WindowFact(base, own, None, setting, warning)
 
 
-def context_from_listing(items: Sequence[Mapping[str, Any]], name: str) -> int | None:
+def context_from_listing(items: Sequence[Mapping[str, object]], name: str) -> int | None:
     found: int | None = None
     for item in items:
         n = _positive(item.get("max_model_len") or item.get("context_length"))
@@ -248,7 +248,7 @@ def _finite_number(value: object) -> int | float | None:
     return value
 
 
-def default_sampling_from_props(body: object) -> dict[str, Any]:
+def default_sampling_from_props(body: object) -> dict[str, object]:
     """從 llama.cpp /props 的 default_generation_settings 擷取唯讀預設取樣參數。
 
     支援新版（巢狀在 default_generation_settings.params）與舊版（直接放在 default_generation_settings）兩種格式；
@@ -261,7 +261,7 @@ def default_sampling_from_props(body: object) -> dict[str, Any]:
         return {}
     params = settings.get("params")
     sources = (settings, params) if isinstance(params, Mapping) else (settings,)
-    out: dict[str, Any] = {}
+    out: dict[str, object] = {}
     for source in sources:
         for src_key, dst_key in _PROPS_SAMPLING_MAP:
             if src_key in source:
@@ -291,7 +291,7 @@ def context_from_ps(body: object, name: str) -> int | None:
     return None
 
 
-def ps_lists_models(body: Mapping[str, Any]) -> bool:
+def ps_lists_models(body: Mapping[str, object]) -> bool:
     return isinstance(body, Mapping) and isinstance(body.get("models"), list)
 
 
@@ -306,8 +306,10 @@ def context_from_show(data: object) -> tuple[int | None, bool]:
     info = data.get("model_info")
     if isinstance(info, Mapping):
         for k, v in info.items():
-            if str(k).endswith("context_length") and _positive(v) is not None:
-                return int(v), False
+            if str(k).endswith("context_length"):
+                n = _positive(v)
+                if n is not None:
+                    return n, False
     return None, False
 
 

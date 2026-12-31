@@ -9,9 +9,9 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,7 @@ from prompt_toolkit.application.current import set_app
 from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import History
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
@@ -135,9 +136,9 @@ if TYPE_CHECKING:
 
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.completion import Completer, Completion
-    from prompt_toolkit.history import History
     from prompt_toolkit.input import Input
-    from prompt_toolkit.key_binding import KeyPressEvent
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+    from prompt_toolkit.layout import ConditionalContainer, Layout, Window
     from prompt_toolkit.output import Output
     from rich.console import Console
     from rich.text import Text
@@ -146,6 +147,7 @@ if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState
     from penna.cli.history import PennaHistory
     from penna.cli.panels.btw import BtwOverlayState
+    from penna.cli.screen.overlays import DraftItemLike
     from penna.cli.tui_state import Choice
     from penna.utils import events as ev
     from penna.utils.attachments import PromptInput, UserAttachment
@@ -185,6 +187,77 @@ _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})
 SHUTDOWN_NOTICE = "正在收尾…再按 Ctrl+C 立即強制結束"
 CHOICE_PLACEHOLDER = "(type something)"
 
+_AppT = TypeVar("_AppT")
+
+
+class _PromptHistoryAdapter(History):
+    """Bridge PennaHistory to prompt_toolkit's History ABC without eager import coupling."""
+
+    def __init__(self, inner: PennaHistory) -> None:
+        super().__init__()
+        self._inner = inner
+
+    @property
+    def count(self) -> int:
+        return self._inner.count
+
+    @property
+    def limit(self) -> int:
+        return self._inner.limit
+
+    async def load(self) -> AsyncGenerator[str, None]:
+        async for item in self._inner.load():
+            yield item
+
+    def get_strings(self) -> list[str]:
+        return self._inner.get_strings()
+
+    def load_history_strings(self) -> Iterable[str]:
+        return self._inner.load_history_strings()
+
+    def store_string(self, string: str) -> None:
+        self._inner.store_string(string)
+
+    def append_string(self, string: str) -> None:
+        self._inner.append_string(string)
+
+    def record(self, text: str) -> bool:
+        return self._inner.record(text)
+
+
+def _as_pt_history(history: History | PennaHistory) -> History:
+    if isinstance(history, History):
+        return history
+    return _PromptHistoryAdapter(history)
+
+
+class _TranscriptTextIO(io.StringIO):
+    """IO[str]-compatible stream adapter forwarding Rich Console writes to TranscriptSink."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def __init__(self, sink: TranscriptSink) -> None:
+        super().__init__()
+        self._sink = sink
+        self.encoding = sink.encoding
+        self.errors = sink.errors
+
+    def write(self, s: str) -> int:
+        return self._sink.write(s)
+
+    def flush(self) -> None:
+        self._sink.flush()
+
+    def isatty(self) -> bool:
+        return self._sink.isatty()
+
+    def fileno(self) -> int:
+        return self._sink.fileno()
+
+    def writable(self) -> bool:
+        return self._sink.writable()
+
 
 class FullScreen:
     def __init__(self, *, commands: list[tuple[str, str]] | None = None, workdir: Path | None = None,
@@ -193,7 +266,7 @@ class FullScreen:
                  defer_completion: bool = False, boot: BootstrapState | None = None,
                  spinner_spec: SpinnerSpec | None = None,
                  editor_command: str | Sequence[str] | None = None,
-                 editor_runner: Callable[[list[str]], Any] | None = None) -> None:
+                 editor_runner: Callable[[list[str]], object] | None = None) -> None:
         install_vt_parser_guard()
         if output is None:
             from prompt_toolkit.output import create_output
@@ -223,9 +296,9 @@ class FullScreen:
         self._pending: list[str | PromptInput | DeferredEchoPrompt | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
-        self.on_toggle_expand: Callable[[], Any] | None = None
+        self.on_toggle_expand: Callable[[], object] | None = None
         self.get_last_assistant_text: Callable[[], str | None] | None = None
-        self.on_open_activity_viewer: Callable[..., Any] | None = None
+        self.on_open_activity_viewer: Callable[..., PanelLike | None] | None = None
         self.on_clear_transcript: Callable[[], None] | None = None
         self.on_reset_footer: Callable[[], None] | None = None
         self.on_rewind: Callable[[], None] | None = None
@@ -272,7 +345,7 @@ class FullScreen:
         self._dirty: set[str] = set(_DIRTY_REGIONS)
         self._dirty_epoch: dict[str, int] = {r: 0 for r in _DIRTY_REGIONS}
         self._status_cache: tuple[float, int, int, Fragments] = (-1e9, -1, 0, [])
-        self.activity_digest_fn: Callable[[], Any] | None = None
+        self.activity_digest_fn: Callable[[], object] | None = None
         self._last_activity_digest: object = None
         self._footer_fn: Callable[[int, str | None, bool], list[Text]] | None = None
         self.footer_selectable_fn: Callable[[str | None, bool], list[object]] | None = None
@@ -294,7 +367,7 @@ class FullScreen:
         self._spin = 0
         self.spinner_spec: SpinnerSpec = spinner_spec or SpinnerSpec()
         self.editor_command: str | Sequence[str] | None = editor_command
-        self.editor_runner: Callable[[list[str]], Any] | None = editor_runner
+        self.editor_runner: Callable[[list[str]], object] | None = editor_runner
         self._last_esc: float = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread_id: int | None = None
@@ -309,19 +382,24 @@ class FullScreen:
         search = SearchToolbar(text_if_not_searching="")
         # Never set read_only during choice menus: emacs n/N///? bindings on read-only buffers override option hotkeys (breaking [n] deny).
         self.input_area = TextArea(
-            multiline=True, wrap_lines=True, prompt=self._prompt_fragments, history=history, search_field=search,
+            multiline=True,
+            wrap_lines=True,
+            prompt=lambda: FormattedText(self._prompt_fragments()),
+            history=_as_pt_history(history) if history is not None else None,
+            search_field=search,
             completer=DynamicCompleter(self._completer),
             complete_while_typing=Condition(lambda: self.question is None),
-            height=Dimension(min=1, max=10), dont_extend_height=True,
+            height=Dimension(min=1, max=10),
+            dont_extend_height=True,
         )
         # Panel/form text fields focus a hidden window; mirror the caret here so CJK IME composition windows track it.
         self._output_window = caret_window(
             OutputControl(self),
             lambda: self._panel_field[0] if self._panel_field is not None else None,
         )
-        self._panel_field: tuple[Any, Any] | None = None
+        self._panel_field: tuple[Window, ConditionalContainer] | None = None
         self.form: QuestionForm | None = None
-        self._form_fields: list[tuple[Any, Any]] = []
+        self._form_fields: list[tuple[Window, ConditionalContainer]] = []
         self._form_done: asyncio.Future[object] | None = None
         self._form_quiet = 0.0
         self.show_shortcuts = False
@@ -366,39 +444,41 @@ class FullScreen:
             render_activity=_render_activity,
             render_memory_activity=_render_memory_activity,
         )
-        self.app = Application(
+        self._kb: KeyBindings = build_key_bindings(self)
+        self.app: Application[object] = Application(
             layout=layout,
-            key_bindings=build_key_bindings(self),
+            key_bindings=self._kb,
             full_screen=True,
             mouse_support=Condition(lambda: self._mouse_enabled),
             input=input,
             output=self.sync if self.sync is not None else output,
-            **({"color_depth": ColorDepth.DEPTH_1_BIT} if no_color_enabled() else {}),
+            color_depth=ColorDepth.DEPTH_1_BIT if no_color_enabled() else None,
         )
         install_safe_win32_handles(self.app.input)
         renderer_reset = self.app.renderer.reset
         renderer_render = self.app.renderer.render
 
-        def render_if_live(*args: object, **kwargs: object) -> None:
+        def render_if_live(app: Application[_AppT], layout: Layout, is_done: bool = False) -> None:
             if self._terminal_restored:
                 return
+            ok = False
             try:
-                renderer_render(*args, **kwargs)
-            except Exception:  # noqa: BLE001
-                if self.sync is not None:
+                renderer_render(app, layout, is_done=is_done)
+                ok = True
+            finally:
+                if not ok and self.sync is not None:
                     self.sync.flush()
-                raise
 
-        def reset_then_leave(*args: object, **kwargs: object) -> None:
+        def reset_then_leave(_scroll: bool = False, leave_alternate_screen: bool = True) -> None:
             # Pop kitty protocol before leaving alt screen (exit or Ctrl+L): main/alt stacks are separate, so popping after pops main; re-enable next frame if not exiting.
-            if self._terminal_restored and kwargs.get("leave_alternate_screen", True):
+            if self._terminal_restored and leave_alternate_screen:
                 return
-            leaving = kwargs.get("leave_alternate_screen", True) and self.app.renderer._in_alternate_screen
+            leaving = leave_alternate_screen and self.app.renderer._in_alternate_screen
             if self._kitty_on and leaving:
                 self._kitty_on = False
                 self.output.write_raw(KITTY_KEYS_OFF)
                 self._kitty_pending = not self._exiting()
-            renderer_reset(*args, **kwargs)
+            renderer_reset(_scroll, leave_alternate_screen=leave_alternate_screen)
 
         setattr(self.app.renderer, "render", render_if_live)
         setattr(self.app.renderer, "reset", reset_then_leave)
@@ -429,7 +509,11 @@ class FullScreen:
     @property
     def console(self) -> Console:
         if self._console is None:
-            self._console = build_rich_console(self.sink, width=self.transcript.width, height=self.output.get_size().rows)
+            self._console = build_rich_console(
+                _TranscriptTextIO(self.sink),
+                width=self.transcript.width,
+                height=self.output.get_size().rows,
+            )
         return self._console
 
     @property
@@ -471,9 +555,9 @@ class FullScreen:
 
     def set_history(self, history: History | PennaHistory) -> None:
         buf = self.input_area.buffer
-        buf.history = history
+        buf.history = _as_pt_history(history)
         record = getattr(history, "record", None)
-        if record is not None:
+        if callable(record):
             for line in self._pending:
                 if isinstance(line, str):
                     record(line)
@@ -579,11 +663,18 @@ class FullScreen:
         apply_prefill_text(self.input_area.buffer, text, self.collapse_known_pastes, self._set_swapping_draft, self._on_draft_changed)
         self.app.invalidate()
 
-    def restore_draft_or_notice(self, drained: list[str]) -> None:
-        """Restore the last drained prompt when composer is empty, or show a non-destructive notice."""
+    def restore_draft_or_notice(self, drained: Sequence[str | DraftItemLike]) -> None:
+        """Restore the last drained prompt (and its attachments) when composer is empty, or show a notice."""
         if self._on_loop(self.restore_draft_or_notice, list(drained)):
             return
-        notice = apply_restore_draft(self.input_area.buffer, drained, self.collapse_known_pastes, self._set_swapping_draft, self._on_draft_changed)
+        notice = apply_restore_draft(
+            self.input_area.buffer,
+            drained,
+            self.collapse_known_pastes,
+            self._set_swapping_draft,
+            self._on_draft_changed,
+            attach_fn=lambda items: self.attach_items(items, insert_markers=False),
+        )
         if notice is not None:
             self.notice = notice
         if drained:
@@ -630,10 +721,10 @@ class FullScreen:
         self._frame_timer = None
         self.app.invalidate()
 
-    def _on_render_start(self, _app: Application[object]) -> None:
+    def _on_render_start(self, _app: Application[_AppT]) -> None:
         self._rendered_writes = self._writes
 
-    def _on_frame(self, _app: Application[object]) -> None:
+    def _on_frame(self, _app: Application[_AppT]) -> None:
         self._last_frame = time.monotonic()
         if self._kitty_pending and not self.closed and not self._exiting():
             self._kitty_pending = False
@@ -763,7 +854,7 @@ class FullScreen:
                     self.notice = ""
                     self._notice_until = None
                     self._request_frame()
-            except Exception:
+            except Exception:  # noqa: BLE001 - isolate background tick callback errors
                 logger.debug("status tick failed", exc_info=True)
 
     def _poll_activity_and_dock(self, now: float, sec: int, last_footer_sec: int, last_digest_at: float) -> tuple[int, float]:
@@ -949,7 +1040,7 @@ class FullScreen:
         failed = False
         try:
             text = self._status_fn() if self._status_fn is not None else None
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - isolate user status callback errors
             text = None
             failed = True
         frags = rich_fragments(self._status_console, text) if text is not None else []

@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
-import html
-import json
 import math
 import re
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from penna.config.defaults import float_constant, int_constant
 from penna.context.compact_clearing import (
@@ -30,13 +26,18 @@ from penna.context.compact_clearing import (
     cleared_placeholder,
     content_text,
     context_pointer,
+    estimate_json,
+    estimate_message,
     estimate_text,
+    estimate_tokens,
     externalize_tool_call_inputs,
     image_count,
     is_cleared,
     is_dedup_stub_result,
     is_image_part,
     is_permission_denial_result,
+    json_quarters,
+    msg_quarters_and_cost,
     read_cleared_placeholder,
     read_row_bounds,
     resolve_path,
@@ -49,6 +50,22 @@ from penna.context.compact_clearing import (
     tool_occurrences,
     unread_results,
     without_images,
+    without_private_keys,
+)
+from penna.context.compact_clearing import MessageTokenMemo as BaseMessageTokenMemo
+from penna.context.compact_headers import (
+    KEPT_INTRO,
+    RECOVERY_BOUNDARY_NOTES,
+    RECOVERY_CONTINUE,
+    KeptItem,
+    collect_kept,
+    extract_structured_state,
+    kept_context,
+    merge_kept,
+    parse_kept,
+    recovery_header,
+    summary_message,
+    tool_names_used,
 )
 from penna.context.compact_incremental import (
     FOCUS_HINT_SLOT,
@@ -66,6 +83,17 @@ from penna.context.compact_incremental import (
     split_anchored_summary,
     summary_instruction,
 )
+from penna.context.compact_truncation import (
+    MAX_TAIL_TOOL_ROUNDS,
+    drop_dangling_stripped_assistants,
+    progressive_hard_truncate,
+    select_recent_tail,
+    shorten_message,
+    shrink_for_summary,
+    strip_tail_noise,
+    truncate_with_budget,
+)
+from penna.context.compact_truncation import fit_tool_results as fit_tool_results_impl
 from penna.context.rehydration import (
     RECOVERY_HEADER_END,
     RehydratedFile,
@@ -80,18 +108,54 @@ from penna.context.rehydration import (
 )
 from penna.utils import events as ev
 from penna.utils.async_ops import accepts_kwarg
-from penna.utils.attachments import extract_text_from_content
-from penna.utils.json_text import loads_untrusted
 from penna.utils.stream_flags import without_runaway_cap
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
 
-# Retained for equivalence tests comparing helpers against reference implementations.
+# Retained for equivalence and performance tests comparing helpers against reference implementations.
 _READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
 _bounded_digest = bounded_digest
 _read_row_bounds = read_row_bounds
 _str_json_body_quarters = str_json_body_quarters
+_estimate_message = estimate_message
+_estimate_json = estimate_json
+_json_quarters = json_quarters
+_msg_quarters_and_cost = msg_quarters_and_cost
+_without_private_keys = without_private_keys
+_truncate_with_budget = truncate_with_budget
+_drop_dangling_stripped_assistants = drop_dangling_stripped_assistants
+
+
+class MessageTokenMemo(BaseMessageTokenMemo):
+    """Facade subclass so test patches on `compact._estimate_message` intercept memo misses."""
+
+    def _estimate(self, message: Mapping[str, object]) -> int:
+        return _estimate_message(without_private_keys(message) if self._model_view else message)
+
+
+def fit_tool_results(
+    messages: list[dict[str, object]],
+    max_tokens: int,
+    path_for: Callable[..., str] | None = None,
+    *,
+    spill_dir: Path | None = None,
+    workdir: Path | None = None,
+    session_path: str = "",
+    externalize_failed: bool = True,
+) -> list[str]:
+    """Shrink unread tool results in the latest round to fit `max_tokens`, forwarding facade `estimate_tokens`."""
+    return fit_tool_results_impl(
+        messages,
+        max_tokens,
+        path_for,
+        spill_dir=spill_dir,
+        workdir=workdir,
+        session_path=session_path,
+        externalize_failed=externalize_failed,
+        estimate_fn=estimate_tokens,
+    )
+
 
 # ---- Precompute strategy: the nine-section Summary (used only under the precompute strategy; SUMMARY_PROMPT above
 # ---- stays the synchronous strategy's prompt, word for word) --------------------------------------------------------
@@ -113,22 +177,41 @@ class SummarySection:
 
 
 SUMMARY_SECTIONS: tuple[SummarySection, ...] = (
-    SummarySection(1, "Primary Request and Intent",
-                   "The user's explicit requests and intent, in their own words where the wording matters. Include the constraints and preferences they stated."),
+    SummarySection(
+        1,
+        "Primary Request and Intent",
+        "The user's explicit requests and intent, in their own words where the wording matters. Include the constraints and preferences they stated.",
+    ),
     SummarySection(2, "Key Technical Concepts", "The technologies, frameworks, APIs and design decisions that matter for continuing."),
-    SummarySection(3, "Files and Code Sections",
-                   "Every file read, created or changed: full path, why it matters, and its **current final state** (key behavior, interfaces, invariants). "
-                   "Do NOT list superseded intermediate edit-by-edit history. Keep file paths, function signatures and the short code excerpts that are needed to continue."),
-    SummarySection(4, "Errors and fixes",
-                   "Each error met (exact message) and how it was fixed or why it is still open, including any feedback the user gave about a fix."),
-    SummarySection(5, "Problem Solving",
-                   "Problems solved and troubleshooting still in progress. List the commands and searches run with their important results. DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED."),
-    SummarySection(6, "All user messages",
-                   f"Every user message, word for word, in order. Write each one inside its own <{USER_MESSAGE_TAG}> ... </{USER_MESSAGE_TAG}> element. "
-                   "Copy every message in full, including safety rules and operating limits, and add no comment, ranking or paraphrase."),
+    SummarySection(
+        3,
+        "Files and Code Sections",
+        "Every file read, created or changed: full path, why it matters, and its **current final state** (key behavior, interfaces, invariants). "
+        "Do NOT list superseded intermediate edit-by-edit history. Keep file paths, function signatures and the short code excerpts that are needed to continue.",
+    ),
+    SummarySection(
+        4,
+        "Errors and fixes",
+        "Each error met (exact message) and how it was fixed or why it is still open, including any feedback the user gave about a fix.",
+    ),
+    SummarySection(
+        5,
+        "Problem Solving",
+        "Problems solved and troubleshooting still in progress. List the commands and searches run with their important results. DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED.",
+    ),
+    SummarySection(
+        6,
+        "All user messages",
+        f"Every user message, word for word, in order. Write each one inside its own <{USER_MESSAGE_TAG}> ... </{USER_MESSAGE_TAG}> element. "
+        "Copy every message in full, including safety rules and operating limits, and add no comment, ranking or paraphrase.",
+    ),
     SummarySection(7, "Pending Tasks", "The tasks the user asked for that are not finished yet."),
     SummarySection(8, "Work Completed", "What is finished, with the evidence (tests that passed, commands that succeeded)."),
-    SummarySection(9, "Context for Continuing Work", "The exact next step, taken from the latest user request, and anything else needed to continue from where the work stopped."),
+    SummarySection(
+        9,
+        "Context for Continuing Work",
+        "The exact next step, taken from the latest user request, and anything else needed to continue from where the work stopped.",
+    ),
 )
 
 # Which sections each parallel request writes (Q8). "full" is the single request used below the shard threshold
@@ -148,17 +231,25 @@ USER_MESSAGE_EXCLUSIONS = (
 _CARRY_FORWARD_RULE = "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 forward. In section 6, write only the user messages that come after that header."
 
 
-def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, local: bool = False,
-                      carries_previous: bool = False, wrap_user_messages: bool = False) -> str:
+def precompute_prompt(
+    sections: tuple[int, ...] = SHARD_SECTIONS["full"],
+    *,
+    local: bool = False,
+    carries_previous: bool = False,
+    wrap_user_messages: bool = False,
+) -> str:
     """The nine-section Summary prompt, or the part of it a shard writes. wrap_user_messages: the single request must
     put section 6 inside <all-user-messages>; a shard does not (the code wraps it when it assembles the Summary)."""
     whole = len(sections) == len(SUMMARY_SECTIONS)
-    lines = ["Your context window is almost full, so this conversation will be compacted.",
-             ("Write a structured summary" if whole else "Write part of a structured summary")
-             + " that lets you continue the work without the original messages. Use the user's language.",
-             "" if whole else "Other parts of the summary are written by separate requests at the same time; "
-                              "write only your own sections and do not repeat theirs.",
-             "Write these sections, each starting with its exact heading line, in this order:", ""]
+    lines = [
+        "Your context window is almost full, so this conversation will be compacted.",
+        ("Write a structured summary" if whole else "Write part of a structured summary")
+        + " that lets you continue the work without the original messages. Use the user's language.",
+        "" if whole else "Other parts of the summary are written by separate requests at the same time; "
+        "write only your own sections and do not repeat theirs.",
+        "Write these sections, each starting with its exact heading line, in this order:",
+        "",
+    ]
     for n in sections:
         sec = SUMMARY_SECTIONS[n - 1]
         lines.append(sec.heading)
@@ -168,8 +259,10 @@ def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, loc
             if carries_previous:
                 lines.append(f"- {_CARRY_FORWARD_RULE}")
             if wrap_user_messages:
-                lines.append(f"- Put the <{USER_MESSAGE_TAG}> elements of this section inside one "
-                             f"<{ALL_USER_MESSAGES_TAG}> ... </{ALL_USER_MESSAGES_TAG}> element, placed right after the heading.")
+                lines.append(
+                    f"- Put the <{USER_MESSAGE_TAG}> elements of this section inside one "
+                    f"<{ALL_USER_MESSAGES_TAG}> ... </{ALL_USER_MESSAGES_TAG}> element, placed right after the heading."
+                )
         lines.append("")
     lines.append(NOT_A_USER_MESSAGE_RULE)
     if local:
@@ -178,14 +271,26 @@ def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, loc
     return "\n".join(x for i, x in enumerate(lines) if x or (i and lines[i - 1]))
 
 
-def precompute_instruction(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, extra: str = "", kept_note: str = "",
-                           local: bool = False, carries_previous: bool = False,
-                           wrap_user_messages: bool = False) -> str:
+def precompute_instruction(
+    sections: tuple[int, ...] = SHARD_SECTIONS["full"],
+    *,
+    extra: str = "",
+    kept_note: str = "",
+    local: bool = False,
+    carries_previous: bool = False,
+    wrap_user_messages: bool = False,
+) -> str:
     """Same shape as summary_instruction: the prompt, then the kept-tail note, then the user's /compact instructions."""
-    return (precompute_prompt(sections, local=local, carries_previous=carries_previous,
-                              wrap_user_messages=wrap_user_messages)
-            + (f"\n\n{kept_note}" if kept_note else "")
-            + (f"\n\nAdditional instructions:\n{extra}" if extra else ""))
+    return (
+        precompute_prompt(
+            sections,
+            local=local,
+            carries_previous=carries_previous,
+            wrap_user_messages=wrap_user_messages,
+        )
+        + (f"\n\n{kept_note}" if kept_note else "")
+        + (f"\n\nAdditional instructions:\n{extra}" if extra else "")
+    )
 
 
 def shard_instruction(shard: str, *, local: bool = False, carries_previous: bool = False) -> str:
@@ -246,8 +351,8 @@ class WindowPolicy:
     clear_cap: int
     summary_cap: int
     reserve_output_tokens: int = field(default_factory=lambda: int_constant("COMPACT_RESERVE_OUTPUT_TOKENS"))
-    precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))  # only read under the precompute strategy
-    swap_cap: int = field(default_factory=lambda: int_constant("COMPACT_SWAP_CAP_TOKENS"))  # optional absolute cap on the Swap Point (0 = off)
+    precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))
+    swap_cap: int = field(default_factory=lambda: int_constant("COMPACT_SWAP_CAP_TOKENS"))
 
 
 @dataclass(frozen=True)
@@ -258,8 +363,8 @@ class CompactionConfig:
     keep_tool_results: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_TOOL_RESULTS"))
     keep_recent_turns: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))
     policy: WindowPolicy | None = None
-    strategy: str = "sync"          # "sync" or "precompute"; under precompute summarize_at is the Swap Point
-    precompute_at: int = 0          # the Precompute Point (0 under sync)
+    strategy: str = "sync"
+    precompute_at: int = 0
     shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
     user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     incremental_merge: bool = True
@@ -307,8 +412,10 @@ class CompactionConfig:
         )
         strategy = strategy if strategy in COMPACTION_STRATEGIES else "sync"
         default_precompute = float_constant("COMPACT_PRECOMPUTE_RATIO")
-        eff_precompute = _valid_ratio(default_precompute if precompute_ratio is None else precompute_ratio,
-                                      default_precompute)
+        eff_precompute = _valid_ratio(
+            default_precompute if precompute_ratio is None else precompute_ratio,
+            default_precompute,
+        )
         precompute_at = 0
         if strategy == "precompute":
             if swap_cap > 0:
@@ -319,170 +426,85 @@ class CompactionConfig:
         eff_window = context_tokens if context_tokens > 0 else int_constant("DEFAULT_CONTEXT_WINDOW")
         raw_min_reclaim = max(int_constant("COMPACT_CLEAR_MIN_TOKENS"), eff_window // 10)
         clear_at_least = min(raw_min_reclaim, max(1, clear_at // 3)) if clear_at > 0 else raw_min_reclaim
-        return cls(clear_at=clear_at, summarize_at=summarize_at, clear_at_least=clear_at_least,
-                   policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens,
-                                       eff_precompute, max(0, swap_cap)),
-                   strategy=strategy, precompute_at=precompute_at, shard_min_tokens=shard_min_tokens,
-                   user_messages_budget=user_messages_budget, incremental_merge=incremental_merge)
+        return cls(
+            clear_at=clear_at,
+            summarize_at=summarize_at,
+            clear_at_least=clear_at_least,
+            policy=WindowPolicy(
+                eff_clear,
+                eff_summary,
+                clear_cap,
+                summary_cap,
+                reserve_output_tokens,
+                eff_precompute,
+                max(0, swap_cap),
+            ),
+            strategy=strategy,
+            precompute_at=precompute_at,
+            shard_min_tokens=shard_min_tokens,
+            user_messages_budget=user_messages_budget,
+            incremental_merge=incremental_merge,
+        )
 
     def as_sync(self, context_tokens: int) -> "CompactionConfig":
-        """The same settings under the synchronous strategy. Subagents never use precompute (Q15), so they get the clear
-        and summary points a sync configuration has, not the lead's Swap Point with the clear layer off. Without a
-        policy (a hand-built config) or a known window there is nothing to recompute from: the points stay as given."""
+        """The same settings under the synchronous strategy. Subagents never use precompute (Q15)."""
         if self.strategy == "sync":
             return self
         plain = replace(self, strategy="sync", precompute_at=0)
         p = self.policy
         if p is None or context_tokens <= 0:
             return plain
-        fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
-                                            summary_ratio=p.summary_ratio, reserve_output_tokens=p.reserve_output_tokens)
-        return replace(plain, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at,
-                       clear_at_least=fresh.clear_at_least)
+        fresh = CompactionConfig.for_window(
+            context_tokens,
+            p.clear_cap,
+            p.summary_cap,
+            clear_ratio=p.clear_ratio,
+            summary_ratio=p.summary_ratio,
+            reserve_output_tokens=p.reserve_output_tokens,
+        )
+        return replace(
+            plain,
+            clear_at=fresh.clear_at,
+            summarize_at=fresh.summarize_at,
+            clear_at_least=fresh.clear_at_least,
+        )
 
     def at_window(self, context_tokens: int) -> "CompactionConfig":
         if self.policy is None or context_tokens <= 0:
             return self
         p = self.policy
-        fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
-                                            summary_ratio=p.summary_ratio,
-                                            reserve_output_tokens=p.reserve_output_tokens, strategy=self.strategy,
-                                            precompute_ratio=p.precompute_ratio, swap_cap=p.swap_cap)
-        return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at,
-                       clear_at_least=fresh.clear_at_least, precompute_at=fresh.precompute_at)
+        fresh = CompactionConfig.for_window(
+            context_tokens,
+            p.clear_cap,
+            p.summary_cap,
+            clear_ratio=p.clear_ratio,
+            summary_ratio=p.summary_ratio,
+            reserve_output_tokens=p.reserve_output_tokens,
+            strategy=self.strategy,
+            precompute_ratio=p.precompute_ratio,
+            swap_cap=p.swap_cap,
+        )
+        return replace(
+            self,
+            clear_at=fresh.clear_at,
+            summarize_at=fresh.summarize_at,
+            clear_at_least=fresh.clear_at_least,
+            precompute_at=fresh.precompute_at,
+        )
 
 
-def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    return sum(_estimate_message(m) for m in messages)
-
-
-_JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
-
-
-def _json_quarters_fallback(payload: object) -> int:
-    dumped = json.dumps(payload, ensure_ascii=False)
-    if "\\u00" in dumped:
-        dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
-    return text_quarters(dumped)
-
-
-def _json_quarters(payload: object) -> int:
-    """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
-    t = type(payload)
-    if t is str and isinstance(payload, str):
-        known = KNOWN_STR_QUARTERS.get(payload)
-        return 2 + (known if known is not None else str_json_body_quarters(payload))
-    if t is dict and isinstance(payload, dict):
-        n = len(payload)
-        if n == 0:
-            return 2
-        total = 4 * n
-        for k, v in payload.items():
-            if type(k) is not str or not isinstance(k, str):
-                return _json_quarters_fallback(payload)
-            known = KNOWN_STR_QUARTERS.get(k)
-            total += 2 + (known if known is not None else str_json_body_quarters(k)) + _json_quarters(v)
-        return total
-    if (t is list or t is tuple) and isinstance(payload, (list, tuple)):
-        n = len(payload)
-        if n == 0:
-            return 2
-        total = 2 * n
-        for item in payload:
-            total += _json_quarters(item)
-        return total
-    if payload is None:
-        return 4
-    if t is bool and isinstance(payload, bool):
-        return 4 if payload else 5
-    if t is int and isinstance(payload, int):
-        s = str(payload)
-        return 4 * len(s) - 3 if payload < 0 else 4 * len(s)
-    return _json_quarters_fallback(payload)
-
-
-def _estimate_json(payload: object) -> int:
-    return _json_quarters(payload) // 4
-
-
-def _estimate_message(message: dict[str, Any]) -> int:
-    content = message.get("content")
-    n = image_count(content)
-    if n and isinstance(content, list):
-        rest = [p for p in content if not is_image_part(p)]
-        return _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
-    return _estimate_json(message) + 4
-
-
-def _msg_quarters_and_cost(message: dict[str, object]) -> tuple[int | None, int]:
-    content = message.get("content")
-    n = image_count(content)
-    if n and isinstance(content, list):
-        rest = [p for p in content if not is_image_part(p)]
-        return None, _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
-    q = _json_quarters(message)
-    if type(message) is dict and type(content) is str:
-        for k in message:
-            if type(k) is not str:
-                return None, q // 4 + 4
-        return q, q // 4 + 4
-    return None, q // 4 + 4
-
-
-def _without_private_keys(message: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in message.items() if not k.startswith("_")}
-
-
-class MessageTokenMemo:
-    def __init__(self, *, model_view: bool = False) -> None:
-        self._model_view = model_view
-        self._entries: dict[int, tuple[dict[str, Any], int, Any, int]] = {}
-
-    def clear(self) -> None:
-        self._entries.clear()
-
-    def estimate_one(self, message: dict[str, object]) -> int:
-        entries = self._entries
-        key = id(message)
-        entry = entries.get(key)
-        if entry is None or entry[0] is not message or entry[1] != len(message) or entry[2] is not message.get("content"):
-            entry = entries[key] = (message, len(message), message.get("content"), self._estimate(message))
-        return entry[3]
-
-    def total(self, messages: list[dict[str, Any]], start: int = 0) -> int:
-        entries = self._entries
-        total = 0
-        for m in islice(messages, start, None):
-            entry = entries.get(id(m))
-            if entry is None or entry[0] is not m or entry[1] != len(m) or entry[2] is not m.get("content"):
-                entry = entries[id(m)] = (m, len(m), m.get("content"), self._estimate(m))
-            total += entry[3]
-        if len(entries) > 2 * len(messages) + 64:
-            self._forget_all_but(messages)
-        return total
-
-    def _estimate(self, message: dict[str, Any]) -> int:
-        return _estimate_message(_without_private_keys(message) if self._model_view else message)
-
-    def _forget_all_but(self, messages: list[dict[str, Any]]) -> None:
-        live = {id(m) for m in messages}
-        self._entries = {key: entry for key, entry in self._entries.items() if key in live}
-
-
-MAX_TAIL_TOOL_ROUNDS = 6
-
-
-def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
-    """把摘要指示接在對話後面。最後一則是 user 訊息時併進去，避免連續兩則 user 讓嚴格的 chat template（Llama/Mistral/Qwen）報錯。"""
-    if messages and messages[-1].get("role") == "user":
-        merged = dict(messages[-1])
+def _with_instruction(messages: Sequence[Mapping[str, object]], instruction: str) -> list[dict[str, object]]:
+    """Append a summary instruction after messages, merging into a trailing user message to keep alternating roles."""
+    out = [dict(m) for m in messages]
+    if out and out[-1].get("role") == "user":
+        merged = dict(out[-1])
         content = merged.get("content")
         if isinstance(content, list):
             merged["content"] = [*content, {"type": "text", "text": instruction}]
         else:
             merged["content"] = f"{content or ''}\n\n{instruction}"
-        return [*messages[:-1], merged]
-    return [*messages, {"role": "user", "content": instruction}]
+        return [*out[:-1], merged]
+    return [*out, {"role": "user", "content": instruction}]
 
 
 class SummaryCut(RuntimeError):
@@ -491,13 +513,10 @@ class SummaryCut(RuntimeError):
 
 class StreamReply(NamedTuple):
     text: str
-    called: bool   # the model asked for a tool
-    cut: str       # why the stream ended before the model finished ("" when it did not)
+    called: bool
+    cut: str
 
 
-# Finish reasons of a stream that stopped before the model was done: the repetition guard (penna.model.client.
-# REPETITION_ABORT; this module cannot import it without a module cycle, a test keeps the two equal) and a length limit
-# (OpenAI-compatible "length", Anthropic and Gemini "max_tokens").
 CUT_FINISH_REASONS = ("repetition_abort", "length", "max_tokens")
 
 
@@ -515,12 +534,15 @@ def is_cut_reason(why: str) -> bool:
     return why.startswith("the reply was cut")
 
 
-async def _read_stream(stream: AsyncIterator[ev.Event], on_usage: Callable[[int, int, int], None] | None = None,
-                       on_first_event: Callable[[], None] | None = None) -> StreamReply:
+async def _read_stream(
+    stream: AsyncIterator[ev.Event],
+    on_usage: Callable[[int, int, int], None] | None = None,
+    on_first_event: Callable[[], None] | None = None,
+) -> StreamReply:
     """Read a summary reply to its end. A StreamRestart throws away what came before it, the cut mark included."""
     parts: list[str] = []
     called, cut = False, ""
-    with without_runaway_cap():   # a long summary is cut only by max_tokens, not by the repetition guard's char cap
+    with without_runaway_cap():
         async for e in stream:
             if on_first_event is not None:
                 on_first_event()
@@ -543,8 +565,8 @@ async def _read_stream(stream: AsyncIterator[ev.Event], on_usage: Callable[[int,
 
 def _open_summary_stream(
     model: "ModelClient",
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    messages: list[dict[str, object]],
+    tools: list[dict[str, object]],
     sampling: object | None,
 ) -> AsyncIterator[ev.Event]:
     if sampling is not None and accepts_kwarg(model.stream, "sampling"):
@@ -553,11 +575,20 @@ def _open_summary_stream(
     return model.stream(messages, tools)
 
 
-async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
-                    on_usage: Callable[[int, int], None] | None = None, instruction: str | None = None,
-                    *, sampling: object | None = None) -> str:
-    req = [{"role": "system", "content": system_prompt},
-           *_with_instruction(messages, summary_instruction(extra_instructions) if instruction is None else instruction)]
+async def summarize(
+    model: "ModelClient",
+    system_prompt: str,
+    messages: Sequence[Mapping[str, object]],
+    extra_instructions: str = "",
+    on_usage: Callable[[int, int], None] | None = None,
+    instruction: str | None = None,
+    *,
+    sampling: object | None = None,
+) -> str:
+    req: list[dict[str, object]] = [
+        {"role": "system", "content": system_prompt},
+        *_with_instruction(messages, summary_instruction(extra_instructions) if instruction is None else instruction),
+    ]
     record = None if on_usage is None else lambda p, c, _cached: on_usage(p, c)
     reply = await _read_stream(_open_summary_stream(model, req, [], sampling), record)
     if reply.cut:
@@ -569,983 +600,56 @@ async def summarize(model: "ModelClient", system_prompt: str, messages: list[dic
     return reply.text
 
 
-async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                                   instruction: str, on_usage: Callable[[int, int, int], None] | None = None,
-                                   *, sampling: object | None = None,
-                                   retry_on_tool_call: bool = False) -> str | None:
-    """摘要請求 = 主對話下一次會送的請求（含系統提示）加一段摘要指示，工具清單也一樣：伺服器的前綴快取整段都吃得到。
-    最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫、空白，或回覆被截斷
-    （重複迴圈保護中止、長度上限）就回傳 None，由呼叫端退回冷請求。"""
-    reply = await _read_stream(_open_summary_stream(model, _with_instruction(main_messages, instruction), tools, sampling), on_usage)
+async def summarize_on_main_prefix(
+    model: "ModelClient",
+    main_messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    instruction: str,
+    on_usage: Callable[[int, int, int], None] | None = None,
+    *,
+    sampling: object | None = None,
+    retry_on_tool_call: bool = False,
+) -> str | None:
+    """Summarize on the main conversation prefix and tool schemas to hit server KV cache."""
+    tool_list = [dict(t) for t in tools]
+    reply = await _read_stream(
+        _open_summary_stream(model, _with_instruction(main_messages, instruction), tool_list, sampling),
+        on_usage,
+    )
     if reply.cut:
         return None
     if reply.called and retry_on_tool_call:
         retry_inst = instruction + NO_TOOL_RETRY_REMINDER
         reply = await _read_stream(
-            _open_summary_stream(model, _with_instruction(main_messages, retry_inst), tools, sampling), on_usage,
+            _open_summary_stream(model, _with_instruction(main_messages, retry_inst), tool_list, sampling),
+            on_usage,
         )
     return None if reply.called or reply.cut or not reply.text else reply.text
 
 
-def join_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+def join_instruction(messages: Sequence[Mapping[str, object]], instruction: str) -> list[dict[str, object]]:
     """The rule that puts an instruction after a conversation (no two user messages in a row), under its public name."""
     return _with_instruction(messages, instruction)
 
 
-async def read_summary_reply(model: "ModelClient", request: list[dict[str, Any]], tools: list[dict[str, Any]],
-                             on_usage: Callable[[int, int, int], None] | None = None,
-                             on_first_event: Callable[[], None] | None = None,
-                             *, sampling: object | None = None) -> tuple[str, str]:
-    """One summary request of the precompute strategy. Returns (text, "") or ("", why the reply does not count):
-    the model called a tool, wrote nothing, or the reply was cut (the repetition guard stopped it, or a length limit)."""
-    reply = await _read_stream(_open_summary_stream(model, request, tools, sampling), on_usage, on_first_event)
+async def read_summary_reply(
+    model: "ModelClient",
+    request: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    on_usage: Callable[[int, int, int], None] | None = None,
+    on_first_event: Callable[[], None] | None = None,
+    *,
+    sampling: object | None = None,
+) -> tuple[str, str]:
+    """One summary request of the precompute strategy. Returns (text, '') or ('', reason)."""
+    req_list = [dict(m) for m in request]
+    tool_list = [dict(t) for t in tools]
+    reply = await _read_stream(_open_summary_stream(model, req_list, tool_list, sampling), on_usage, on_first_event)
     if reply.called:
         return "", "the model called a tool"
     if reply.cut:
         return "", reply.cut
     return (reply.text, "") if reply.text else ("", "the reply was empty")
-
-
-def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
-    return [i for i, m in enumerate(messages) if i > 0 and m.get("role") in ("user", "assistant")]
-
-
-def _suffix_tokens(messages: list[dict[str, Any]], *, memo: MessageTokenMemo | None = None) -> list[int]:
-    suffix = [0] * (len(messages) + 1)
-    est = memo.estimate_one if memo is not None else _estimate_message
-    for i in range(len(messages) - 1, -1, -1):
-        suffix[i] = suffix[i + 1] + est(messages[i])
-    return suffix
-
-
-def _tool_round_suffix(messages: Sequence[dict[str, Any]]) -> list[int]:
-    suffix = [0] * (len(messages) + 1)
-    for i in range(len(messages) - 1, -1, -1):
-        m = messages[i]
-        suffix[i] = suffix[i + 1] + (1 if m.get("role") == "assistant" and m.get("tool_calls") else 0)
-    return suffix
-
-
-def select_recent_tail(
-    messages: list[dict[str, Any]],
-    keep_turns: int,
-    max_tokens: int = 0,
-    *,
-    max_tail_rounds: int = MAX_TAIL_TOOL_ROUNDS,
-    memo: MessageTokenMemo | None = None,
-) -> list[dict[str, Any]]:
-    if keep_turns <= 0 or not messages:
-        return []
-    suffix = _suffix_tokens(messages, memo=memo) if max_tokens > 0 else None
-    rounds_suffix = _tool_round_suffix(messages) if max_tail_rounds > 0 else None
-
-    def fits(start: int) -> bool:
-        if suffix is not None and suffix[start] > max_tokens:
-            return False
-        if rounds_suffix is not None and rounds_suffix[start] > max_tail_rounds:
-            return False
-        return True
-
-    user_starts = [i for i in _turn_starts(messages) if messages[i].get("role") == "user"]
-    turn_starts = [i for i in _turn_starts(messages)
-                   if messages[i].get("role") == "user" or messages[i].get("tool_calls")]
-    if max_tokens > 0:
-        fallback_starts = turn_starts
-    elif max_tail_rounds > 0 and user_starts:
-        fallback_starts = turn_starts[-max(keep_turns, max_tail_rounds):]
-    else:
-        fallback_starts = turn_starts[-keep_turns:]
-    candidates = list(dict.fromkeys(user_starts[-keep_turns:] + fallback_starts))
-    # 還沒讀的那一輪（最後一則 assistant 與它的結果）一定要在尾段裡：後面接的插話或背景通知不能讓尾段從它之後開始；
-    # 這一輪自己就放不進預算時寧可超出預算，也不丟掉（一般壓縮已先用 fit_tool_results 縮過；溢位時沒有，那時只靠截短與清除）。
-    last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=None)
-    unread_round = last_assistant if unread_results(messages) else None
-    if unread_round is not None:
-        candidates = [i for i in candidates if i <= unread_round]
-    start = next((i for i in candidates if fits(i)), unread_round)
-    return [] if start is None else [dict(m) for m in messages[start:]]
-
-
-def _denial_signature(tc: dict[str, Any], result_content: object) -> tuple[str, str, str]:
-    fn = tc.get("function") or {}
-    name = str(fn.get("name") or "")
-    raw_args = str(fn.get("arguments") or "")
-    parsed = tool_args(raw_args)
-    canon_args = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if parsed else raw_args.strip()
-    first_line = (content_text(result_content).strip().splitlines() or [""])[0][:160].lower()
-    return name, canon_args, first_line
-
-
-def _drop_dangling_stripped_assistants(blocks: list[tuple[list[dict[str, Any]], bool]]) -> list[dict[str, Any]]:
-    """Drop stripped-to-plain assistant messages that would end the tail or create adjacent assistant messages."""
-    while True:
-        removed = False
-        for idx in range(len(blocks) - 1, -1, -1):
-            _, is_stripped = blocks[idx]
-            if not is_stripped:
-                continue
-            prev_role = blocks[idx - 1][0][-1].get("role") if idx > 0 else None
-            next_role = blocks[idx + 1][0][0].get("role") if idx + 1 < len(blocks) else None
-            if next_role is None or prev_role == "assistant" or next_role == "assistant":
-                del blocks[idx]
-                removed = True
-                break
-        if not removed:
-            break
-    return [m for block, _ in blocks for m in block]
-
-
-def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip redundant [already in context:...] dedup-stub pairs and repeated identical permission-denial pairs
-    from a kept compaction tail while preserving strict assistant.tool_calls <-> tool pairing and never introducing
-    adjacent user messages, adjacent assistant messages, or a dangling assistant message at the end."""
-    if not messages:
-        return []
-    seen_denials: set[tuple[str, str, str]] = set()
-    kept_blocks: list[tuple[list[dict[str, Any]], bool]] = []
-    i = 0
-    n = len(messages)
-    while i < n:
-        msg = messages[i]
-        raw_calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
-        if not raw_calls:
-            kept_blocks.append(([dict(msg)], False))
-            i += 1
-            continue
-        call_ids = [str(tc.get("id") or "") for tc in raw_calls]
-        end = i + 1 + len(call_ids)
-        following = messages[i + 1 : end]
-        if (
-            len(following) != len(call_ids)
-            or any(m.get("role") != "tool" for m in following)
-            or [str(m.get("tool_call_id") or "") for m in following] != call_ids
-        ):
-            kept_blocks.append(([dict(msg)], False))
-            i += 1
-            continue
-
-        kept_calls: list[dict[str, Any]] = []
-        kept_tools: list[dict[str, Any]] = []
-        for tc, tool_msg in zip(raw_calls, following):
-            res = tool_msg.get("content")
-            if is_dedup_stub_result(res):
-                continue
-            if is_permission_denial_result(res):
-                sig = _denial_signature(tc, res)
-                if sig in seen_denials:
-                    continue
-                seen_denials.add(sig)
-            kept_calls.append(dict(tc))
-            kept_tools.append(dict(tool_msg))
-
-        if kept_calls:
-            kept_blocks.append(([{**msg, "tool_calls": kept_calls}, *kept_tools], False))
-        else:
-            has_text = bool(content_text(msg.get("content")).strip())
-            if has_text:
-                plain = {k: v for k, v in msg.items() if k != "tool_calls"}
-                kept_blocks.append(([plain], True))
-            else:
-                prev_is_user = bool(kept_blocks) and kept_blocks[-1][0][-1].get("role") == "user"
-                next_is_user = end < n and messages[end].get("role") == "user"
-                if prev_is_user and next_is_user:
-                    kept_blocks.append(([dict(msg), *(dict(t) for t in following)], False))
-        i = end
-
-    return _drop_dangling_stripped_assistants(kept_blocks)
-
-
-def _shorten_text(text: str, head: int | None = None, tail: int | None = None) -> str:
-    head = int_constant("COMPACT_SHRINK_HEAD_CHARS") if head is None else head
-    tail = int_constant("COMPACT_SHRINK_TAIL_CHARS") if tail is None else tail
-    if len(text) <= head + tail + 100:
-        return text
-    cut = len(text) - head - tail
-    return f"{text[:head]}\n…[省略 {cut} 字]…\n{text[-tail:]}"
-
-
-def _preview(text: str, head: int, path: str) -> str:
-    short = _shorten_text(text, head, head // 2)
-    if short == text or not path:
-        return short
-    ptr = context_pointer(path, kind="tool_output", bytes_count=len(text.encode("utf-8", "replace")))
-    return f"{short}\n{ptr}"
-
-
-def _shrink_unread_results(
-    messages: list[dict[str, object]],
-    ordered_unread: list[int],
-    start: int,
-    max_tokens: int,
-    original: dict[int, str],
-    paths: dict[int, str],
-    names: dict[int, str],
-    shortened: list[str],
-) -> int:
-    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
-    tail_total = estimate_tokens(messages[start:])
-    for head in (shrink_head, shrink_head // 4, shrink_head // 20, 0):
-        for i in ordered_unread:
-            if tail_total <= max_tokens:
-                return tail_total
-            if head == 0 and names.get(i) == "Read":   # 剛讀到的檔案至少留一段摘錄：換成空白佔位字只會逼模型立刻重讀
-                continue
-            text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
-            current = messages[i]["content"]
-            if not isinstance(current, str) or len(text) < len(current):   # 還帶圖片的結果：換成文字就是縮短
-                old_est = _estimate_message(messages[i]) if i >= start else 0
-                updated = {**messages[i], "content": text}
-                messages[i] = updated
-                if i >= start:
-                    tail_total += _estimate_message(updated) - old_est
-                call_id = str(messages[i].get("tool_call_id") or "")
-                if call_id not in shortened:
-                    shortened.append(call_id)
-    return tail_total
-
-
-def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
-                     path_for: Callable[..., str] | None = None,
-                     *,
-                     spill_dir: Path | None = None,
-                     workdir: Path | None = None,
-                     session_path: str = "") -> list[str]:
-    """最新一輪（最後一則 assistant、它發出的工具結果，與其後的訊息）放進 max_tokens：太大時把還沒讀的那批結果
-    由大到小換成頭尾預覽加完整輸出的路徑，直到放得進；一輪預覽還不夠就逐級縮短，最後才換成只剩路徑的佔位字。
-    同時先將任何過大且失敗／格式毀損的 assistant.tool_calls 參數外部化為合法 JSON 佔位。回傳被縮短的 call id。"""
-    shortened: list[str] = []
-    ext_msgs, ext_count = externalize_tool_call_inputs(
-        messages,
-        failed_only=True,
-        spill_dir=spill_dir,
-        workdir=workdir,
-        session_path=session_path,
-    )
-    if ext_count > 0:
-        for idx, (old_m, new_m) in enumerate(zip(messages, ext_msgs)):
-            if new_m is not old_m:
-                messages[idx] = new_m
-                for old_tc, new_tc in zip(tool_call_list(old_m.get("tool_calls")), tool_call_list(new_m.get("tool_calls"))):
-                    if new_tc is not old_tc:
-                        cid = str(new_tc.get("id") or "")
-                        if cid and cid not in shortened:
-                            shortened.append(cid)
-
-    unread = [i for i in unread_results(messages)
-              if isinstance(messages[i].get("content"), str) or image_count(messages[i].get("content"))]
-    if not unread:
-        return shortened
-    occ_by_idx = tool_occurrences(messages)
-    start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
-    original = {i: str(without_images(messages[i]["content"])) for i in unread}
-    weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
-    paths = {i: resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
-    names = result_names(messages)
-    ordered_unread = sorted(unread, key=lambda n: weight[n], reverse=True)
-    tail_total = _shrink_unread_results(messages, ordered_unread, start, max_tokens, original, paths, names, shortened)
-    if tail_total > max_tokens:
-        tail_ext, tail_ext_count = externalize_tool_call_inputs(
-            messages[start:],
-            keep_recent_tool_results=0,
-            spill_dir=spill_dir,
-            workdir=workdir,
-            session_path=session_path,
-        )
-        if tail_ext_count > 0:
-            for offset, (old_m, new_m) in enumerate(zip(messages[start:], tail_ext)):
-                if new_m is not old_m:
-                    messages[start + offset] = new_m
-                    for old_tc, new_tc in zip(tool_call_list(old_m.get("tool_calls")), tool_call_list(new_m.get("tool_calls"))):
-                        if new_tc is not old_tc:
-                            cid = str(new_tc.get("id") or "")
-                            if cid and cid not in shortened:
-                                shortened.append(cid)
-    return shortened
-
-
-def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[str, Any]:
-    """過長的文字只留頭（head 字）尾（head/2 字）。工具呼叫的參數改成一段仍是合法 JSON 的說明
-    （本機模型的 chat template 會解析它）。"""
-    head = int_constant("COMPACT_SHRINK_HEAD_CHARS") if head is None else head
-    tail = head // 2
-    content = message.get("content")
-    new_content = content
-    if image_count(content):   # 圖片換成一行說明；文字段落接成字串後照常截短
-        new_content = without_images(content)
-    if isinstance(new_content, str):
-        new_content = _shorten_text(new_content, head, tail)
-    elif isinstance(new_content, list):
-        changed_parts = False
-        rebuilt_parts = []
-        for part in new_content:
-            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                shortened = _shorten_text(part["text"], head, tail)
-                if shortened is not part["text"]:
-                    changed_parts = True
-                    rebuilt_parts.append({**part, "text": shortened})
-                    continue
-            rebuilt_parts.append(part)
-        if changed_parts:
-            new_content = rebuilt_parts
-
-    raw_calls = message.get("tool_calls")
-    new_calls = raw_calls
-    if raw_calls:
-        changed_calls = False
-        rebuilt_calls = []
-        for c in raw_calls:
-            fn = c.get("function") or {}
-            args = str(fn.get("arguments") or "")
-            if len(args) > head:
-                changed_calls = True
-                rebuilt_calls.append({
-                    **c,
-                    "function": {**fn, "arguments": json.dumps({"truncated_arguments": args[:head]}, ensure_ascii=False)},
-                })
-            else:
-                rebuilt_calls.append(c)
-        if changed_calls:
-            new_calls = rebuilt_calls
-
-    if new_content is content and new_calls is raw_calls:
-        return message
-    m = dict(message)
-    if new_content is not content:
-        m["content"] = new_content
-    if new_calls is not raw_calls:
-        m["tool_calls"] = new_calls
-    return m
-
-
-def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, session_path: str = "") -> list[dict[str, Any]]:
-    if max_tokens <= 0 or estimate_tokens(messages) <= max_tokens:
-        return messages
-    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
-    for head in (shrink_head, shrink_head // 4, shrink_head // 20):
-        out = [shorten_message(m, head) for m in messages]
-        suffix = _suffix_tokens(out)
-        if suffix[0] <= max_tokens:
-            return out
-    starts = _turn_starts(out)
-    note_cost = 60
-    start = next((i for i in starts if suffix[i] + note_cost <= max_tokens), starts[-1] if starts else 0)
-    if session_path:
-        note = context_pointer(session_path, kind="conversation_history", messages=f"1-{start}",
-                               preview=f"Omitted {start} earlier message(s) during summary compaction.")
-    else:
-        note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
-    rest = out[start:]
-    if rest and rest[0].get("role") == "user":   # 不產生兩則連續的 user 訊息（嚴格的 chat template 會報錯）
-        first_content = rest[0].get("content")
-        if isinstance(first_content, list):
-            merged_content: str | list[Any] = [{"type": "text", "text": note}, *first_content]
-        else:
-            merged_content = f"{note}\n\n{first_content or ''}"
-        return [{**rest[0], "content": merged_content}, *rest[1:]]
-    return [{"role": "user", "content": note}, *rest]
-
-
-@dataclass(frozen=True, slots=True)
-class KeptItem:
-    kind: Literal["skill", "ask"]
-    key: str
-    text: str
-    question: str = ""
-    options: tuple[str, ...] = ()
-    call_id: str = ""
-
-    @property
-    def slot(self) -> str:
-        if self.kind == "skill":
-            return f"skill:{self.key}"
-        digest = hashlib.sha1(f"{self.question}\0{self.text}".encode("utf-8"), usedforsecurity=False).hexdigest()
-        return f"ask:{self.call_id}:{digest[:12]}"
-
-
-_BLOCK_TAGS = "kept-skill|kept-answer|kept-context|question|answer|options"
-_ESC = re.compile(rf"<(\\*)/({_BLOCK_TAGS})>")
-_UNESC = re.compile(rf"<\\(\\*)/({_BLOCK_TAGS})>")
-_SKILL_RX = re.compile(r'<kept-skill name="([^"]*)"(?: tool_call_id="([^"]*)")?>\n(.*?)\n</kept-skill>', re.S)
-_ASK_RX = re.compile(r'<kept-answer tool_call_id="([^"]*)">\n<question>\n(.*?)\n</question>\n'
-                     r'(?:<options>(.*?)</options>\n)?<answer>\n(.*?)\n</answer>\n</kept-answer>', re.S)
-_COMMAND_SKILL_RX = re.compile(r'<skill name="([^"]*)">\n(.*?)\n</skill>', re.S)
-_COMMAND_MARK = "載入了 skill「"
-
-
-def _esc(text: str) -> str:
-    return _ESC.sub(lambda m: f"<\\{m.group(1)}/{m.group(2)}>", text)
-
-
-def _unesc(text: str) -> str:
-    return _UNESC.sub(lambda m: f"<{m.group(1)}/{m.group(2)}>", text)
-
-
-def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
-    calls: dict[str, tuple[str, dict[str, Any]]] = {}
-    items: dict[str, KeptItem] = {}
-
-    def put(item: KeptItem) -> None:
-        items.pop(item.slot, None)
-        items[item.slot] = item
-
-    for m in messages:
-        role, content = m.get("role"), m.get("content")
-        if role == "assistant":
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or {}
-                calls[str(tc.get("id") or "")] = (str(fn.get("name") or ""), tool_args(fn.get("arguments")))
-        elif role == "tool" and isinstance(content, str):
-            call_id = str(m.get("tool_call_id") or "")
-            name, args = calls.get(call_id, ("", {}))
-            if name == "Skill" and not content.startswith("Error:"):
-                put(KeptItem("skill", str(args.get("name") or "").strip() or call_id, content, call_id=call_id))
-            elif name == "AskUser":
-                qs = [q for q in _as_list(args.get("questions")) if isinstance(q, dict)]
-                put(KeptItem("ask", call_id, content, question="\n".join(str(q.get("question") or "") for q in qs),
-                             options=tuple(str(o.get("label") or "") for q in qs for o in _as_list(q.get("options"))
-                                           if isinstance(o, dict)),
-                             call_id=call_id))
-        elif role == "user":
-            text = extract_text_from_content(content)
-            if _COMMAND_MARK in text:
-                for skill_name, body in _COMMAND_SKILL_RX.findall(text):
-                    put(KeptItem("skill", skill_name, body))
-    return list(items.values())
-
-
-def _as_list(value: object) -> list[Any]:
-    return value if isinstance(value, list) else []
-
-
-def _kept_options(raw: str) -> tuple[str, ...]:
-    """The options of a kept answer. The text comes out of a header message, which can carry a block a summary or the
-    user wrote, so anything that is not a JSON list is dropped (the answer itself is kept)."""
-    try:
-        data = loads_untrusted(raw)
-    except ValueError:
-        return ()
-    return tuple(str(o) for o in data) if isinstance(data, list) else ()
-
-
-def parse_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
-    items: list[KeptItem] = []
-    for m in messages:
-        if m.get("role") != "user":
-            continue
-        content = extract_text_from_content(m.get("content"))
-        if not content.startswith("<conversation-summary>"):
-            continue
-        start, end = content.find("<kept-context>"), content.find("</kept-context>")
-        if start == -1 or end == -1:
-            continue
-        block = content[start:end]
-        found: list[tuple[int, KeptItem]] = []
-        for hit in _SKILL_RX.finditer(block):
-            found.append((hit.start(), KeptItem("skill", html.unescape(hit.group(1)), _unesc(hit.group(3)),
-                                                call_id=html.unescape(hit.group(2) or ""))))
-        for hit in _ASK_RX.finditer(block):
-            options = _kept_options(_unesc(hit.group(3))) if hit.group(3) else ()
-            found.append((hit.start(), KeptItem("ask", html.unescape(hit.group(1)), _unesc(hit.group(4)),
-                                                question=_unesc(hit.group(2)), options=options,
-                                                call_id=html.unescape(hit.group(1)))))
-        items += [item for _, item in sorted(found, key=lambda t: t[0])]
-    return items
-
-
-def merge_kept(*groups: list[KeptItem]) -> list[KeptItem]:
-    merged: dict[str, KeptItem] = {}
-    for group in groups:
-        for item in group:
-            merged.pop(item.slot, None)
-            merged[item.slot] = item
-    return list(merged.values())
-
-
-def _render_kept(item: KeptItem) -> str:
-    if item.kind == "skill":
-        call = f' tool_call_id="{html.escape(item.call_id, quote=True)}"' if item.call_id else ""
-        return f'<kept-skill name="{html.escape(item.key, quote=True)}"{call}>\n{_esc(item.text)}\n</kept-skill>'
-    options = f"<options>{_esc(json.dumps(list(item.options), ensure_ascii=False))}</options>\n" if item.options else ""
-    return (f'<kept-answer tool_call_id="{html.escape(item.call_id, quote=True)}">\n'
-            f"<question>\n{_esc(item.question)}\n</question>\n{options}<answer>\n{_esc(item.text)}\n</answer>\n"
-            "</kept-answer>")
-
-
-def _label(item: KeptItem) -> str:
-    if item.kind == "skill":
-        return f'skill "{item.key}"'
-    return "the user's answer to \"" + (" ".join(item.question.split())[:60] or item.call_id) + "\""
-
-
-KEPT_INTRO = ("The skill instructions that were loaded and the user's own answers to your questions are carried over "
-              "word for word from the compacted conversation. Keep following them.")
-
-
-def kept_context(items: list[KeptItem], budget: int, path_for: Callable[[str], str] | None = None,
-                 sources: str = "") -> str:
-    if not items:
-        return ""
-    blocks = [_render_kept(i) for i in items]
-    costs = [estimate_text(b) for b in blocks]
-    keep = [n for n, cost in enumerate(costs) if cost <= budget]
-    total = sum(costs[n] for n in keep)
-    while keep and total > budget:
-        total -= costs[keep.pop(0)]
-    parts = ["<kept-context>", *([KEPT_INTRO, *(blocks[n] for n in keep)] if keep else [])]
-    dropped = [item for n, item in enumerate(items) if n not in keep]
-    if dropped:
-        paths = [path_for(i.call_id) if path_for is not None and i.call_id else "" for i in dropped]
-        shown = [f"{_label(i)} (full text: {p})" if p else _label(i) for i, p in zip(dropped, paths)]
-        where = " The rest are in the original record named below." if sources and not all(paths) else ""
-        parts.append(f"[{len(dropped)} item(s) did not fit the budget and were left out: "
-                     f"{'; '.join(shown)}.{where}]")
-    parts.append("</kept-context>")
-    return "\n".join(parts)
-
-
-_ERROR_KEYWORDS = ("error", "traceback", "exception", "failed")
-_TRUNCATION_BUDGETS = ((600, 300), (200, 120), (80, 60), (0, 0))
-
-
-def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
-    low_all = text.lower()
-    if not any(k in low_all for k in _ERROR_KEYWORDS):
-        return ""
-    hits: list[str] = []
-    for line in text.split("\n"):
-        low = line.lower()
-        if any(k in low for k in _ERROR_KEYWORDS):
-            cleaned = bounded_digest(line, line_chars)
-            if cleaned:
-                hits.append(cleaned)
-            if len(hits) >= limit:
-                break
-    return f"[error summary: {' | '.join(hits)}]" if hits else ""
-
-
-def _read_span(args: dict[str, Any], content: str) -> str:
-    bounds = read_row_bounds(content, need_first_text=False)
-    if bounds is not None:
-        return f"lines {bounds[0]}-{bounds[1]}"
-    if args.get("offset") is not None or args.get("limit") is not None:
-        return f"offset={args.get('offset') or 1}, limit={args.get('limit') or 'default'}"
-    return "read"
-
-
-def extract_structured_state(
-    messages: list[dict[str, Any]],
-    *,
-    active_goal: str = "",
-    modified_files: Iterable[str] = (),
-    tasks: str = "",
-    fallback_goal_from_messages: bool = True,
-    workdir: Path | None = None,
-) -> str:
-    """Extract deterministic anti-amnesia structured state from conversation messages.
-
-    Without active_goal, the goal falls back to the first user message; pass
-    fallback_goal_from_messages=False when that request is still verbatim in the kept tail.
-    """
-    goal = " ".join(active_goal.split())[:300]
-    if not goal and not fallback_goal_from_messages:
-        goal = "(in recent messages)"
-    if not goal:
-        for m in messages:
-            if m.get("role") == "user":
-                excerpt = " ".join(content_text(m.get("content")).split())[:300]
-                if excerpt:
-                    goal = excerpt
-                    break
-    goal = goal or "none"
-
-    calls = result_calls(messages, include_all_args=True)
-    read_entries: dict[tuple[str, str], str] = {}
-    other_entries: list[str] = []
-
-    for i, m in enumerate(messages):
-        if m.get("role") != "tool":
-            continue
-        content = content_text(m.get("content"))
-        name, args = calls.get(i, ("", {}))
-        if not name:
-            continue
-        is_err = content.startswith("Error")
-        if name == "Read":
-            path = str(args.get("file_path") or args.get("path") or "?").strip()
-            span = _read_span(args, content)
-            read_entries[(path, span)] = f"Read {path} ({span})"
-        else:
-            status = "error" if is_err else "ok"
-            digest = bounded_digest(content, 100)
-            if name == "Bash":
-                cmd = bounded_digest(str(args.get("command") or ""), 100)
-                desc = f"Bash({cmd})"
-            elif name in ("Grep", "Glob"):
-                pat = str(args.get("pattern") or "")
-                tgt = str(args.get("path") or ".")
-                desc = f"{name}(pattern={pat!r}, path={tgt!r})"
-            else:
-                arg_text = json.dumps(args, ensure_ascii=False, sort_keys=True) if args else "{}"
-                desc = f"{name}({arg_text[:80]})"
-            entry = f"{desc} -> {status}: {digest}" if digest else f"{desc} -> {status}"
-            other_entries.append(entry)
-
-    evidence = list(dict.fromkeys([*read_entries.values(), *other_entries]))[-30:]
-    mod_ordered = extract_modified_files_from_calls(messages, calls, extra=modified_files, workdir=workdir)
-    evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
-    mod_block = "\n".join(f"- {path}" for path in mod_ordered) if mod_ordered else "- none"
-    tasks_block = f"active_tasks_and_blockers:\n{tasks.strip()}\n" if tasks.strip() else ""
-    return (
-        "<structured-state>\n"
-        f"active_goal: {goal}\n"
-        "completed_actions_and_evidence (DO NOT RE-RUN/RE-READ UNLESS FILE CHANGED):\n"
-        f"{evidence_block}\n"
-        f"modified_files:\n{mod_block}\n{tasks_block}</structured-state>"
-    )
-
-
-def _split_error_summary(text: str) -> tuple[str, str]:
-    if not text.startswith("[error summary: "):
-        return "", text
-    nl = text.find("\n")
-    if nl == -1:
-        return (text, "") if text.endswith("]") else ("", text)
-    head = text[:nl]
-    if not head.endswith("]"):
-        return "", text
-    return head, text[nl + 1 :]
-
-
-def _split_trailing_pointer(text: str) -> tuple[str, str]:
-    if not text.endswith(POINTER_END):
-        return text, ""
-    start = text.rfind(POINTER_HEAD)
-    if start == -1 or (start > 0 and text[start - 1] != "\n"):
-        return text, ""
-    block = text[start:]
-    if block.count(POINTER_HEAD) != 1 or block.count(POINTER_END) != 1:
-        return text, ""
-    open_end = block.find(">")
-    if open_end == -1 or open_end >= len(block) - len(POINTER_END):
-        return text, ""
-    return (text[: start - 1] if start > 0 else ""), block
-
-
-def _prepare_truncation_parts(orig: str) -> tuple[str, str, str]:
-    existing_err, without_err = _split_error_summary(orig)
-    core, existing_pointer = _split_trailing_pointer(without_err)
-    err = existing_err or _error_excerpt(core)
-    return err, core, existing_pointer
-
-
-def _format_truncated(
-    orig: str,
-    err: str,
-    core: str,
-    existing_pointer: str,
-    head: int,
-    tail: int,
-    placeholder: str,
-    *,
-    pointer: str = "",
-) -> str:
-    if head == 0 and tail == 0:
-        return f"{err}\n{placeholder}" if err else placeholder
-    if len(core) <= head + tail + 60:
-        return orig
-    cut = len(core) - head - tail
-    body = f"{core[:head]}\n…[省略 {cut} 字]…\n{core[-tail:]}"
-    active_pointer = pointer or existing_pointer
-    if active_pointer:
-        body = f"{body}\n{active_pointer}"
-    return f"{err}\n{body}" if err and err not in body else body
-
-
-def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, pointer: str = "") -> str:
-    err, core, existing_pointer = _prepare_truncation_parts(orig)
-    return _format_truncated(orig, err, core, existing_pointer, head, tail, placeholder, pointer=pointer)
-
-
-def _truncate_tool_phase(
-    out: list[dict[str, object]],
-    target_tokens: int,
-    total: int,
-    msg_quarters: list[int | None],
-    msg_costs: list[int],
-    cur_body_q: dict[int, int],
-    cur_est: dict[int, int],
-    truncated: set[int],
-    path_for: Callable[..., str] | None,
-) -> int:
-    occ_by_idx = tool_occurrences(out)
-    tool_indices = [
-        i for i, m in enumerate(out)
-        if m.get("role") == "tool"
-        and (
-            (isinstance((raw_c := m.get("content")), str) and not is_cleared(raw_c))
-            or image_count(raw_c) > 0
-        )
-    ]
-    tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
-    tool_paths = {
-        i: resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
-        for i in tool_indices
-    }
-    tool_parts: dict[int, tuple[str, str, str]] = {}
-    tool_ptrs: dict[int, str] = {}
-
-    for head, tail in _TRUNCATION_BUDGETS:
-        need_placeholder = head == 0 and tail == 0
-        for i in tool_indices:
-            if total <= target_tokens:
-                return total
-            orig = tool_orig[i]
-            parts = tool_parts.get(i)
-            if parts is None:
-                parts = tool_parts[i] = _prepare_truncation_parts(orig)
-                path = tool_paths[i]
-                tool_ptrs[i] = (
-                    context_pointer(path, kind="tool_output", bytes_count=len(orig.encode("utf-8", "replace")))
-                    if path else ""
-                )
-            err, core, existing_pointer = parts
-            placeholder = cleared_placeholder(tool_paths[i]) if need_placeholder else ""
-            candidate = _format_truncated(
-                orig,
-                err,
-                core,
-                existing_pointer,
-                head,
-                tail,
-                placeholder,
-                pointer=tool_ptrs[i],
-            )
-            raw = out[i].get("content")
-            if not isinstance(raw, str):
-                updated = {**out[i], "content": orig}
-                new_q, new_cost = _msg_quarters_and_cost(updated)
-                total += new_cost - msg_costs[i]
-                msg_quarters[i] = new_q
-                msg_costs[i] = new_cost
-                out[i] = updated
-                cur_est.pop(i, None)
-                cur_body_q.pop(i, None)
-                truncated.add(i)
-                continue
-            if len(candidate) < len(raw):
-                total = _try_apply_truncation(
-                    out, i, raw, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
-                )
-    return total
-
-
-def _try_apply_truncation(
-    out: list[dict[str, object]],
-    idx: int,
-    raw: str,
-    candidate: str,
-    total: int,
-    msg_quarters: list[int | None],
-    msg_costs: list[int],
-    cur_body_q: dict[int, int],
-    cur_est: dict[int, int],
-    truncated: set[int],
-) -> int:
-    prev_est = cur_est.get(idx)
-    if prev_est is None:
-        prev_est = estimate_text(raw)
-        cur_est[idx] = prev_est
-    cand_est = estimate_text(candidate)
-    if cand_est >= prev_est:
-        return total
-    updated = {**out[idx], "content": candidate}
-    old_q = msg_quarters[idx]
-    if old_q is not None:
-        old_bq = cur_body_q.get(idx)
-        if old_bq is None:
-            old_bq = str_json_body_quarters(raw)
-        new_bq = str_json_body_quarters(candidate)
-        cur_body_q[idx] = new_bq
-        new_q = old_q - old_bq + new_bq
-        msg_quarters[idx] = new_q
-        new_cost = new_q // 4 + 4
-    else:
-        new_cost = _estimate_message(updated)
-    total += new_cost - msg_costs[idx]
-    msg_costs[idx] = new_cost
-    out[idx] = updated
-    cur_est[idx] = cand_est
-    truncated.add(idx)
-    return total
-
-
-def progressive_hard_truncate(
-    messages: list[dict[str, Any]],
-    target_tokens: int,
-    *,
-    path_for: Callable[..., str] | None = None,
-    session_path: str = "",
-    spill_dir: Path | None = None,
-    workdir: Path | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Progressively shrink oversized tool inputs, oldest tool payloads, then non-header messages until <= target_tokens."""
-    out = [dict(m) for m in messages]
-    msg_quarters: list[int | None] = []
-    msg_costs: list[int] = []
-    for m in out:
-        q, cost = _msg_quarters_and_cost(m)
-        msg_quarters.append(q)
-        msg_costs.append(cost)
-    total = sum(msg_costs)
-    if total <= target_tokens:
-        return out, 0
-
-    cur_body_q: dict[int, int] = {}
-    cur_est: dict[int, int] = {}
-    truncated: set[int] = set()
-    ext_out, ext_count = externalize_tool_call_inputs(
-        out,
-        keep_recent_tool_results=0,
-        spill_dir=spill_dir,
-        workdir=workdir,
-        session_path=session_path,
-    )
-    if ext_count > 0:
-        for idx, (old_m, new_m) in enumerate(zip(out, ext_out)):
-            if new_m is not old_m:
-                new_q, new_cost = _msg_quarters_and_cost(new_m)
-                total += new_cost - msg_costs[idx]
-                msg_quarters[idx] = new_q
-                msg_costs[idx] = new_cost
-                out[idx] = new_m
-                truncated.add(idx)
-    if total <= target_tokens:
-        return out, len(truncated)
-
-    total = _truncate_tool_phase(
-        out, target_tokens, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated, path_for,
-    )
-    if total <= target_tokens:
-        return out, len(truncated)
-
-    first_content = out[0].get("content") if out else None
-    first_text = extract_text_from_content(first_content)
-    protect_zero = "<conversation-summary>" in first_text or "<structured-state>" in first_text
-    for i, m in enumerate(out):
-        if total <= target_tokens:
-            return out, len(truncated)
-        if i == 0 and protect_zero:
-            continue
-        if m.get("role") not in ("assistant", "user"):
-            continue
-        content = m.get("content")
-        if isinstance(content, list) and image_count(content) > 0:
-            stripped = str(without_images(content))
-            updated = {**m, "content": stripped}
-            new_q, new_cost = _msg_quarters_and_cost(updated)
-            if new_cost < msg_costs[i]:
-                total += new_cost - msg_costs[i]
-                msg_quarters[i] = new_q
-                msg_costs[i] = new_cost
-                out[i] = updated
-                cur_est.pop(i, None)
-                cur_body_q.pop(i, None)
-                truncated.add(i)
-    if total <= target_tokens:
-        return out, len(truncated)
-    msg_indices = [
-        i for i, m in enumerate(out)
-        if not (i == 0 and protect_zero)
-        and m.get("role") in ("assistant", "user")
-        and isinstance(m.get("content"), (str, list))
-    ]
-    msg_orig = {i: extract_text_from_content(out[i]["content"]) for i in msg_indices}
-    msg_parts: dict[int, tuple[str, str, str]] = {}
-    msg_ptr = context_pointer(session_path, kind="conversation_history") if session_path else ""
-    for head, tail in _TRUNCATION_BUDGETS[:-1]:
-        for i in msg_indices:
-            if total <= target_tokens:
-                return out, len(truncated)
-            orig = msg_orig[i]
-            parts = msg_parts.get(i)
-            if parts is None:
-                parts = msg_parts[i] = _prepare_truncation_parts(orig)
-            err, core, existing_pointer = parts
-            candidate = _format_truncated(orig, err, core, existing_pointer, head, tail, "", pointer=msg_ptr)
-            raw = out[i].get("content")
-            if isinstance(raw, str):
-                if len(candidate) < len(raw):
-                    total = _try_apply_truncation(
-                        out, i, raw, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
-                    )
-            elif isinstance(raw, list) and len(candidate) < len(orig):
-                updated = {**out[i], "content": candidate}
-                new_q, new_cost = _msg_quarters_and_cost(updated)
-                if new_cost < msg_costs[i]:
-                    total += new_cost - msg_costs[i]
-                    msg_quarters[i] = new_q
-                    msg_costs[i] = new_cost
-                    out[i] = updated
-                    cur_est.pop(i, None)
-                    cur_body_q.pop(i, None)
-                    truncated.add(i)
-    return out, len(truncated)
-
-
-def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
-                    structured_state: str = "", rehydrated: str = "", artifacts: str = "") -> dict[str, Any]:
-    clean_summary = sanitize_summary_tags(summary)
-    art = f"<session-artifacts>\n{artifacts}\n</session-artifacts>" if artifacts else ""
-    task_block = f"<current-tasks>\n{tasks}\n</current-tasks>" if tasks else ""
-    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, art, kept, task_block) if b)
-    source_note = f" {sources}" if sources else ""
-    request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" if current_request else ""
-    return {"role": "user", "content":
-            f"<conversation-summary>\n{clean_summary}\n</conversation-summary>\n\n{blocks}"
-            "The earlier conversation was compacted into the summary above to save context."
-            f"{source_note} Continue the current task from where it left off.{request}"}
-
-
-# ---- the Recovery Header (precompute strategy; summary_message above stays the synchronous strategy's header) ---------
-
-RECOVERY_BOUNDARY_NOTES = (
-    "Earlier messages that were cut or shortened: do not guess what they said; read the original record if you need it.",
-    "Large tool results that were left out: you may run read-only tools again to get them; never run again a tool that "
-    "changes state.",
-    "The messages after this header happened after the summary was written; they are the newest part of the "
-    "conversation, word for word.",
-)
-RECOVERY_CONTINUE = ("Continue the last task directly. Do not restate the summary, do not greet, and do not ask the user "
-                     "what to do next.")
-
-
-def tool_names_used(messages: list[dict[str, Any]]) -> list[str]:
-    """Names of the tools the assistant called in these messages, each once, in the order first used."""
-    names = (str((tc.get("function") or {}).get("name") or "")
-             for m in messages if m.get("role") == "assistant" for tc in m.get("tool_calls") or [])
-    return [n for n in dict.fromkeys(names) if n]
-
-
-def recovery_header(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
-                    structured_state: str = "", tools_used: Iterable[str] = (), rehydrated: str = "", artifacts: str = "") -> dict[str, Any]:
-    """The first message of a conversation compacted by the precompute strategy. <conversation-summary> stays the first
-    tag (parse_kept and progressive_hard_truncate look for it). Order: the tools used before the summary, the Summary,
-    where the full record is, the boundary notes; then the state blocks computed at swap time, the current request,
-    the instruction to continue, and the end marker (text after it in the same message is the user's own)."""
-    clean_summary = sanitize_summary_tags(summary)
-    names = ", ".join(tools_used)
-    tools_block = f"<tools-used-before-summary>\n{names}\n</tools-used-before-summary>\n\n" if names else ""
-    record = f"\n\n{sources}" if sources else ""
-    notes = "\n".join(f"- {n}" for n in RECOVERY_BOUNDARY_NOTES)
-    artifacts_block = f"<session-artifacts>\n{artifacts}\n</session-artifacts>" if artifacts else ""
-    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, artifacts_block, kept) if b)
-    task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
-    request = (f"Current user request (verbatim):\n<current-request>\n{current_request}\n</current-request>\n\n"
-               if current_request else "")
-    return {"role": "user", "content":
-            f"<conversation-summary>\n{tools_block}{clean_summary}{record}\n\n{notes}\n</conversation-summary>\n\n"
-            f"{blocks}{task_block}The earlier conversation was compacted into the summary above to save context.\n"
-            f"{request}{RECOVERY_CONTINUE}\n{RECOVERY_HEADER_END}"}
 
 
 __all__ = [
@@ -1559,10 +663,13 @@ __all__ = [
     "INCREMENTAL_SUMMARY_PROMPT",
     "KEPT_INTRO",
     "KEPT_TOOLS",
+    "KNOWN_STR_QUARTERS",
     "MAX_TAIL_TOOL_ROUNDS",
     "NOT_A_USER_MESSAGE_RULE",
     "OVERFLOW_MARKERS",
     "OVERSIZED_TOOL_INPUT_CHARS",
+    "POINTER_END",
+    "POINTER_HEAD",
     "READ_CLEARED_NOTE",
     "RECOVERY_BOUNDARY_NOTES",
     "RECOVERY_CONTINUE",
@@ -1590,10 +697,13 @@ __all__ = [
     "compute_rehydration_budget",
     "content_text",
     "context_pointer",
+    "drop_dangling_stripped_assistants",
+    "estimate_message",
     "estimate_text",
     "estimate_tokens",
     "externalize_tool_call_inputs",
     "extract_modified_files",
+    "extract_modified_files_from_calls",
     "extract_structured_state",
     "extract_tail_file_paths",
     "fit_tool_results",
@@ -1602,6 +712,9 @@ __all__ = [
     "is_cleared",
     "is_context_overflow",
     "is_cut_reason",
+    "is_dedup_stub_result",
+    "is_image_part",
+    "is_permission_denial_result",
     "join_instruction",
     "kept_context",
     "kept_tail_note",
@@ -1617,6 +730,9 @@ __all__ = [
     "recovery_header",
     "rehydrate_modified_files",
     "render_rehydrated_files",
+    "resolve_path",
+    "result_calls",
+    "result_names",
     "sanitize_summary_tags",
     "select_recent_tail",
     "shard_instruction",
@@ -1629,6 +745,10 @@ __all__ = [
     "summary_instruction",
     "summary_message",
     "text_quarters",
+    "tool_args",
+    "tool_call_list",
     "tool_names_used",
+    "tool_occurrences",
+    "unread_results",
     "without_images",
 ]

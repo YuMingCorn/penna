@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from penna.model.client import unwrap_model_endpoint
 from penna.model.scheduler import Priority
 from penna.tools.base import ToolOutput
+from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -15,7 +16,6 @@ if TYPE_CHECKING:
     from penna.model.pool import ModelNodeConfig, ModelPool
     from penna.runtime.agent.agent import Agent
     from penna.runtime.core.executor import PermissionResult
-    from penna.utils import events as ev
 
     CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
@@ -25,8 +25,28 @@ class _SlotPoolLike(Protocol):
     configs: Mapping[str, ModelNodeConfig]
 
 
-Forward = Callable[[Any], Awaitable[None]]
-DriveFn = Callable[..., Awaitable["ev.Done | None"]]
+Forward = Callable[[ev.Event], Awaitable[None]]
+DriveFn = Callable[..., Awaitable[ev.Done | None]]
+
+
+class EndpointSemBusyFn(Protocol):
+    def __call__(self, ep: Endpoint | None, *, is_bg: bool) -> bool: ...
+
+
+class DriveWithSlotFn(Protocol):
+    async def __call__(
+        self,
+        child_agent: Agent,
+        child_prompt: str,
+        can_use_tool: CanUseTool,
+        forward: Forward | None,
+        progress: Callable[[ev.Event], None] | None,
+        *,
+        is_background: bool,
+        on_waiting: Callable[[], None] | None = None,
+        on_acquired: Callable[[], None] | None = None,
+        on_queue_wait: Callable[[float], None] | None = None,
+    ) -> ev.Done | None: ...
 
 
 def effective_max_background_tasks(pool: ModelPool | _SlotPoolLike | None, configured_limit: int, *, explicit: bool = False) -> int:
@@ -96,7 +116,7 @@ def make_endpoint_slot_helpers(
     shared_with_lead: bool,
     drive: DriveFn,
     child_model: ModelClient | None = None,
-) -> tuple[Callable[..., bool], Callable[..., Any]]:
+) -> tuple[EndpointSemBusyFn, DriveWithSlotFn]:
     pool = parent.services.model_pool
 
     def _scheduler_target(ep: Endpoint | None) -> tuple[str, int, bool]:
@@ -136,7 +156,7 @@ def make_endpoint_slot_helpers(
         child_prompt: str,
         can_use_tool: CanUseTool,
         forward: Forward | None,
-        progress: Callable[[Any], None] | None,
+        progress: Callable[[ev.Event], None] | None,
         *,
         is_background: bool,
         on_waiting: Callable[[], None] | None = None,

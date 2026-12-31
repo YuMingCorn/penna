@@ -5,28 +5,41 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 from weakref import WeakKeyDictionary
 
 from penna.config.defaults import float_constant
-from penna.config.modes import MODES, never_asks
+from penna.config.modes import MODES
 from penna.model.client import unwrap_model_endpoint
-from penna.model.pool import NoModelConfiguredError
-from penna.model.pricing import estimate_cost_usd
 from penna.runtime.agent.defs import (
     GENERAL,
     AgentDefs,
     announce_start,
     announce_stop,
     default_agent_defs,
-    definition_model_hint,
 )
 from penna.runtime.core.executor import PermissionResult
 from penna.runtime.core.loop import query
 from penna.runtime.limits import settle
+from penna.runtime.subagent.messaging import (
+    SubagentHandle,
+    bind_child_inbox_steer,
+    build_subagent_handle,
+    cleanup_clean_worktree,
+    make_ask_lead_tool,
+    make_bg_can_use_tool,
+    make_bg_tctx,
+    mark_handle_tombstoned,
+    record_bg_idle_transition,
+    register_handle,
+    schedule_post_return_cold_wake,
+    schedule_worktree_cleanup,
+    subagent_barrier,
+    subagent_send,
+    subagent_stop_handle,
+)
 from penna.runtime.subagent.policy import (
     ASK_NOTE,
     EXCLUDED_TOOLS,
@@ -42,7 +55,6 @@ from penna.runtime.subagent.policy import (
     child_mode,
     child_permission_mode,
     escape_subagent_control_tags,
-    format_assigned_task,
     format_report_header,
     format_subagent_report_with_spill,
     next_subagent_id,
@@ -66,9 +78,19 @@ from penna.runtime.subagent.slots import (
     effective_max_background_tasks,
     make_endpoint_slot_helpers,
 )
+from penna.runtime.subagent.spawn_prep import (
+    SubagentMetrics,
+    abort_spawn,
+    acquire_subagent_model,
+    bind_subagent_task,
+    compute_subagent_metrics,
+    failure_reason,
+    finalize_worktree,
+    prepare_subagent_worktree,
+    resolved_model_name,
+    spawn_child_agent,
+)
 from penna.task.runner import TaskLimitError
-from penna.task.store import TaskError
-from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
@@ -77,13 +99,11 @@ if TYPE_CHECKING:
     from penna.context.session import Session
     from penna.model.client import ModelClient
     from penna.model.endpoint import Endpoint, ResizableSemaphore, SlotReservation
-    from penna.model.pool import ModelPool
     from penna.runtime.agent.agent import Agent
     from penna.runtime.agent.config import AgentScope
-    from penna.runtime.agent.defs import AgentDef
     from penna.runtime.subagent.registry import AgentEntry, AgentRow
     from penna.task.runner import BackgroundTaskRunner, TaskRecord
-    from penna.task.store import Task
+    from penna.task.worktree import Worktree, WorktreeManager
     from penna.tools.bash import JobManager
 
 
@@ -107,6 +127,9 @@ class _DriveWithSlotFn(Protocol):
     ) -> ev.Done | None: ...
 
 
+_SubagentMetrics = SubagentMetrics
+
+
 class _EmitFinishedFn(Protocol):
     def __call__(
         self,
@@ -117,13 +140,23 @@ class _EmitFinishedFn(Protocol):
         result_preview: str,
         is_bg: bool,
         stopped_jobs: Sequence[str],
-        metrics: Mapping[str, Any],
+        metrics: _SubagentMetrics,
     ) -> None: ...
 
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
-# Backward-compat alias for callers/tests importing _child_mode from penna.runtime.subagent.runner.
+# Backward-compat aliases for callers/tests importing helpers from penna.runtime.subagent.runner.
 _child_mode = child_mode
+_bg_tool_context = make_bg_tctx
+_metrics = compute_subagent_metrics
+_resolved_model_name = resolved_model_name
+_failure_reason = failure_reason
+_finalize_worktree = finalize_worktree
+_acquire_subagent_model = acquire_subagent_model
+_prepare_subagent_worktree = prepare_subagent_worktree
+_bind_subagent_task = bind_subagent_task
+_spawn_child_agent = spawn_child_agent
+_abort_spawn = abort_spawn
 
 __all__ = [
     "ASK_NOTE",
@@ -146,7 +179,7 @@ __all__ = [
 ]
 
 
-def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
+def _progress_reporter(tctx: ToolContext) -> Callable[[ev.Event], None]:
     """把子 agent 的 TurnStart／ToolCall／Usage 轉成父工具卡上的 ToolProgress，例如「輪次 2 · 執行 Read · 1.2k tokens」。"""
     turn, tool, tokens = 0, "", 0
 
@@ -167,9 +200,22 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
 
 
 async def _drive(child: Agent, prompt: str, can_use_tool: CanUseTool, forward: Forward | None,
-                 progress: Callable[[Any], None] | None = None) -> ev.Done | None:
+                 progress: Callable[[ev.Event], None] | None = None,
+                 *,
+                 handle: SubagentHandle | None = None) -> ev.Done | None:
     done: ev.Done | None = None
-    async for e in query(prompt, child, can_use_tool=can_use_tool):
+    stream = (
+        query(
+            prompt,
+            child,
+            can_use_tool=can_use_tool,
+            loop_guard=handle.loop_guard,
+            pause_requested=lambda: handle.pause_reason,
+        )
+        if handle is not None
+        else query(prompt, child, can_use_tool=can_use_tool)
+    )
+    async for e in stream:
         if forward is not None:
             await forward(e)
         if progress is not None:
@@ -179,100 +225,10 @@ async def _drive(child: Agent, prompt: str, can_use_tool: CanUseTool, forward: F
     return done
 
 
-def _metrics(child: Agent, model: str, started: float, *, queue_wait_ms: float = 0.0) -> dict[str, Any]:
-    snap = child.scope.usage.totals()
-    prompt_t, comp_t, cached_t = snap["prompt_tokens"], snap["completion_tokens"], snap["cached_tokens"]
-    elapsed = max(0.0, (time.perf_counter() - started) - max(0.0, queue_wait_ms / 1000.0))
-    return {"tool_calls": snap["tool_calls"], "prompt_tokens": prompt_t, "completion_tokens": comp_t,
-            "cached_tokens": cached_t, "cost_usd": estimate_cost_usd(model, prompt_t, comp_t, cached_t),
-            "duration_s": round(elapsed, 3), "model": model}
-
-
-def _resolved_model_name(child: Agent, child_model: ModelClient | None, fallback: str = "") -> str:
-    for candidate in (child.scope.model, child_model):
-        name = str(getattr(candidate, "name", "") or "").strip()
-        if name:
-            return name
-    return fallback
-
-
-def _failure_reason(done: ev.Done | None, exc: BaseException | None = None) -> str:
-    if exc is not None:
-        msg = str(exc).strip()
-        return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
-    if done is None:
-        return ""
-    term = done.terminal
-    if isinstance(term, ev.TerminalError) and term.message.strip():
-        return term.message.strip()
-    if isinstance(term, (ev.TerminalHookStop, ev.TerminalStopBlocked)) and term.reason.strip():
-        return term.reason.strip()
-    if isinstance(term, ev.TerminalTokenBudget):
-        return f"達 token 預算 ({term.used_tokens}/{term.budget_tokens})" if term.budget_tokens else "達 token 預算"
-    if isinstance(term, ev.TerminalMaxTurns):
-        return f"達輪數上限 ({term.max_turns})" if term.max_turns else "達輪數上限"
-    stop = done.stop_reason.strip()
-    if stop and stop != "end_turn":
-        return stop
-    return ""
-
-
 def _record_registry_failure(registry: AgentRegistry, name: str, reason: str) -> None:
     registry.record_result(name, "error", reason)
     registry.note(name, f"■ 失敗：{reason[:300]}")
     registry.finish(name, FAILED, reason=reason)
-
-
-def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
-    """Decoupled ToolContext for background subagents so finished turns never leak events into a closed EventQueue."""
-    scope, services = parent.scope, parent.services
-
-    def emit(event: ev.Event) -> None:
-        event.agent = scope.name
-        scope.session.record(event)
-        if scope.name != "lead" and isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
-            services.agent_registry.observe(scope.name, event)
-        services.emit_background_event(event)
-
-    return ToolContext(
-        workdir=scope.workdir,
-        agent_name=scope.name,
-        jobs=services.jobs,
-        emit=emit,
-        agent=parent,
-        session=scope.session,
-        child_env=services.child_env,
-        max_background_jobs=parent.config.max_background_jobs,
-        tool_call_id=tool_call_id,
-        tool_name="Agent",
-        sandbox_policy=services.sandbox_policy,
-        remote=services.remote,
-        remote_mtimes=scope.remote_mtimes,
-        web_search_counter=services.web_search_counter,
-    )
-
-
-def _make_bg_can_use_tool(parent: Agent, agent_name: str) -> CanUseTool:
-    """Route ask-gated background tool calls through BackgroundPermissionQueue when an interactive UI is attached."""
-    perm_queue = parent.services.permission_queue
-
-    async def bg_can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
-        decision = await perm_queue.request(
-            agent_name=agent_name,
-            tool_name=req.tool,
-            args=req.args,
-            reason=req.reason,
-            tool_call_id=req.tool_call_id,
-            suggestion=req.suggestion,
-            persist=req.persist,
-            source=req.source,
-        )
-        if decision is None:
-            msg = f"非互動模式，無法向使用者確認：{req.reason}" if req.reason else "非互動模式，無法向使用者確認"
-            return PermissionResult(False, msg, source="non_interactive")
-        return PermissionResult(decision.allow, decision.message, decision.remember, source="user")
-
-    return bg_can_use_tool
 
 
 _PENDING_BG_SPAWNS: WeakKeyDictionary[BackgroundTaskRunner, int] = WeakKeyDictionary()
@@ -292,30 +248,6 @@ def _release_bg_spawn(runner: BackgroundTaskRunner) -> None:
         _PENDING_BG_SPAWNS.pop(runner, None)
     else:
         _PENDING_BG_SPAWNS[runner] = cur - 1
-
-
-async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None, wt_id: str,
-                             emitter: ToolContext, *, delete_empty_branch: bool = False) -> str:
-    """Clean up an isolated subagent worktree when unchanged, or keep and report its path/branch for review."""
-    if wt_mgr is None or wt is None:
-        return ""
-    try:
-        dirty = await asyncio.to_thread(wt_mgr.dirty, wt_id)
-        ahead = await asyncio.to_thread(wt_mgr.commits_ahead, wt_id)
-        if not dirty and ahead == 0:
-            force_rm = bool(delete_empty_branch and wt.created)
-            removed = (
-                await asyncio.to_thread(wt_mgr.remove, wt_id, force=True)
-                if force_rm
-                else await asyncio.to_thread(wt_mgr.remove, wt_id)
-            )
-            if removed:
-                emitter.send(ev.WorktreeRemoved(task_id=wt_id, path=str(wt.path), branch=wt.branch, merged=False))
-            return f"worktree {wt.path} (branch {wt.branch}) had no changes and was removed"
-        return (f"worktree kept for review/merge: path={wt.workdir}, branch={wt.branch} "
-                f"(commits_ahead={ahead}, uncommitted={len(dirty)})")
-    except WorktreeError as e:
-        return f"worktree {wt.workdir} (branch {wt.branch}) cleanup note: {e}"
 
 
 def _effective_display_state(rec: TaskRecord, row: AgentRow | None) -> str:
@@ -380,26 +312,6 @@ def _subagent_status(parent: Agent, target: str) -> ToolOutput:
     return ToolOutput("\n".join(lines))
 
 
-def _subagent_stop(parent: Agent, target: str) -> ToolOutput:
-    if not target:
-        return ToolOutput("Error: task_id is required when action='stop' (e.g. task_id='task_1').", True)
-    if target.startswith("bg_"):
-        return ToolOutput(f"Error: {target} is a Background Shell Job, not a Background Subagent. Use KillShell(job_id='{target}').", True)
-    runner = parent.services.background_tasks
-    rec = runner.find(target)
-    if rec is not None:
-        if rec.done:
-            return ToolOutput(f"Subagent {rec.id} ({rec.agent_name or rec.name}) already finished with state={rec.state}.")
-        stopped = runner.kill(rec.id)
-        if stopped:
-            return ToolOutput(f"Stopped subagent {rec.id} ({rec.agent_name or rec.name}).")
-        return ToolOutput(f"Error: could not stop subagent {rec.id}.", True)
-    snap = {r.name: r for r in parent.services.agent_registry.snapshot(time.monotonic()) if r.kind == "agent"}
-    if target in snap and parent.services.agent_registry.stop(target):
-        return ToolOutput(f"Stopped subagent {target}.")
-    return ToolOutput(f"Error: no running subagent matches {target!r}. Call Agent(action='status') to list active subagents.", True)
-
-
 @dataclass
 class _SubagentRun:
     parent: Agent
@@ -436,6 +348,7 @@ class _SubagentRun:
     observe: Callable[[ev.Event], None]
     release_reservation: Callable[[], None]
     release_task_on_exit: Callable[[], None]
+    handle: SubagentHandle | None = None
     turns_seen: int = 0
     queue_wait_ms: float = 0.0
 
@@ -503,7 +416,7 @@ def _finalize_bg_job_resources(
     acquired_write_lock: bool,
     acquired_bg_slot: bool,
     finish_registry: Callable[[], None],
-) -> tuple[dict[str, Any], list[str], list[str]]:
+) -> tuple[_SubagentMetrics, list[str], list[str]]:
     if acquired_bg_slot:
         bg_slots.release()
     if acquired_write_lock and write_lock is not None:
@@ -536,7 +449,7 @@ async def _finish_bg_job_report(
     ctx: _SubagentRun,
     *,
     done: ev.Done | None,
-    metrics: dict[str, Any],
+    metrics: _SubagentMetrics,
     handed: list[str],
     stopped: list[str],
     wt_note: str,
@@ -563,6 +476,26 @@ async def _finish_bg_job_report(
     return SubagentReport(text, stop_reason=stop, failed=(stop != "end_turn"), full_output_path=saved_path)
 
 
+def _record_bg_idle(
+    ctx: _SubagentRun,
+    *,
+    rec_id: str,
+    done: ev.Done | None,
+    metrics: _SubagentMetrics,
+    handed: list[str],
+    stopped: list[str],
+    idle_reason: str,
+) -> tuple[SubagentReport, bool]:
+    if ctx.handle is None:
+        raise RuntimeError("background idle transition requires SubagentHandle")
+    return record_bg_idle_transition(
+        ctx.parent, ctx.handle, ctx.child.scope.session,
+        rec_id=rec_id, done=done, metrics=metrics,
+        note=with_stopped_jobs(with_handover(ctx.note, handed), stopped),
+        idle_reason=idle_reason,
+    )
+
+
 async def _execute_bg_job(
     ctx: _SubagentRun,
     *,
@@ -575,21 +508,33 @@ async def _execute_bg_job(
     acquired_write_lock = False
     acquired_bg_slot = False
     finished_in_registry = False
+    went_idle = False
+    should_rewake = False
+    idle_reason = "turn_complete"
+    report: SubagentReport | None = None
+    handle = ctx.handle
+    m: _SubagentMetrics = {
+        "tool_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+        "cached_tokens": 0, "cost_usd": None, "duration_s": 0.0, "model": "",
+    }
+    handed: list[str] = []
+    stopped: list[str] = []
 
     def _finish_registry() -> None:
         nonlocal finished_in_registry, state
-        if not finished_in_registry:
-            finished_in_registry = True
-            cur_exc = sys.exc_info()[1]
-            failure_exc = cur_exc if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError) else None
-            if failure_exc is not None:
-                state = "failed"
-            status = DONE if state == "completed" else STOPPED if state == "killed" else FAILED
-            reason = _failure_reason(done, failure_exc) if status == FAILED else ""
-            if failure_exc is not None:
-                _record_registry_failure(ctx.registry, ctx.name, reason)
-            else:
-                ctx.registry.finish(ctx.name, status, reason=reason)
+        if finished_in_registry or went_idle:
+            return
+        finished_in_registry = True
+        cur_exc = sys.exc_info()[1]
+        failure_exc = cur_exc if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError) else None
+        if failure_exc is not None:
+            state = "failed"
+        status = DONE if state == "completed" else STOPPED if state == "killed" else FAILED
+        reason = _failure_reason(done, failure_exc) if status == FAILED else ""
+        if failure_exc is not None:
+            _record_registry_failure(ctx.registry, ctx.name, reason)
+        else:
+            ctx.registry.finish(ctx.name, status, reason=reason)
 
     try:
         try:
@@ -603,6 +548,7 @@ async def _execute_bg_job(
             await bg_slots.acquire()
             acquired_bg_slot = True
             await announce_start(ctx.parent, ctx.bg_tctx, ctx.agent_type, ctx.desc, ctx.prompt)
+
             def _record_bg_wait(ms: float) -> None:
                 ctx.queue_wait_ms = max(ctx.queue_wait_ms, ms)
 
@@ -619,11 +565,30 @@ async def _execute_bg_job(
                 ),
                 on_queue_wait=_record_bg_wait,
             )
-            state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
+            paused = handle.pause_reason if handle is not None else None
+            if paused == "awaiting_lead" or (done is not None and done.stop_reason == "awaiting_lead"):
+                state = "idle"
+                idle_reason = "question"
+            elif done is not None and done.stop_reason == "end_turn":
+                state = "idle" if handle is not None else "completed"
+                idle_reason = "turn_complete"
+            else:
+                state = "failed"
         except asyncio.CancelledError:
             state = "killed"
             raise
         finally:
+            if handle is not None:
+                usage_snap = ctx.child.scope.usage.totals()
+                handle.cumulative_tokens += int(usage_snap["prompt_tokens"]) + int(usage_snap["completion_tokens"])
+                handle.cumulative_turns = done.turns if done is not None else ctx.turns_seen
+                handle.pause_reason = None
+                if handle.tombstoned or ctx.runner.is_cancelled(get_rec().id):
+                    state = "killed"
+                if state != "idle":
+                    handle.active_session = None
+                    handle.active_child = None
+                    handle.claimed_steer_items.clear()
             m, handed, stopped = _finalize_bg_job_resources(
                 ctx,
                 rec_owner=get_rec().owner,
@@ -635,14 +600,50 @@ async def _execute_bg_job(
                 acquired_bg_slot=acquired_bg_slot,
                 finish_registry=_finish_registry,
             )
-        if ctx.wt_mgr is not None and ctx.wt is not None:
-            ctx.registry.set_status(ctx.name, RUNNING, activity="清理工作樹…", blocked_reason="")
-        wt_note = await _finalize_worktree(ctx.wt_mgr, ctx.wt, ctx.wt_id, ctx.bg_tctx)
+        rec = get_rec()
+        if state == "idle" and handle is not None:
+            async with handle.state_lock:
+                handle.active_session = None
+                handle.active_child = None
+                handle.claimed_steer_items.clear()
+                if not handle.tombstoned and not ctx.runner.is_cancelled(rec.id):
+                    went_idle = True
+                    report, has_more_pending = _record_bg_idle(
+                        ctx, rec_id=rec.id, done=done, metrics=m, handed=handed, stopped=stopped, idle_reason=idle_reason,
+                    )
+                    if idle_reason != "question" and has_more_pending and not handle.wake_scheduled:
+                        handle.wake_scheduled = True
+                        should_rewake = True
+                try:
+                    ctx.child.scope.session.close()
+                except OSError:
+                    pass
+        if not went_idle:
+            if ctx.wt_mgr is not None and ctx.wt is not None:
+                ctx.registry.set_status(ctx.name, RUNNING, activity="清理工作樹…", blocked_reason="")
+            wt_note = (
+                await cleanup_clean_worktree(handle, ctx.bg_tctx)
+                if handle is not None
+                else await _finalize_worktree(ctx.wt_mgr, ctx.wt, ctx.wt_id, ctx.bg_tctx)
+            )
+            report = await _finish_bg_job_report(
+                ctx, done=done, metrics=m, handed=handed, stopped=stopped, wt_note=wt_note,
+            )
     finally:
         _finish_registry()
-    return await _finish_bg_job_report(
-        ctx, done=done, metrics=m, handed=handed, stopped=stopped, wt_note=wt_note
-    )
+        if handle is not None and handle.active_session is ctx.child.scope.session:
+            handle.active_session = None
+            handle.active_child = None
+            handle.claimed_steer_items.clear()
+        try:
+            ctx.child.scope.session.close()
+        except OSError:
+            pass
+    if should_rewake and handle is not None and not handle.tombstoned and not ctx.runner.is_cancelled(get_rec().id):
+        schedule_post_return_cold_wake(ctx.parent, handle)
+    if report is None:
+        return SubagentReport("(no report)", stop_reason="failed", failed=True)
+    return report
 
 
 def _build_bg_launch_output(
@@ -712,9 +713,23 @@ async def _launch_background_subagent(
     finally:
         release_bg_slot()
 
+    if ctx.handle is not None:
+        ctx.handle.task_id = rec.id
+        ctx.handle.active_session = ctx.child.scope.session
+        ctx.handle.active_child = ctx.child
+        ctx.handle.active_bg_tctx = ctx.bg_tctx
+
     def _stop_bg() -> bool:
         ctx.release_reservation()
-        return bool(ctx.runner.kill(rec.id))
+        if ctx.handle is not None:
+            was_tombstoned = ctx.handle.tombstoned
+            newly_cancelled = mark_handle_tombstoned(
+                ctx.parent, ctx.handle, state="stopped", reason="stopped", close_active_session=False,
+            )
+            schedule_worktree_cleanup(ctx.handle, ctx.handle.active_bg_tctx)
+            return bool(newly_cancelled or not was_tombstoned)
+        ctx.registry.mark_tombstoned(ctx.name, reason="stopped")
+        return bool(ctx.runner.mark_cancelled(rec.id, reason="stopped"))
 
     # 任務在開始前就被停掉時 job() 的 finally 不會跑：由登記表在下一次刷新時照任務狀態收尾
     def _ended() -> str | None:
@@ -883,245 +898,54 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
             _record_registry_failure(registry, name, _failure_reason(done, exc))
         else:
             registry.finish(name, status)
+        try:
+            child.scope.session.close()
+        except OSError:
+            pass
         raise
     try:
-        if wt_mgr is not None and wt is not None:
-            registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
-        wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
-    finally:
-        cur_exc = sys.exc_info()[1]
-        if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError):
-            status = FAILED
-            _record_registry_failure(registry, name, _failure_reason(done, cur_exc))
-        else:
-            registry.finish(name, status, reason=_failure_reason(done) if status == FAILED else "")
-    final_note = with_stopped_jobs(with_handover(note, handed), stopped)
-    if wt_note:
-        final_note = append_note(final_note, wt_note)
-    if individually_stopped:
-        header = format_report_header(name, "stopped", ctx.turns_seen, m)
-        if final_note:
-            header += f"\n[note: {final_note}]"
-        text, stop, turns, final = f"{header}\n(stopped by user)", "stopped", ctx.turns_seen, ""
-    else:
-        text, stop, turns, final, _ = format_subagent_report_with_spill(
-            name, done, final_note, metrics=m,
-            child_session=child.scope.session, spill_session=parent.scope.session,
-        )
-    registry.record_result(name, stop, final)
-    registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
-    emit_finished(
-        tctx,
-        stop_reason=stop,
-        turns=turns,
-        result_preview=final[:200],
-        is_bg=False,
-        stopped_jobs=stopped,
-        metrics=m,
-    )
-    await announce_stop(parent, tctx, agent_type, desc, stop, final)
-    return ToolOutput(text, stop != "end_turn")
-
-
-async def _acquire_subagent_model(
-    pool: ModelPool,
-    adef: AgentDef | None,
-    args: dict[str, Any],
-    *,
-    background: bool,
-    note: str,
-) -> tuple[ModelClient, SlotReservation | None, str] | ToolOutput:
-    node_hint = str(args.get("node") or args.get("tier") or "").strip()
-    if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
-        node_hint, model_note = definition_model_hint(pool, adef)
-        note = append_note(note, model_note) if model_note else note
-    preferred_tiers = adef.preferred_tiers if adef is not None else ("tier1", "tier2")
-    reservation: SlotReservation | None = None
-    try:
-        if hasattr(pool, "dispatch_auxiliary"):
-            decision = await pool.dispatch_auxiliary(
-                "subagent", explicit=node_hint, deferrable=False, background=background,
-            )
-            if decision is None:
-                raise RuntimeError("non-deferrable subagent dispatch returned None")
-            child_model: ModelClient = decision.model
-            reservation = decision.reservation
-        elif hasattr(pool, "for_subagent"):
-            child_model = pool.for_subagent(
-                explicit=node_hint, preferred_tiers=preferred_tiers, background=background,
-            )
-        else:
-            child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
-    except NoModelConfiguredError as e:
-        return ToolOutput(f"Error: {e}", True)
-    return child_model, reservation, note
-
-
-async def _prepare_subagent_worktree(
-    parent: Agent,
-    tctx: ToolContext,
-    *,
-    name: str,
-    iso_mode: str,
-    worktree_disallowed: bool,
-    note: str,
-) -> tuple[WorktreeManager | None, Worktree | None, str, str] | ToolOutput:
-    active_lead_wt = parent.scope.active_worktree
-    if active_lead_wt is not None:
-        note = append_note(
-            note,
-            f"parent lead agent is already in worktree {active_lead_wt.path} "
-            f"(branch {active_lead_wt.branch}); subagent inherits it directly without creating a nested worktree",
-        )
-        return None, None, "", note
-    if parent.services.remote is not None:
-        if iso_mode == "worktree":
-            return ToolOutput(
-                "Error: Git worktree isolation is not supported on remote SSH targets in v1 (ADR 0011).",
-                True,
-            )
-        return None, None, "", note
-    local_mgr = parent.services.worktrees if isinstance(parent.services.worktrees, WorktreeManager) else None
-    wt_mgr: WorktreeManager | None = None
-    wt: Worktree | None = None
-    wt_id = ""
-    wt_prefix = name.replace(".", "-")
-    if iso_mode == "worktree":
-        wt_mgr = local_mgr or WorktreeManager(parent.scope.workdir)
-        wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
         try:
-            wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
-        except WorktreeError as e:
-            return ToolOutput(f"Error: {e}", True)
-        if wt.created:
-            tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
-    elif iso_mode == "auto" and not worktree_disallowed and local_mgr is not None:
-        candidate = local_mgr
-        try:
-            is_git_repo, dirty_main = await asyncio.to_thread(candidate.repo_status)
-        except WorktreeError:
-            is_git_repo, dirty_main = False, []
-        if is_git_repo:
-            if dirty_main:
-                sample = ", ".join(dirty_main[:5])
-                note = append_note(
-                    note,
-                    f"main working tree has uncommitted changes ({sample}); skipped auto worktree isolation "
-                    "so the subagent sees current edits (commit first or pass isolation='worktree' to branch from HEAD)",
-                )
+            if wt_mgr is not None and wt is not None:
+                registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
+            wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+        finally:
+            cur_exc = sys.exc_info()[1]
+            if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError):
+                status = FAILED
+                _record_registry_failure(registry, name, _failure_reason(done, cur_exc))
             else:
-                wt_mgr = candidate
-                wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
-                try:
-                    wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
-                except WorktreeError as e:
-                    note = append_note(note, f"auto worktree isolation skipped: {e}")
-                    wt_mgr = None
-                    wt_id = ""
-                else:
-                    if wt.created:
-                        tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
-    return wt_mgr, wt, wt_id, note
-
-
-def _bind_subagent_task(
-    parent: Agent,
-    bound_task: Task | None,
-    *,
-    name: str,
-    mode: str,
-    prompt: str,
-    note: str,
-) -> tuple[str, str, Callable[[], None]] | ToolOutput:
-    scope = parent.scope
-    handed_task_id = ""
-    if bound_task is not None:
-        if mode != "plan":
-            if parent.services.tasks is None:
-                raise RuntimeError("task store required to update bound task")
-            try:
-                bound_task, _ = parent.services.tasks.update(
-                    bound_task.id, agent=name, status="in_progress", owner=name,
-                )
-            except TaskError as e:
-                return ToolOutput(f"Error: {e}", True)
-            handed_task_id = bound_task.id
+                registry.finish(name, status, reason=_failure_reason(done) if status == FAILED else "")
+        final_note = with_stopped_jobs(with_handover(note, handed), stopped)
+        if wt_note:
+            final_note = append_note(final_note, wt_note)
+        if individually_stopped:
+            header = format_report_header(name, "stopped", ctx.turns_seen, m)
+            if final_note:
+                header += f"\n[note: {final_note}]"
+            text, stop, turns, final = f"{header}\n(stopped by user)", "stopped", ctx.turns_seen, ""
         else:
-            note = append_note(
-                note,
-                f"task #{bound_task.id} context injected read-only in plan mode (ownership unchanged)",
+            text, stop, turns, final, _ = format_subagent_report_with_spill(
+                name, done, final_note, metrics=m,
+                child_session=child.scope.session, spill_session=parent.scope.session,
             )
-    effective_prompt = (
-        f"{format_assigned_task(bound_task, read_only=(mode == 'plan'))}\n\n{prompt}"
-        if bound_task is not None
-        else prompt
-    )
-
-    def release_task_on_exit() -> None:
-        if not handed_task_id or parent.services.tasks is None:
-            return
+        registry.record_result(name, stop, final)
+        registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
+        emit_finished(
+            tctx,
+            stop_reason=stop,
+            turns=turns,
+            result_preview=final[:200],
+            is_bg=False,
+            stopped_jobs=stopped,
+            metrics=m,
+        )
+        await announce_stop(parent, tctx, agent_type, desc, stop, final)
+        return ToolOutput(text, stop != "end_turn")
+    finally:
         try:
-            cur = parent.services.tasks.get(handed_task_id)
-            if cur.status == "in_progress" and cur.owner == name:
-                parent.services.tasks.update(handed_task_id, agent=name, owner=scope.name)
-        except TaskError:
+            child.scope.session.close()
+        except OSError:
             pass
-
-    return effective_prompt, note, release_task_on_exit
-
-
-def _spawn_child_agent(
-    parent: Agent,
-    *,
-    name: str,
-    child_model: ModelClient,
-    plan: SubagentSpawnPlan,
-    wt: Worktree | None,
-    max_turns: int,
-) -> Agent:
-    scope, adef, mode, background = parent.scope, plan.adef, plan.mode, plan.background
-    excluded = child_excluded_tools(parent) | plan.dropped_tools
-    can_ask = (
-        not background
-        and scope.ask_user is not None
-        and "AskUser" not in excluded
-        and not never_asks(mode, parent.check_scope().never_asks)
-    )
-    extra = SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE)
-    if wt is not None:
-        extra += (f"\n- You are running in an isolated git worktree at {wt.workdir} (branch {wt.branch}). "
-                  "Commit any changes you want preserved on this branch before finishing.")
-    return parent.spawn_child(
-        name,
-        model=child_model,
-        exclude_tools=excluded,
-        mode=mode,
-        max_turns=min(adef.max_turns, max_turns) if adef is not None and adef.max_turns else max_turns,
-        system_prompt_extra=(adef.prompt_block() + extra) if adef is not None else extra,
-        can_ask=can_ask,
-        workdir=wt.workdir if wt is not None else None,
-        include_skills=adef.include_skills if adef is not None else True,
-        include_memory=adef.include_memory if adef is not None else True,
-        inherit_static_prefix=adef.inherit_static_prefix if adef is not None else True,
-    )
-
-
-async def _abort_spawn(
-    parent: Agent,
-    tctx: ToolContext,
-    *,
-    release_reservation: Callable[[], None],
-    name: str = "",
-    wt_mgr: WorktreeManager | None = None,
-    wt: Worktree | None = None,
-    wt_id: str = "",
-) -> None:
-    release_reservation()
-    parent.scope.run.release_subagent()
-    if name:
-        release_subagent_id(parent, name)
-    if wt_mgr is not None and wt is not None:
-        await _finalize_worktree(wt_mgr, wt, wt_id, tctx, delete_empty_branch=True)
 
 
 def _build_subagent_run(
@@ -1147,12 +971,37 @@ def _build_subagent_run(
     lead_ep = unwrap_model_endpoint(parent.lead_model)
     child_ep = unwrap_model_endpoint(child_model)
     shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
-    endpoint_sem_busy, drive_with_endpoint_slot = make_endpoint_slot_helpers(
-        parent, child_ep, reservation, shared_with_lead=shared_with_lead, drive=_drive, child_model=child_model,
-    )
     child = _spawn_child_agent(parent, name=name, child_model=child_model, plan=plan, wt=wt, max_turns=max_turns)
     is_read_only = (mode == "plan") or (adef is not None and adef.strict_read_only)
     needs_shared_write_lock = background and (not is_read_only) and (wt is None) and (plan.iso_mode != "shared")
+    handle: SubagentHandle | None = None
+    bg_tctx = make_bg_tctx(parent, tctx.tool_call_id)
+    if background:
+        excluded = frozenset(child_excluded_tools(parent) | plan.dropped_tools)
+        handle = build_subagent_handle(
+            parent, child, name=name, title=title, desc=plan.desc, agent_type=agent_type, mode=mode,
+            child_model=child_model, excluded_tools=excluded,
+            inherit_static_prefix=adef.inherit_static_prefix if adef is not None else True,
+            bg_concurrency=plan.bg_concurrency, bg_limit=plan.bg_limit,
+            needs_shared_write_lock=needs_shared_write_lock, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id,
+            note=note, parent_tool_call_id=tctx.tool_call_id, bg_tctx=bg_tctx,
+        )
+        register_handle(parent.services, handle)
+        bind_child_inbox_steer(child, handle)
+        child.scope.tools.add(make_ask_lead_tool(parent, handle))
+
+    async def _drive_bound(
+        child_agent: Agent,
+        child_prompt: str,
+        can_use_tool: CanUseTool,
+        forward: Forward | None,
+        progress: Callable[[ev.Event], None] | None = None,
+    ) -> ev.Done | None:
+        return await _drive(child_agent, child_prompt, can_use_tool, forward, progress, handle=handle)
+
+    endpoint_sem_busy, drive_with_endpoint_slot = make_endpoint_slot_helpers(
+        parent, child_ep, reservation, shared_with_lead=shared_with_lead, drive=_drive_bound, child_model=child_model,
+    )
 
     registry = parent.services.agent_registry
     registry.attach_main(scope.usage.root(), model=str(getattr(scope.model, "name", "") or ""))
@@ -1167,7 +1016,7 @@ def _build_subagent_run(
         result_preview: str,
         is_bg: bool,
         stopped_jobs: Sequence[str],
-        metrics: Mapping[str, Any],
+        metrics: _SubagentMetrics,
     ) -> None:
         nonlocal finished_emitted
         if finished_emitted:
@@ -1188,19 +1037,20 @@ def _build_subagent_run(
         registry.observe(name, e)
 
     run_ctx = _SubagentRun(
-        parent=parent, tctx=tctx, bg_tctx=_bg_tool_context(parent, tctx.tool_call_id),
+        parent=parent, tctx=tctx, bg_tctx=bg_tctx,
         scope=scope, child=child, child_model=child_model, child_ep=child_ep,
         name=name, title=title, desc=plan.desc, agent_type=agent_type, mode=mode,
         model_name=str(getattr(child_model, "name", "") or ""), prompt=plan.prompt,
         effective_prompt=effective_prompt, wal=scope.session, registry=registry,
         runner=runner, jobs=parent.services.jobs,
-        bg_can_use_tool=_make_bg_can_use_tool(parent, name),
+        bg_can_use_tool=make_bg_can_use_tool(parent, name),
         bg_concurrency=plan.bg_concurrency, bg_limit=plan.bg_limit,
         needs_shared_write_lock=needs_shared_write_lock, started=time.perf_counter(),
         note=note, wt=wt, wt_id=wt_id, wt_mgr=wt_mgr,
         endpoint_sem_busy=endpoint_sem_busy, drive_with_endpoint_slot=drive_with_endpoint_slot,
         emit_finished=emit_finished, observe=observe,
         release_reservation=release_reservation, release_task_on_exit=release_task_on_exit,
+        handle=handle,
     )
 
     def _synced_observe(e: ev.Event) -> None:
@@ -1211,19 +1061,30 @@ def _build_subagent_run(
     return run_ctx
 
 
-async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, object], tctx: ToolContext) -> ToolOutput:
     parent = tctx.agent
     if parent is None:
         return ToolOutput("Error: Agent tool needs an agent context", True)
     action = str(args.get("action") or "spawn").strip().lower()
-    if action not in ("spawn", "status", "stop"):
-        return ToolOutput(f"Error: unsupported Agent action {action!r}; use 'spawn', 'status', or 'stop'", True)
+    if action not in ("spawn", "status", "stop", "send", "barrier"):
+        return ToolOutput(
+            f"Error: unsupported Agent action {action!r}; use 'spawn', 'status', 'stop', 'send', or 'barrier'",
+            True,
+        )
     if action == "status":
         target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
         return _subagent_status(parent, target)
     if action == "stop":
         target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
-        return _subagent_stop(parent, target)
+        return await subagent_stop_handle(parent, target)
+    if action == "send":
+        target = str(args.get("target") or args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
+        message = str(args.get("message") or "")
+        return await subagent_send(parent, target, message)
+    if action == "barrier":
+        raw_targets = args.get("targets")
+        targets = [str(t) for t in raw_targets] if isinstance(raw_targets, Sequence) and not isinstance(raw_targets, (str, bytes)) else []
+        return subagent_barrier(parent, targets)
 
     plan = parse_spawn_request(parent, active_defs, args)
     if isinstance(plan, ToolOutput):
@@ -1327,10 +1188,10 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
 def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     active_defs = default_agent_defs() if defs is None else defs
 
-    async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         return await _run_subagent(max_turns, active_defs, args, tctx)
 
-    def _normalize_agent_args(raw: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_agent_args(raw: dict[str, object]) -> dict[str, object]:
         val = raw.get("subagent_type")
         if isinstance(val, str) and active_defs:
             stripped = val.strip()
@@ -1345,12 +1206,18 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     named_note = ("\nAgents (omit for general):\n" + active_defs.listing()) if active_defs else ""
     return Tool(
         "Agent",
-        "Spawn, inspect, or stop subagents (action: spawn/status/stop). "
+        "Spawn, inspect, message, synchronize, or stop subagents (action: spawn/status/stop/send/barrier). "
         "Use action='status'/'stop' with task_id, not KillShell." + named_note,
-        obj({"action": {"type": "string", "enum": ["spawn", "status", "stop"],
-                        "description": "spawn (default), status, or stop"},
+        obj({"action": {"type": "string", "enum": ["spawn", "status", "stop", "send", "barrier"],
+                        "description": "spawn (default), status, stop, send, or barrier"},
              "task_id": {"type": "string",
-                         "description": "spawn: TaskStore id to bind; status/stop: subagent task_id or name"},
+                         "description": "spawn: TaskStore id to bind; status/stop/send: subagent task_id or name"},
+             "target": {"type": "string",
+                        "description": "send: target subagent name or task_id"},
+             "message": {"type": "string",
+                         "description": "send: follow-up message delivered to a running (steer) or idle (cold-wake) subagent"},
+             "targets": {"type": "array", "items": {"type": "string"},
+                         "description": "barrier: list of subagent task_ids or names to join non-blockingly"},
              "description": {"type": "string", "description": "3-6 word summary (spawn)"},
              "prompt": {"type": "string", "description": "Self-contained prompt (spawn)"},
              "node": {"type": "string", "description": "Model node or tier"},

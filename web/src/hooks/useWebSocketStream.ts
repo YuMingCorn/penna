@@ -13,8 +13,12 @@ import {
   type SessionLedgerEntry,
 } from "../state/ledger";
 import { applyHarnessWsFrame, HARNESS_WS_FRAME_TYPES } from "./harnessWsFrames";
+import {
+  appendSteeringMessage,
+  applyInboxControlFrame,
+  upsertUserMessageFromFrame,
+} from "./inboxStreamHelpers";
 import type {
-  LoadedSkillRef,
   PendingApproval,
   PendingQuestion,
   PermissionMode,
@@ -24,7 +28,6 @@ import type {
   SessionTaskInfo,
   SlashCatalogPayload,
   SubagentRow,
-  WebAttachment,
   WebMessage,
   WorkspaceTrustInfo,
   WsFrame,
@@ -371,35 +374,19 @@ export function useWebSocketStream({
       }
 
       if (type === "user_message") {
-        const optId = String(frame.optimisticId ?? "");
-        const serverAtts = Array.isArray(frame.attachments)
-          ? (frame.attachments as WebAttachment[])
-          : null;
-        const serverSkills = Array.isArray(frame.skills)
-          ? (frame.skills as LoadedSkillRef[])
-          : null;
-        const displayContent =
-          typeof frame.displayContent === "string" ? frame.displayContent : null;
-        if (!optId || (!serverAtts && !serverSkills && displayContent === null)) return;
         setLedger((prev) => {
-          const cur = prev[sid];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [sid]: {
-              ...cur,
-              messages: cur.messages.map((m) =>
-                m.optimisticId === optId
-                  ? {
-                      ...m,
-                      ...(serverAtts ? { attachments: serverAtts } : {}),
-                      ...(serverSkills ? { skills: serverSkills } : {}),
-                      ...(displayContent !== null ? { content: displayContent } : {}),
-                    }
-                  : m
-              ),
-            },
-          };
+          const cur = prev[sid] ?? createEmptyEntry(pid, sid);
+          const next = upsertUserMessageFromFrame(cur, frame);
+          return next === cur && prev[sid] ? prev : { ...prev, [sid]: next };
+        });
+        return;
+      }
+
+      if (type === "steering_injected") {
+        setLedger((prev) => {
+          const cur = prev[sid] ?? createEmptyEntry(pid, sid);
+          const next = appendSteeringMessage(cur, frame);
+          return next === cur && prev[sid] ? prev : { ...prev, [sid]: next };
         });
         return;
       }
@@ -435,16 +422,7 @@ export function useWebSocketStream({
 
         setLedger((prev) => {
           const cur = prev[sid] ?? createEmptyEntry(pid, sid);
-          const startOptId = String(frame.optimisticId ?? "");
-          const startAtts = Array.isArray(frame.attachments)
-            ? (frame.attachments as WebAttachment[])
-            : null;
-          const startSkills = Array.isArray(frame.skills)
-            ? (frame.skills as LoadedSkillRef[])
-            : null;
-          const startDisplayContent =
-            typeof frame.displayContent === "string" ? frame.displayContent : null;
-          const nextEntry: SessionLedgerEntry = {
+          let nextEntry: SessionLedgerEntry = {
             ...cur,
             running,
             mode: (frame.mode as PermissionMode) || cur.mode,
@@ -464,21 +442,10 @@ export function useWebSocketStream({
             sidecarStatus:
               running && cur.sidecarStatus?.status === "ready" ? null : cur.sidecarStatus,
           };
-          if (
-            running &&
-            startOptId &&
-            (startAtts || startSkills || startDisplayContent !== null)
-          ) {
-            nextEntry.messages = cur.messages.map((m) =>
-              m.optimisticId === startOptId
-                ? {
-                    ...m,
-                    ...(startAtts ? { attachments: startAtts } : {}),
-                    ...(startSkills ? { skills: startSkills } : {}),
-                    ...(startDisplayContent !== null ? { content: startDisplayContent } : {}),
-                  }
-                : m
-            );
+          if (running) {
+            nextEntry = upsertUserMessageFromFrame(nextEntry, frame, {
+              requireDisplayContent: true,
+            });
           }
           if (!running && serverMessages) {
             const { messages: enrichedMessages, fallbackMessage } = mergeCompactionMetadata(
@@ -692,6 +659,25 @@ export function useWebSocketStream({
           if (!cur) return prev;
           return { ...prev, [sid]: { ...cur, queuedTurns: items } };
         });
+        return;
+      }
+
+      if (
+        type === "inbox_updated" ||
+        type === "subagent_idle" ||
+        type === "subagent_question" ||
+        type === "barrier_registered" ||
+        type === "barrier_resolved"
+      ) {
+        let pendingToast: { text: string; isError?: boolean } | undefined;
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          const res = applyInboxControlFrame(cur, frame);
+          pendingToast = res.toast;
+          return res.entry === cur ? prev : { ...prev, [sid]: res.entry };
+        });
+        if (pendingToast) notify(pendingToast.text, pendingToast.isError);
         return;
       }
 

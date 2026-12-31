@@ -11,12 +11,7 @@ import sys
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    NamedTuple,
-    Protocol,
-)
+from typing import NamedTuple, Protocol
 from urllib.parse import urlsplit
 
 from penna.config.defaults import float_constant, int_constant
@@ -58,15 +53,13 @@ from penna.config.specs import (
     CONFIG_SPECS,
     SAMPLING_ENV_KEYS,
 )
+from penna.context.compact import CompactionConfig
 from penna.context.session_layout import BUNDLE_WAL_NAME, RESERVED_PROJECT_DIRS
 from penna.utils import project_paths
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
 from penna.utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from penna.utils.temp_files import sibling_temp
-
-if TYPE_CHECKING:
-    from penna.context.compact import CompactionConfig
 
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
 
@@ -286,6 +279,18 @@ def node_key_env_name(node: str) -> str:
     return NODE_KEY_ENV_PREFIX + re.sub(r"[^A-Z0-9_]", "_", node.strip().upper())
 
 
+def _write_private_env_bytes(path: Path, data: bytes) -> None:
+    tmp = sibling_temp(path.parent, ".tmp")
+    replaced = False
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            tmp.unlink(missing_ok=True)
+
+
 def set_user_env_var(name: str, value: str, home: Path | None = None) -> Path:
     """Set one variable in ~/.penna/.env (Q21: a secret lives only in a Dotenv Source). The write is atomic and takes
     the file lock; every other line, comment and the line ending stay as they were; a missing file is created private
@@ -311,13 +316,7 @@ def set_user_env_var(name: str, value: str, home: Path | None = None) -> Path:
             if out and not out[-1].endswith(("\n", "\r")):
                 out[-1] += eol
             out.append(line.rstrip("\n") + eol)
-        tmp = sibling_temp(path.parent, ".tmp")
-        try:
-            tmp.write_bytes("".join(out).encode("utf-8"))
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        _write_private_env_bytes(path, "".join(out).encode("utf-8"))
     return path
 
 
@@ -334,13 +333,7 @@ def remove_user_env_var(name: str, home: Path | None = None) -> bool:
         kept = [line for line in text.splitlines(keepends=True) if not mine.match(line)]
         if len(kept) == len(text.splitlines(keepends=True)):
             return False
-        tmp = sibling_temp(path.parent, ".tmp")
-        try:
-            tmp.write_bytes("".join(kept).encode("utf-8"))
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        _write_private_env_bytes(path, "".join(kept).encode("utf-8"))
     if name in injected_env_names():
         env_pop(name, None)
         _INJECTED_ENV.pop(name, None)
@@ -544,6 +537,67 @@ def env_workdir() -> Path:
     return Path(env_str("AGENT_WORKDIR", os.getcwd())).expanduser().resolve()
 
 
+def _req_str(val: object, key: str) -> str:
+    if isinstance(val, str):
+        return val
+    raise TypeError(f"resolved setting {key!r} expected str, got {type(val).__name__}")
+
+
+def _req_bool(val: object, key: str) -> bool:
+    if isinstance(val, bool):
+        return val
+    raise TypeError(f"resolved setting {key!r} expected bool, got {type(val).__name__}")
+
+
+def _req_int(val: object, key: str) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    raise TypeError(f"resolved setting {key!r} expected int, got {type(val).__name__}")
+
+
+def _req_float(val: object, key: str) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    raise TypeError(f"resolved setting {key!r} expected float, got {type(val).__name__}")
+
+
+def _opt_str(val: object, key: str) -> str | None:
+    if val is None or isinstance(val, str):
+        return val
+    raise TypeError(f"resolved setting {key!r} expected str | None, got {type(val).__name__}")
+
+
+def _opt_int(val: object, key: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    raise TypeError(f"resolved setting {key!r} expected int | None, got {type(val).__name__}")
+
+
+def _opt_float(val: object, key: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    raise TypeError(f"resolved setting {key!r} expected float | None, got {type(val).__name__}")
+
+
+def _opt_dict(val: object, key: str) -> dict[str, object] | None:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        return {str(k): v for k, v in val.items()}
+    raise TypeError(f"resolved setting {key!r} expected dict | None, got {type(val).__name__}")
+
+
+def _pos_int_or_none(val: object, key: str) -> int | None:
+    if val is None:
+        return None
+    num = _req_int(val, key)
+    return num if num > 0 else None
+
+
 @dataclass
 class Config:
     base_url: str
@@ -612,7 +666,7 @@ class Config:
     repetition_penalty: float | None = None
     max_tokens: int | None = None
     seed: int | None = None
-    extra_body: dict[str, Any] | None = None
+    extra_body: dict[str, object] | None = None
     effort: str | None = None
     engine: str = "auto"
     context_explicit: bool = False
@@ -626,10 +680,10 @@ class Config:
     provider_explicit: bool = field(default=False, compare=False)  # AGENT_PROVIDER 在環境變數或 .env 有設（即使首次同步進 settings.json）
     restrict_project: bool = False    # 專案尚未受信任：/config 重新讀設定檔時也要拿掉專案的風險項目
     source_inputs: SourceInputs | None = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
-    resolved_values: dict[str, Any] = field(default_factory=dict, repr=False)    # 設定檔目前生效的值（設定鍵 → 值），/config reload 用它判斷哪些鍵被檔案改過
+    resolved_values: dict[str, object] = field(default_factory=dict, repr=False)    # 設定檔目前生效的值（設定鍵 → 值），/config reload 用它判斷哪些鍵被檔案改過
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         """Only the process environment and built-in defaults. Startup resolves every source (`from_resolved`)."""
         inputs = SourceInputs(real_env={k: v for k, v in env_items() if k in SETTING_ENV_NAMES})
         cfg = cls.from_resolved(resolve_config_settings(inputs))
@@ -637,10 +691,8 @@ class Config:
         return cfg
 
     @classmethod
-    def from_resolved(cls, resolved: Mapping[str, Resolved]) -> "Config":
+    def from_resolved(cls, resolved: Mapping[str, Resolved]) -> Config:
         """`Config` from resolved settings, plus the facts about where the endpoint fields came from."""
-        values: dict[str, Any] = {d.config_field: resolved[key].value for key, d in SETTING_DEFS.items()
-                                  if key not in _NOT_CONFIG_FIELDS}
         base_url = resolved["base_url"]
         auto_mem_r = resolved["auto_memory"]
         disable_mem_r = resolved["disable_auto_memory"]
@@ -648,21 +700,98 @@ class Config:
             auto_memory_val = not bool(disable_mem_r.value)
         else:
             auto_memory_val = bool(auto_mem_r.value)
-        values.update(workdir=env_workdir(),
-                      max_concurrent_model_calls=resolved["max_concurrent_model_calls"].value or None,
-                      auto_memory=auto_memory_val,
-                      context_explicit=_context_explicit(resolved["context_tokens"]),
-                      base_url_explicit=any(c.source in ENV_SOURCES for c in (
-                          base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
-                      base_url_from_flag=base_url.source == "flag",
-                      provider_from_settings=_written_in_settings(resolved["provider"]),
-                      provider_explicit=any(c.source in ENV_SOURCES for c in (
-                          resolved["provider"].effective, *resolved["provider"].shadowed)),
-                      endpoint_ranks={k: effective_rank(resolved[k]) for k in ("base_url", "api_key", "model")},
-                      endpoint_sources={k: resolved[k].source for k in ("base_url", "api_key", "model", "provider")},
-                      endpoint_fields_above_env=frozenset(k for k in ("base_url", "api_key", "model")
-                                                          if resolved[k].source == "flag" or _written_in_settings(resolved[k])))
-        cfg = cls(**values)
+        cfg = cls(
+            base_url=_req_str(base_url.value, "base_url"),
+            api_key=_req_str(resolved["api_key"].value, "api_key"),
+            model=_req_str(resolved["model"].value, "model"),
+            temperature=_req_float(resolved["temperature"].value, "temperature"),
+            mode=_req_str(resolved["permission_mode"].value, "permission_mode"),
+            workdir=env_workdir(),
+            context_tokens=_req_int(resolved["context_tokens"].value, "context_tokens"),
+            max_turns=_req_int(resolved["max_turns"].value, "max_turns"),
+            max_concurrent_model_calls=_pos_int_or_none(
+                resolved["max_concurrent_model_calls"].value, "max_concurrent_model_calls",
+            ),
+            compact_clear_tokens=_req_int(resolved["compact_clear_tokens"].value, "compact_clear_tokens"),
+            compact_summary_tokens=_req_int(resolved["compact_summary_tokens"].value, "compact_summary_tokens"),
+            max_query_tokens=_req_int(resolved["max_query_tokens"].value, "max_query_tokens"),
+            instruction_max_chars=_req_int(resolved["instruction_max_chars"].value, "instruction_max_chars"),
+            task_list=_req_str(resolved["task_list"].value, "task_list"),
+            trace_enabled=_req_bool(resolved["trace_enabled"].value, "trace_enabled"),
+            trace_dir=_req_str(resolved["trace_dir"].value, "trace_dir"),
+            show_turn_telemetry=_req_bool(resolved["show_turn_telemetry"].value, "show_turn_telemetry"),
+            thinking_display=_req_str(resolved["thinking_display"].value, "thinking_display"),
+            thinking_visual=_req_str(resolved["thinking_visual"].value, "thinking_visual"),
+            spinner_preset=_req_str(resolved["spinner_preset"].value, "spinner_preset"),
+            spinner_custom_frames=_req_str(resolved["spinner_custom_frames"].value, "spinner_custom_frames"),
+            spinner_interval_ms=_req_int(resolved["spinner_interval_ms"].value, "spinner_interval_ms"),
+            spinner_ping_pong=_req_bool(resolved["spinner_ping_pong"].value, "spinner_ping_pong"),
+            spinner_shimmer=_req_bool(resolved["spinner_shimmer"].value, "spinner_shimmer"),
+            prefers_reduced_motion=_req_bool(resolved["prefers_reduced_motion"].value, "prefers_reduced_motion"),
+            sandbox_backend=_req_str(resolved["sandbox_backend"].value, "sandbox_backend"),
+            sandbox_allow_network=_req_bool(resolved["sandbox_allow_network"].value, "sandbox_allow_network"),
+            sandbox_allowed_domains=_req_str(resolved["sandbox_allowed_domains"].value, "sandbox_allowed_domains"),
+            sandbox_docker_image=_req_str(resolved["sandbox_docker_image"].value, "sandbox_docker_image"),
+            sandbox_wsl_distro=_req_str(resolved["sandbox_wsl_distro"].value, "sandbox_wsl_distro"),
+            task_reminder_turns=_req_int(resolved["task_reminder_turns"].value, "task_reminder_turns"),
+            subagent_max_turns=_req_int(resolved["subagent_max_turns"].value, "subagent_max_turns"),
+            browser=_req_bool(resolved["browser"].value, "browser"),
+            browser_headless=_req_bool(resolved["browser_headless"].value, "browser_headless"),
+            worktrees=_req_bool(resolved["worktrees"].value, "worktrees"),
+            language=_req_str(resolved["language"].value, "language"),
+            llm_judges_enabled=_req_bool(resolved["llm_judges_enabled"].value, "llm_judges_enabled"),
+            compact_keep_recent=_req_int(resolved["compact_keep_recent"].value, "compact_keep_recent"),
+            compact_threshold=_req_float(resolved["compact_threshold"].value, "compact_threshold"),
+            compact_clear_ratio=_req_float(resolved["compact_clear_ratio"].value, "compact_clear_ratio"),
+            compaction_strategy=_req_str(resolved["compaction_strategy"].value, "compaction_strategy"),
+            compact_precompute_ratio=_req_float(
+                resolved["compact_precompute_ratio"].value, "compact_precompute_ratio",
+            ),
+            compact_swap_cap_tokens=_req_int(resolved["compact_swap_cap_tokens"].value, "compact_swap_cap_tokens"),
+            compact_shard_min_tokens=_req_int(resolved["compact_shard_min_tokens"].value, "compact_shard_min_tokens"),
+            compact_user_messages_budget=_req_int(
+                resolved["compact_user_messages_budget"].value, "compact_user_messages_budget",
+            ),
+            memory_select=_req_bool(resolved["memory_select"].value, "memory_select"),
+            memory_recall=_req_str(resolved["memory_recall"].value, "memory_recall"),
+            memory_extraction=_req_bool(resolved["memory_extraction"].value, "memory_extraction"),
+            memory_extraction_skip_external=_req_bool(
+                resolved["memory_extraction_skip_external"].value, "memory_extraction_skip_external",
+            ),
+            auto_memory=auto_memory_val,
+            repetition_guard=_req_bool(resolved["repetition_guard"].value, "repetition_guard"),
+            loop_guard_rules=_req_bool(resolved["loop_guard_rules"].value, "loop_guard_rules"),
+            loop_guard_state=_req_bool(resolved["loop_guard_state"].value, "loop_guard_state"),
+            loop_guard_llm=_req_bool(resolved["loop_guard_llm"].value, "loop_guard_llm"),
+            inline_tool_calls=_req_bool(resolved["inline_tool_calls"].value, "inline_tool_calls"),
+            edit_reindent=_req_bool(resolved["edit_reindent"].value, "edit_reindent"),
+            repetition_max_repeats=_req_int(resolved["repetition_max_repeats"].value, "repetition_max_repeats"),
+            repetition_max_chars=_req_int(resolved["repetition_max_chars"].value, "repetition_max_chars"),
+            top_p=_opt_float(resolved["top_p"].value, "top_p"),
+            top_k=_opt_int(resolved["top_k"].value, "top_k"),
+            min_p=_opt_float(resolved["min_p"].value, "min_p"),
+            presence_penalty=_opt_float(resolved["presence_penalty"].value, "presence_penalty"),
+            repetition_penalty=_opt_float(resolved["repetition_penalty"].value, "repetition_penalty"),
+            max_tokens=_opt_int(resolved["max_tokens"].value, "max_tokens"),
+            seed=_opt_int(resolved["seed"].value, "seed"),
+            extra_body=_opt_dict(resolved["extra_body"].value, "extra_body"),
+            effort=_opt_str(resolved["effort"].value, "effort"),
+            engine=_req_str(resolved["engine"].value, "engine"),
+            provider=_req_str(resolved["provider"].value, "provider"),
+            context_explicit=_context_explicit(resolved["context_tokens"]),
+            base_url_explicit=any(c.source in ENV_SOURCES for c in (
+                base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
+            base_url_from_flag=base_url.source == "flag",
+            provider_from_settings=_written_in_settings(resolved["provider"]),
+            provider_explicit=any(c.source in ENV_SOURCES for c in (
+                resolved["provider"].effective, *resolved["provider"].shadowed)),
+            endpoint_ranks={k: effective_rank(resolved[k]) for k in ("base_url", "api_key", "model")},
+            endpoint_sources={k: resolved[k].source for k in ("base_url", "api_key", "model", "provider")},
+            endpoint_fields_above_env=frozenset(
+                k for k in ("base_url", "api_key", "model")
+                if resolved[k].source == "flag" or _written_in_settings(resolved[k])
+            ),
+        )
         cfg.resolved_values = {key: resolved[key].value for key in CONFIG_SPECS}
         explicit_profile = explicit_profile_fields(resolved)
         apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile)
@@ -694,21 +823,71 @@ PROFILE_REGISTRY: dict[str, ProfileRow] = {
 }
 
 
-def profile_guards(cfg: "Config") -> dict[str, Any]:
-    return {"model_profile": cfg.model_profile, **{field: getattr(cfg, field) for field in PROFILE_REGISTRY}}
+def _get_profile_field(cfg: Config, name: str) -> bool | int:
+    if name == "repetition_guard":
+        return cfg.repetition_guard
+    if name == "loop_guard_rules":
+        return cfg.loop_guard_rules
+    if name == "loop_guard_state":
+        return cfg.loop_guard_state
+    if name == "loop_guard_llm":
+        return cfg.loop_guard_llm
+    if name == "task_reminder_turns":
+        return cfg.task_reminder_turns
+    if name == "inline_tool_calls":
+        return cfg.inline_tool_calls
+    if name == "edit_reindent":
+        return cfg.edit_reindent
+    if name == "compact_clear_tokens":
+        return cfg.compact_clear_tokens
+    if name == "compact_summary_tokens":
+        return cfg.compact_summary_tokens
+    if name == "memory_select":
+        return cfg.memory_select
+    raise KeyError(name)
 
 
-def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> None:
+def _set_profile_field(cfg: Config, name: str, value: bool | int) -> None:
+    if name == "repetition_guard":
+        cfg.repetition_guard = bool(value)
+    elif name == "loop_guard_rules":
+        cfg.loop_guard_rules = bool(value)
+    elif name == "loop_guard_state":
+        cfg.loop_guard_state = bool(value)
+    elif name == "loop_guard_llm":
+        cfg.loop_guard_llm = bool(value)
+    elif name == "task_reminder_turns":
+        cfg.task_reminder_turns = int(value)
+    elif name == "inline_tool_calls":
+        cfg.inline_tool_calls = bool(value)
+    elif name == "edit_reindent":
+        cfg.edit_reindent = bool(value)
+    elif name == "compact_clear_tokens":
+        cfg.compact_clear_tokens = int(value)
+    elif name == "compact_summary_tokens":
+        cfg.compact_summary_tokens = int(value)
+    elif name == "memory_select":
+        cfg.memory_select = bool(value)
+    else:
+        raise KeyError(name)
+
+
+def profile_guards(cfg: Config) -> dict[str, str | int | bool]:
+    out: dict[str, str | int | bool] = {"model_profile": cfg.model_profile}
+    for name in PROFILE_REGISTRY:
+        out[name] = _get_profile_field(cfg, name)
+    return out
+
+
+def apply_model_profile(cfg: Config, requested: str, explicit: set[str]) -> None:
     cfg.model_profile = resolve_model_profile(requested, cfg.base_url, cfg.api_key, cfg.model,
-                                              provider=getattr(cfg, "provider", ""))
-    for field, row in PROFILE_REGISTRY.items():
-        if field not in explicit:
-            setattr(cfg, field, row.local if cfg.model_profile == "local" else row.frontier)
+                                              provider=cfg.provider)
+    for name, row in PROFILE_REGISTRY.items():
+        if name not in explicit:
+            _set_profile_field(cfg, name, row.local if cfg.model_profile == "local" else row.frontier)
 
 
-def compaction_for(cfg: Config, context_tokens: int | None = None) -> "CompactionConfig":
-    from penna.context.compact import CompactionConfig
-
+def compaction_for(cfg: Config, context_tokens: int | None = None) -> CompactionConfig:
     window = cfg.context_tokens if context_tokens is None else context_tokens
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,
                                        clear_ratio=cfg.compact_clear_ratio,
@@ -726,7 +905,7 @@ USER_SCOPE_KEYS = ("llm_judges_enabled",)
 
 
 def config_value(cfg: Config, key: str) -> object:
-    return getattr(cfg, CONFIG_FIELD.get(key, key), None)
+    return cfg.__dict__.get(CONFIG_FIELD.get(key, key))
 
 
 # ---- 每個設定從哪些來源取值 ----------------------------------------------------------------------
@@ -772,25 +951,35 @@ def _field_default(name: str) -> object:
     raise ValueError(f"Config field {name!r} has no default or default_factory")
 
 
-def _default_of(name: str) -> Callable[[], Any]:
+def _default_of(name: str) -> Callable[[], object]:
     return lambda: _field_default(name)
 
 
-def _constant(value: object) -> Callable[[], Any]:
+def _constant(value: object) -> Callable[[], object]:
     return lambda: value
 
 
-def _by_type(sample: object) -> Callable[[str], Any]:
-    return {bool: _bool, int: _int, float: _float}.get(type(sample), _text)
+def _by_type(sample: object) -> Callable[[str], object]:
+    parsers: dict[type[object], Callable[[str], object]] = {bool: _bool, int: _int, float: _float}
+    return parsers.get(type(sample), _text)
 
 
 def _build_setting_defs() -> dict[str, SettingDef]:
     defs: dict[str, SettingDef] = {}
 
-    def add(key: str, env: str, parse: Callable[[str], Any], default: Callable[[], Any], **kw: Any) -> None:
-        defs[key] = SettingDef(key, env, parse, default, **kw)
+    def add(
+        key: str,
+        env: str,
+        parse: Callable[[str], object],
+        default: Callable[[], object],
+        *,
+        field: str = "",
+        empty_ok: bool = False,
+        local_only: bool = False,
+    ) -> None:
+        defs[key] = SettingDef(key, env, parse, default, field=field, empty_ok=empty_ok, local_only=local_only)
 
-    def _spec_parse(key: str, fallback: Callable[[str], Any]) -> Callable[[str], Any]:
+    def _spec_parse(key: str, fallback: Callable[[str], object]) -> Callable[[str], object]:
         spec = CONFIG_SPECS.get(key)
         return spec.coerce if spec is not None else fallback
 
@@ -868,7 +1057,7 @@ def _is_cloud_provider(provider: Resolved) -> bool:
     return provider.value in PROVIDER_NAMES and provider.value != LOCAL_PROVIDER
 
 
-def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[str, Any]] | None = None,
+def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[str, object]] | None = None,
                             generated: Collection[str] = ()) -> dict[str, Resolved]:
     """One `Resolved` record (value, Effective Source, Shadowed Values) per setting key. `generated` = the setting
     keys whose User Scope value is a Generated Default (`Settings.generated_settings()`)."""
@@ -876,7 +1065,7 @@ def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[s
                             generated=generated)
 
 
-def collect_sources(loaded: LoadedEnv, injected_names: Iterable[str], flags: Mapping[str, Any]) -> SourceInputs:
+def collect_sources(loaded: LoadedEnv, injected_names: Iterable[str], flags: Mapping[str, object]) -> SourceInputs:
     """The non-JSON sources of this start: `loaded` .env files, the real environment (os.environ without the names
     copied in from .env files, by this call chain or an earlier `load_env` in the process) and the CLI flags."""
     return SourceInputs.collect(SETTING_ENV_NAMES, loaded.dotenv, {*injected_names, *injected_env_names()}, flags)
@@ -909,15 +1098,20 @@ def _lookup_env_value(mapping: Mapping[str, str], names: Iterable[str], blocked:
     return ""
 
 
-def _user_env_maps(inputs: SourceInputs | None, project_env_names: Collection[str]) -> tuple[dict[str, str], dict[str, str]]:
+def _user_env_maps(
+    inputs: SourceInputs | None,
+    project_env_names: Collection[str],
+) -> tuple[dict[str, str], dict[str, str], bool]:
     blocked = {n.upper() for n in project_env_names}
     if inputs is not None:
         real = {k.upper(): v for k, v in inputs.real_env.items() if k.upper() not in blocked}
         user_env: dict[str, str] = {}
+        has_user_env = False
         for f in inputs.dotenv:
             if f.source == "user_env":
+                has_user_env = True
                 user_env.update({k.upper(): v for k, v in f.values.items()})
-        return real, user_env
+        return real, user_env, has_user_env
     injected = {n.upper() for n in injected_env_names()}
     real = {
         k.upper(): v
@@ -926,11 +1120,17 @@ def _user_env_maps(inputs: SourceInputs | None, project_env_names: Collection[st
     }
     uf = user_dotenv_file()
     user_env = {k.upper(): v for k, v in uf.values.items()} if uf is not None else {}
-    return real, user_env
+    return real, user_env, True
 
 
-def _resolve_custom_env_var(name: str, real: Mapping[str, str], user_env: Mapping[str, str],
-                            project_env_names: Collection[str]) -> str:
+def _resolve_custom_env_var(
+    name: str,
+    real: Mapping[str, str],
+    user_env: Mapping[str, str],
+    project_env_names: Collection[str],
+    *,
+    user_env_loaded: bool = False,
+) -> str:
     upper = name.strip().upper()
     if not upper or upper in {n.upper() for n in project_env_names}:
         return ""
@@ -945,11 +1145,12 @@ def _resolve_custom_env_var(name: str, real: Mapping[str, str], user_env: Mappin
         raw = env_raw(name.strip()) or env_raw(upper) or ""
         if raw.strip():
             return raw.strip()
-    uf = user_dotenv_file()
-    if uf is not None:
-        raw = uf.values.get(upper) or uf.values.get(name.strip()) or ""
-        if raw.strip():
-            return raw.strip()
+    if not user_env_loaded:
+        uf = user_dotenv_file()
+        if uf is not None:
+            raw = uf.values.get(upper) or uf.values.get(name.strip()) or ""
+            if raw.strip():
+                return raw.strip()
     return ""
 
 
@@ -977,7 +1178,7 @@ def resolve_web_search_settings(
     Project settings, local settings, and project .env files are strictly excluded.
     """
     errors: list[str] = []
-    real, user_env = _user_env_maps(inputs, project_env_names)
+    real, user_env, user_env_loaded = _user_env_maps(inputs, project_env_names)
 
     provider = (
         _lookup_env_value(real, ("PENNA_SEARCH_PROVIDER",), project_env_names).lower()
@@ -1013,7 +1214,13 @@ def resolve_web_search_settings(
     json_key = str(getattr(settings_ws, "api_key", "") or "").strip()
     json_key_env = str(getattr(settings_ws, "api_key_env", "") or "").strip()
     if not json_key and json_key_env:
-        json_key = _resolve_custom_env_var(json_key_env, real, user_env, project_env_names)
+        json_key = _resolve_custom_env_var(
+            json_key_env,
+            real,
+            user_env,
+            project_env_names,
+            user_env_loaded=user_env_loaded,
+        )
         if not json_key:
             errors.append(f"webSearch.api_key_env 指到的使用者環境變數 {json_key_env} 沒有設定")
 
@@ -1055,8 +1262,8 @@ class _FlagsArgs(Protocol):
     mode: str | None
 
 
-def flags_from_args(args: _FlagsArgs) -> dict[str, Any]:
-    flags: dict[str, Any] = {}
+def flags_from_args(args: _FlagsArgs) -> dict[str, object]:
+    flags: dict[str, object] = {}
     if args.base_url:
         flags["base_url"] = normalize_base_url(args.base_url)
     if args.model:

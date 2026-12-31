@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +90,8 @@ from penna.cli.panels.widgets import (
 from penna.cli.slider import CUSTOM_SENTINEL, slider_index
 from penna.config.defaults import int_constant
 from penna.context.config import USER_SCOPE_KEYS
+from penna.model.dialect import EngineProbe
+from penna.model.pool import ModelNodeConfig
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -97,7 +99,8 @@ if TYPE_CHECKING:
     from prompt_toolkit.filters import FilterOrBool
     from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 
-    from penna.cli.panels.model import NodeForm
+    from penna.cli.panels.model import NodeForm, ProbeConfig
+    from penna.cli.panels.settings_models import ModelsCallbacksProto
     from penna.model.capabilities import ServerCapabilities
 
 __all__ = [
@@ -129,24 +132,108 @@ __all__ = [
 @dataclass
 class ModelsCallbacks:
     snapshot: Callable[[], ModelsSnapshot]
-    on_save_node: Callable[[Any, str, str], Any]
-    on_delete_node: Callable[[str], Any]
-    on_set_route: Callable[[str, str, str], Any]
+    on_save_node: Callable[[ModelNodeConfig, str, str], object]
+    on_delete_node: Callable[[str], object]
+    on_set_route: Callable[[str, str, str], object]
     inspect_delete: Callable[[str], tuple[str, list[tuple[str, str]]]] | None = None
-    probe_node: Callable[[str, Any], Awaitable[Any]] | None = None
-    apply_probe: Callable[[str, Any, Any], None] | None = None
-    probe_config: Callable[[Any], Awaitable[Any]] | None = None
+    probe_node: Callable[[str, ModelNodeConfig], Awaitable[object]] | None = None
+    apply_probe: Callable[[str, ModelNodeConfig, EngineProbe], None] | None = None
+    probe_config: ProbeConfig | None = None
     targets: dict[str, str] = field(default_factory=dict)
     loop: asyncio.AbstractEventLoop | None = None
     default_scope: str = "user"
     model_pool: object = None
 
 
+class _ModelsCallbacksAdapter:
+    """Adapt typed ModelsCallbacks to ModelsCallbacksProto for settings_models helpers."""
+
+    def __init__(self, inner: ModelsCallbacks) -> None:
+        self._inner = inner
+
+    @property
+    def targets(self) -> dict[str, str]:
+        return self._inner.targets
+
+    @targets.setter
+    def targets(self, value: dict[str, str]) -> None:
+        self._inner.targets = value
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        return self._inner.loop
+
+    @loop.setter
+    def loop(self, value: asyncio.AbstractEventLoop | None) -> None:
+        self._inner.loop = value
+
+    @property
+    def default_scope(self) -> str:
+        return self._inner.default_scope
+
+    @default_scope.setter
+    def default_scope(self, value: str) -> None:
+        self._inner.default_scope = value
+
+    @property
+    def model_pool(self) -> object:
+        return self._inner.model_pool
+
+    @model_pool.setter
+    def model_pool(self, value: object) -> None:
+        self._inner.model_pool = value
+
+    def snapshot(self) -> ModelsSnapshot:
+        return self._inner.snapshot()
+
+    def on_save_node(self, cfg: ModelNodeConfig, scope: str, orig_name: str) -> object:
+        return self._inner.on_save_node(cfg, scope, orig_name)
+
+    def on_delete_node(self, name: str) -> object:
+        return self._inner.on_delete_node(name)
+
+    def on_set_route(self, role: str, node_name: str, scope: str) -> object:
+        return self._inner.on_set_route(role, node_name, scope)
+
+    @property
+    def inspect_delete(self) -> Callable[[str], tuple[str, list[tuple[str, str]]]] | None:
+        return self._inner.inspect_delete
+
+    @property
+    def probe_node(self) -> Callable[[str, object], object] | None:
+        fn = self._inner.probe_node
+        if fn is None:
+            return None
+
+        def _invoke(name: str, cfg: object) -> object:
+            if not isinstance(cfg, ModelNodeConfig):
+                raise TypeError(f"Expected ModelNodeConfig, got {type(cfg).__name__}")
+            return fn(name, cfg)
+
+        return _invoke
+
+    @property
+    def apply_probe(self) -> Callable[[str, object, object], None] | None:
+        fn = self._inner.apply_probe
+        if fn is None:
+            return None
+
+        def _invoke(name: str, cfg: object, info: object) -> None:
+            if isinstance(cfg, ModelNodeConfig) and isinstance(info, EngineProbe):
+                fn(name, cfg, info)
+
+        return _invoke
+
+    @property
+    def probe_config(self) -> ProbeConfig | None:
+        return self._inner.probe_config
+
+
 class SettingsPanel:
     def __init__(self, *, tab: str, views: dict[str, Callable[[int], list[Fragments]]],
-                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any, str], Any],
+                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, object, str], object],
                  constants: Callable[[], list[ConstantRow]] | None = None,
-                 on_constant: Callable[[str, str | None, str], Any] | None = None,
+                 on_constant: Callable[[str, str | None, str], object] | None = None,
                  models: ModelsCallbacks | None = None) -> None:
         from prompt_toolkit.buffer import Buffer
 
@@ -193,15 +280,18 @@ class SettingsPanel:
         self.subview = "main"
         self.form: NodeForm | None = None
         self.model_picking: tuple[str, str, int] | None = None
-        self.probes: dict[str, Any] = {}
+        self.probes: dict[str, object] = {}
         self._probe_gen: dict[str, int] = {}
-        self._probe_tasks: set[Any] = set()
+        self._probe_tasks: set[asyncio.Task[None] | Future[None]] = set()
         self.models_snap: ModelsSnapshot = ModelsSnapshot((), ())
+        self._models_adapter: ModelsCallbacksProto | None = (
+            _ModelsCallbacksAdapter(models) if models is not None else None
+        )
         if models is not None:
             self._refresh_models()
 
-    def get_models(self) -> ModelsCallbacks | None:
-        return self._models
+    def get_models(self) -> ModelsCallbacksProto | None:
+        return self._models_adapter
 
     def get_selected_node_name(self) -> str | None:
         return self._selected_node_name
@@ -251,7 +341,7 @@ class SettingsPanel:
         for task in tasks:
             try:
                 task.cancel()
-            except Exception:  # noqa: BLE001 - ignore cancel failures on closing loop
+            except (RuntimeError, asyncio.InvalidStateError):
                 logger.debug("probe task cancel failed", exc_info=True)
 
     def _close(self) -> None:
@@ -688,7 +778,7 @@ class SettingsPanel:
         self._probe_tasks.add(handle)
         handle.add_done_callback(self._probe_tasks.discard)
 
-    async def _run_probes_concurrent(self, items: list[tuple[str, Any, int, tuple[object, ...]]]) -> None:
+    async def _run_probes_concurrent(self, items: list[tuple[str, object, int, tuple[object, ...]]]) -> None:
         if self._models is None or self._models.probe_node is None:
             raise RuntimeError("probe_node is not configured")
         probe_fn = self._models.probe_node
@@ -696,22 +786,30 @@ class SettingsPanel:
         sem = asyncio.Semaphore(fanout)
 
         async def _probe_one(name: str, cfg: object, gen: int, fp: tuple[object, ...]) -> None:
-            try:
-                async with sem:
-                    result: object = await probe_fn(name, cfg)
-            except asyncio.CancelledError:
-                if self._probe_gen.get(name) == gen and self.probes.get(name) is PROBING:
-                    self.probes.pop(name, None)
-                raise
-            except Exception as exc:  # noqa: BLE001
-                result = exc
+            if not isinstance(cfg, ModelNodeConfig):
+                result: object = TypeError(f"Expected ModelNodeConfig for {name}")
+            else:
+                try:
+                    async with sem:
+                        result = await probe_fn(name, cfg)
+                except asyncio.CancelledError:
+                    if self._probe_gen.get(name) == gen and self.probes.get(name) is PROBING:
+                        self.probes.pop(name, None)
+                    raise
+                except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
+                    result = exc
             if self.closed or self._probe_gen.get(name) != gen:
                 return
             cur = self._node_row(name)
             if cur is None or config_fingerprint(cur.config) != fp:
                 return
             self.probes[name] = result
-            if not isinstance(result, Exception) and self._models is not None and self._models.apply_probe is not None:
+            if (
+                isinstance(cfg, ModelNodeConfig)
+                and isinstance(result, EngineProbe)
+                and self._models is not None
+                and self._models.apply_probe is not None
+            ):
                 self._models.apply_probe(name, cfg, result)
                 self._refresh_models()
             self.redraw()
@@ -849,12 +947,17 @@ class SettingsPanel:
             self._cache.clear()
         return ok
 
+    def _evict_stale_cache(self, keep_width: int) -> None:
+        if any(cached_w != keep_width for _, cached_w in self._cache):
+            self._cache = {k: v for k, v in self._cache.items() if k[1] == keep_width}
+
     def view_lines(self, tab: str, width: int) -> list[Fragments]:
         key = (tab, width)
         if key not in self._cache:
+            self._evict_stale_cache(width)
             try:
                 self._cache[key] = self._views[tab](width)
-            except Exception as err:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError) as err:
                 self._cache[key] = [[(ERROR, f"無法顯示這個分頁：{err}")]]
         return self._cache[key]
 
@@ -868,6 +971,8 @@ class SettingsPanel:
         if self.tab == "Models" and self.subview == "form" and self.form is not None:
             return self.form.render(width, height)
         width, height = max(30, width), max(8, height)
+        if width != self._last_width:
+            self._evict_stale_cache(width - 1)
         self._last_width = width
         toast: Fragments | None = [self.message] if self.message is not None else None
         toast_h = 1 if toast is not None else 0
@@ -1008,13 +1113,23 @@ _EDIT_SWALLOWED: tuple[str, ...] = (
 )
 
 
+@runtime_checkable
+class _BindablePanelProto(Protocol):
+    @property
+    def editing(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
+    def handle(self, key: str) -> None: ...
+    def insert(self, text: str, *, pasted: bool = False) -> None: ...
+
+
 def add_panel_bindings(
     kb: KeyBindings,
-    get_panel: Callable[[], Any],
-    on_closed: Callable[[Any], None],
+    get_panel: Callable[[], object],
+    on_closed: Callable[[KeyPressEvent], None],
     *,
     filter: FilterOrBool = True,
-    on_edit_change: Callable[[Any, bool], None] | None = None,
+    on_edit_change: Callable[[KeyPressEvent, bool], None] | None = None,
 ) -> None:
     """Bind strict ADR 0007 6-key D-pad navigation (plus edit-mode Buffer keys) for modal panels.
 
@@ -1026,7 +1141,7 @@ def add_panel_bindings(
 
     def is_editing() -> bool:
         panel = get_panel()
-        return panel is not None and panel.editing
+        return isinstance(panel, _BindablePanelProto) and panel.editing
 
     base = to_filter(filter)
     nav = base & ~Condition(is_editing)
@@ -1034,7 +1149,7 @@ def add_panel_bindings(
 
     def feed(event: KeyPressEvent, key: str | None = None, text: str = "", pasted: bool = False) -> None:
         panel = get_panel()
-        if panel is None:
+        if not isinstance(panel, _BindablePanelProto):
             return
         was_editing = panel.editing
         if key is not None:
@@ -1051,7 +1166,7 @@ def add_panel_bindings(
     for pt_key in _NAV_SWALLOWED:
         kb.add(pt_key, filter=nav)(lambda event: None)
 
-    @kb.add(Keys.Any, filter=nav)
+    @kb.add("<any>", filter=nav)
     def _nav_char_swallow(event: KeyPressEvent) -> None:
         return
 

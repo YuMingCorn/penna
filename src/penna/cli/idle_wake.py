@@ -7,7 +7,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-MAX_AUTO_WAKES = 5       # turns started by notices alone, in a row, before the REPL waits for the user again
+from penna.task.runner import NoticePriority
+
+MAX_AUTO_WAKES = 5       # turns started by P3 notices alone, in a row, before the REPL waits for the user again
 POLL_S = 0.25
 _LineT = TypeVar("_LineT")
 
@@ -16,21 +18,35 @@ _LineT = TypeVar("_LineT")
 class IdleWake:
     """While the REPL waits for input, notices for the lead agent (background jobs, monitors, background subagents)
     start a turn by themselves. The turn's user message is only those notices. The wake waits while the user has
-    typed text, and stops after MAX_AUTO_WAKES in a row so a monitor and the model cannot feed each other forever."""
+    typed text, and stops after MAX_AUTO_WAKES consecutive P3 wakes so a monitor and the model cannot feed each other
+    forever. P2 SubagentQuestion / escalation wakes bypass the P3 auto-wake cap."""
     has_notices: Callable[[], bool]
     has_draft: Callable[[], bool]
     notify: Callable[[str], None]
     is_blocked: Callable[[], bool] | None = None
+    notice_priority: Callable[[], NoticePriority | None] | None = None
     limit: int = MAX_AUTO_WAKES
     poll_s: float = POLL_S
     streak: int = 0
     capped: bool = False
 
+    def _current_priority(self) -> NoticePriority | None:
+        if self.notice_priority is not None:
+            prio = self.notice_priority()
+            if prio is not None:
+                return prio
+        if self.has_notices():
+            return NoticePriority.P3_COMPLETION
+        return None
+
     def ready(self) -> bool:
-        if not self.has_notices() or self.has_draft():
+        prio = self._current_priority()
+        if prio is None or self.has_draft():
             return False
         if self.is_blocked is not None and self.is_blocked():
             return False
+        if prio <= NoticePriority.P2_QUESTION:
+            return True
         if self.streak >= self.limit:
             if not self.capped:   # tell the user once; they keep the notices until they type something
                 self.capped = True
@@ -39,7 +55,7 @@ class IdleWake:
         return True
 
     async def next_line(self, next_prompt: Callable[[], Awaitable[_LineT]]) -> _LineT | None:
-        """The user's next line, or None when notices woke the REPL first (counted in `streak`). Input that is
+        """The user's next line, or None when notices woke the REPL first (P3 wakes count in `streak`). Input that is
         already queued wins over a wake."""
         task = asyncio.ensure_future(next_prompt())
         try:
@@ -48,10 +64,12 @@ class IdleWake:
                 if task.done():
                     break
                 if self.ready():
+                    prio = self._current_priority()
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
                     if task.cancelled():
-                        self.streak += 1
+                        if prio is None or prio > NoticePriority.P2_QUESTION:
+                            self.streak += 1
                         return None
                     break                  # a line arrived while cancelling: it wins
         finally:

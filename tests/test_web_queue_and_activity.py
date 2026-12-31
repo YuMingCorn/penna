@@ -160,32 +160,64 @@ def test_web_turn_queue_fifo_autodrain_and_stop_clears(
             assert del_r.status_code == 200
             assert [q["id"] for q in del_r.json()["queuedTurns"]] == [q2_id]
 
-            # Release gate -> turn-one completes -> turn-two auto-drains and completes.
+            # Release gate -> turn-one completes step -> plain-text turn-two steers mid-turn.
             assert managed.active_task is not None
             managed.active_task.get_loop().call_soon_threadsafe(gate.set)
 
             deadline = time.time() + 8.0
             while len(fake.seen_prompts) < 2 or managed.running:
-                assert time.time() < deadline, f"expected auto-drain of turn-two; seen={fake.seen_prompts}"
+                assert time.time() < deadline, f"expected mid-turn steer of turn-two; seen={fake.seen_prompts}"
                 time.sleep(0.02)
 
             assert fake.seen_prompts[0].endswith("turn-one")
-            assert fake.seen_prompts[1].endswith("turn-two")
+            assert fake.seen_prompts[1] == "<user-steering>\nturn-two\n</user-steering>"
             assert client.get(f"/api/projects/{pid}/sessions/{sid}/queue").json()["queuedTurns"] == []
 
-            # Verify WS saw queue_updated.
-            seen_queue_events = False
-            for _ in range(40):
+            # Verify WS saw both queue_updated and steering_injected.
+            seen_ws_types: set[str] = set()
+            for _ in range(60):
                 try:
                     msg = ws.receive_json()
                 except Exception:
                     break
-                if msg.get("type") == "queue_updated":
-                    seen_queue_events = True
+                mtype = str(msg.get("type") or "")
+                seen_ws_types.add(mtype)
+                if {"queue_updated", "steering_injected"} <= seen_ws_types:
                     break
-            assert seen_queue_events
+            assert "queue_updated" in seen_ws_types
+            assert "steering_injected" in seen_ws_types
 
-        # Explicit stop clears queued turns and does NOT auto-launch them.
+        # Attachment-bearing follow-up (workspacePaths) stays queued until turn-end, then auto-drains FIFO.
+        gate_att = asyncio.Event()
+        fake_att = _GateModel(gate=gate_att)
+        managed.agent.scope.model = fake_att
+        ra1 = client.post(
+            f"/api/projects/{pid}/sessions/{sid}/messages",
+            json={"text": "att-turn-one", "optimisticId": "opt-a1"},
+        )
+        assert ra1.status_code == 202
+        deadline = time.time() + 5.0
+        while not (managed.running and fake_att.calls >= 1):
+            assert time.time() < deadline
+            time.sleep(0.02)
+        ra2 = client.post(
+            f"/api/projects/{pid}/sessions/{sid}/messages",
+            json={"text": "att-followup", "optimisticId": "opt-a2", "workspacePaths": ["README.md"]},
+        )
+        assert ra2.status_code == 202
+        assert ra2.json()["status"] == "queued"
+        assert managed.active_task is not None
+        managed.active_task.get_loop().call_soon_threadsafe(gate_att.set)
+        deadline = time.time() + 8.0
+        while len(fake_att.seen_prompts) < 2 or managed.running:
+            assert time.time() < deadline, f"expected FIFO follow-up auto-drain; seen={fake_att.seen_prompts}"
+            time.sleep(0.02)
+        assert fake_att.seen_prompts[0].endswith("att-turn-one")
+        assert "<user-steering>" not in fake_att.seen_prompts[1]
+        assert "att-followup" in fake_att.seen_prompts[1]
+        assert client.get(f"/api/projects/{pid}/sessions/{sid}/queue").json()["queuedTurns"] == []
+
+        # Explicit stop clears queued turns, returns cancelledTurns, and does NOT auto-launch them.
         gate2 = asyncio.Event()
         fake2 = _GateModel(gate=gate2)
         managed.agent.scope.model = fake2
@@ -207,7 +239,9 @@ def test_web_turn_queue_fifo_autodrain_and_stop_clears(
 
         stop_res = client.post(f"/api/projects/{pid}/sessions/{sid}/stop")
         assert stop_res.status_code == 200
-        assert stop_res.json()["stopped"] is True
+        stop_body = stop_res.json()
+        assert stop_body["stopped"] is True
+        assert [t["prompt"] for t in stop_body["cancelledTurns"]] == ["never-run"]
         deadline = time.time() + 5.0
         while managed.running:
             assert time.time() < deadline
