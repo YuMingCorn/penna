@@ -61,17 +61,29 @@ Before tagging `1.0.0`, Penna must satisfy three criteria:
 2. CLI flags, JSON output contracts (`-p --output-format json|stream-json`), and `penna acp` have documented deprecation windows.
 3. Configuration schemas (`~/.penna/settings.json`, `.penna/settings.json`, `.penna/settings.local.json`) migrate forward without silent data loss.
 
+## Release cadence & regression discipline
+
+- **Pre-release stabilization**: Before each minor release (for example `v0.16.0`), cut a short `-rc` window (for example `v0.16.0-rc.1` -> `v0.16.0`) under a bugfix-only freeze.
+- **48-hour fix-or-revert SLA**: Any regression introduced on `master` must be fixed or reverted within 48 hours.
+- **Regression fix trailer**: Commits that fix a regression must include a `Fixes: <12-char-sha> ("<subject>")` trailer referencing the offending commit.
+- **Patch releases**: Patch releases (`v0.15.x`) are bugfix-only.
+- **Non-core feature freeze**: During core stabilization cycles, keep non-core surfaces (such as Web Studio, SSH Remote, and Plugin Marketplace) in bugfix-only freeze and pause new features there.
+
 ## Release checklist
 
 1. Confirm `master` is green in CI and locally with `uv run python scripts/verify.py --tier full`.
 2. Move release notes from `## [Unreleased]` to a dated `## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md`, and update comparison links at the bottom of the file.
 3. Update `__version__` in `src/penna/__init__.py` to `X.Y.Z`.
 4. Commit both files together on `master` (for example `chore(release): bump version to X.Y.Z`).
-5. Create and push an annotated tag:
+5. Push `master`, wait for `.github/workflows/ci.yml` to pass on that exact commit SHA (for an `assets/**`-only commit where push CI does not run, trigger `workflow_dispatch` on `master`), then tag and push the tag:
 
 ```bash
+git push origin master
+# Wait until .github/workflows/ci.yml passes on the pushed master commit SHA.
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
-git push origin master --tags
+git push origin vX.Y.Z
 ```
+
+Both stable tags and `-rc` tags require `origin/master` ancestry and a passing `ci.yml` run for the tagged commit SHA. Stable tags fail fast without a non-empty matching `CHANGELOG.md` entry.
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and standalone executables and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).

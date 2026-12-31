@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ PENNA_SPEC = ROOT / "packaging" / "penna.spec"
 PENNA_ENTRY = ROOT / "packaging" / "penna_entry.py"
 PYPROJECT = ROOT / "pyproject.toml"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+PRE_COMMIT_HOOK = ROOT / ".githooks" / "pre-commit"
 
 
 def _find_powershell() -> str | None:
@@ -543,5 +545,80 @@ def test_packaging_spec_and_release_workflow_invariants() -> None:
         "sha256sum * > SHA256SUMS.txt",
         "generate_release_notes: true",
         "prerelease: ${{ steps.tag_meta.outputs.prerelease }}",
+        "actions: read",
+        "actions/workflows/ci.yml/runs",
+        "needs: [dist]",
+        "uv python install 3.13",
+        "--python 3.13",
+        "name: release-notes",
     ):
         assert expected in workflow, f"Missing release check: {expected}"
+
+    assert "--python 3.12" not in workflow
+    assert "if: \"!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.')\"" in workflow
+
+    # Verify release-notes artifact is isolated outside release/ before SHA256SUMS.txt.
+    release_job = workflow.split("\n  release:\n", maxsplit=1)[1]
+    checksum_idx = release_job.index("sha256sum * > SHA256SUMS.txt")
+    before_checksums = release_job[:checksum_idx]
+    dl_notes_match = re.search(
+        r"name:\s*release-notes\s*\n\s*path:\s*(\S+)",
+        before_checksums,
+    )
+    assert dl_notes_match is not None, "release-notes artifact download not found"
+    assert dl_notes_match.group(1) != "release", "release-notes must not be downloaded into release/"
+    assert "merge-multiple: true\n" in before_checksums
+    assert "pattern: penna-*" in before_checksums
+
+
+def test_release_changelog_regex_paired_brackets() -> None:
+    workflow = RELEASE_YML.read_text(encoding="utf-8")
+    raw_match = re.search(r'pattern\s*=\s*re\.compile\(rf"([^"]+)"', workflow)
+    assert raw_match is not None, "Could not extract changelog heading regex from release.yml"
+    template = raw_match.group(1)
+
+    def _compile(cand: str) -> re.Pattern[str]:
+        return re.compile(template.replace("{re.escape(cand)}", re.escape(cand)), re.MULTILINE)
+
+    stable = _compile("0.15.0")
+    for heading in (
+        "## [0.15.0] - 2026-12-31",
+        "## [v0.15.0] - 2026-12-31",
+        "## 0.15.0 - 2026-12-31",
+    ):
+        assert stable.search(heading) is not None, f"Expected match for {heading!r}"
+
+    for heading in (
+        "## [0.15.0-rc.1] - 2026-12-30",
+        "## 0.15.0-rc.1 - 2026-12-30",
+        "## [0.15.0 - 2026-12-31",
+        "## 0.15.0] - 2026-12-31",
+        "## [0.15.01] - 2026-12-31",
+    ):
+        assert stable.search(heading) is None, f"Unexpected match for {heading!r}"
+
+    rc = _compile("0.16.0-rc.1")
+    assert rc.search("## [0.16.0-rc.1] - 2026-12-31") is not None
+
+    hook_text = PRE_COMMIT_HOOK.read_text(encoding="utf-8")
+    hook_match = re.search(r'grep -Eq "([^"]+)" CHANGELOG\.md', hook_text)
+    assert hook_match is not None, "Could not extract changelog heading regex from .githooks/pre-commit"
+    hook_template = hook_match.group(1)
+    # Translate POSIX ERE character class for Python re matching.
+    hook_pattern = re.compile(
+        hook_template.replace("${escaped_ver}", re.escape("0.15.0")).replace("[[:space:]]", r"\s")
+    )
+    for heading in (
+        "## [0.15.0] - 2026-12-31",
+        "## [v0.15.0] - 2026-12-31",
+        "## 0.15.0 - 2026-12-31",
+    ):
+        assert hook_pattern.search(heading) is not None, f"Expected hook match for {heading!r}"
+    for heading in (
+        "## [0.15.0-rc.1] - 2026-12-30",
+        "## 0.15.0-rc.1 - 2026-12-30",
+        "## [0.15.0 - 2026-12-31",
+        "## 0.15.0] - 2026-12-31",
+        "## [0.15.01] - 2026-12-31",
+    ):
+        assert hook_pattern.search(heading) is None, f"Unexpected hook match for {heading!r}"
