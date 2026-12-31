@@ -6,19 +6,19 @@ share one constrained-input contract without duplicating step or clamp logic.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
 
 CUSTOM_SENTINEL = "__custom__"
+SliderStop = int | float | str | None
 
 
 @dataclass(frozen=True)
 class SliderSpec:
     """Ordered discrete stops for a Stepped Slider or Stepper control."""
 
-    stops: tuple[Any, ...]
+    stops: tuple[SliderStop, ...]
     labels: tuple[str, ...]
     allow_custom: bool = False
     show_bar: bool = True
@@ -61,7 +61,7 @@ def numeric_slider(
     if d_step <= 0 or d_max < d_min:
         raise ValueError("Invalid numeric_slider bounds")
     is_int = isinstance(min_value, int) and isinstance(max_value, int) and isinstance(step, int)
-    stops: list[Any] = []
+    stops: list[SliderStop] = []
     labels: list[str] = []
     if include_auto:
         stops.append(None)
@@ -90,7 +90,7 @@ def numeric_slider(
 
 
 def preset_slider(
-    items: tuple[tuple[Any, str], ...],
+    items: Sequence[tuple[SliderStop, str]],
     *,
     allow_custom: bool = False,
     show_bar: bool = True,
@@ -182,7 +182,7 @@ def slider_value_label(
     spec: SliderSpec,
     current: object,
     *,
-    format_custom: Callable[[Any], str] | None = None,
+    format_custom: Callable[..., str] | None = None,
 ) -> str:
     """Format a collapsed display label for `current` under `spec`."""
     for stop, label in zip(spec.stops, spec.labels):

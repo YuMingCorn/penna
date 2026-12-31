@@ -12,7 +12,6 @@ import re
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 from penna.config.defaults import int_constant
 from penna.context.memory.store import (
@@ -153,7 +152,7 @@ def _existing_eol(p: Path) -> str:
     return _eol_of(head.decode("utf-8", errors="replace"))
 
 
-def _delete_memory(args: dict[str, Any], ctx: ToolContext) -> str:
+def _delete_memory(args: Mapping[str, object], ctx: ToolContext) -> str:
     raw = str(args.get("file_path") or "").strip()
     if not raw:
         return "Error: file_path is required"
@@ -211,10 +210,11 @@ def _unread_memory_overwrite_error(raw_path: str) -> str:
     )
 
 
-def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
+def write_file(args: Mapping[str, object], ctx: ToolContext) -> str:
     if args.get("delete"):
         return _delete_memory(args, ctx)
-    if "content" not in args or args.get("content") is None:
+    raw_content = args.get("content")
+    if "content" not in args or raw_content is None:
         return "Error: content is required unless delete=true"
     raw_path = str(args["file_path"])
     if bad := validate_path_input(raw_path):
@@ -223,7 +223,7 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         p = resolve_path(ctx.workdir, raw_path)
     except (OSError, ValueError) as e:
         return f"Error: {e}"
-    content = args["content"]
+    content = raw_content if isinstance(raw_content, str) else str(raw_content)
     if refusal := _refuse_document(p):
         return refusal
     resolved = p.resolve()
@@ -552,7 +552,7 @@ def _bounded_preview_diff(before: str, after: str, label: str, limit: int) -> tu
 
 def preview_file_change(
     tool_name: str,
-    args: dict[str, Any],
+    args: Mapping[str, object],
     workdir: Path,
     *,
     max_lines: int | None = None,
@@ -611,7 +611,7 @@ def preview_file_change(
     return "\n".join(shown), omitted
 
 
-def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) -> str:
+def edit_file(args: Mapping[str, object], ctx: ToolContext, *, reindent: bool = True) -> str:
     path_s = str(args["file_path"])
     if bad := validate_path_input(path_s):
         return f"Error: {bad}"
@@ -621,7 +621,10 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
         p = resolve_path(ctx.workdir, path_s)
     except (OSError, ValueError) as e:
         return f"Error: {e}"
-    old, new = args.get("old_string", ""), args.get("new_string", "")
+    raw_old = args.get("old_string", "")
+    raw_new = args.get("new_string", "")
+    old = raw_old if isinstance(raw_old, str) else ("" if raw_old is None else str(raw_old))
+    new = raw_new if isinstance(raw_new, str) else ("" if raw_new is None else str(raw_new))
     replace_all = bool(args.get("replace_all"))
     if refusal := _refuse_document(p):
         return refusal

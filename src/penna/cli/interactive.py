@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import threading
 import time
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, runtime_checkable
 
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.text import Text
 
-from penna.cli.banner import print_welcome
 from penna.cli.commands import (
     App,
     all_slash_commands,
@@ -26,33 +23,40 @@ from penna.cli.commands import (
     refresh_project_async,
 )
 from penna.cli.history import mask_command_secrets
-from penna.cli.idle_wake import IdleWake
+from penna.cli.inbox_wiring import (
+    build_idle_wake,
+    cancel_tree_and_dequeue,
+    restore_recovered_inbox,
+)
 from penna.cli.lifecycle import live_background_count
 from penna.cli.panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
 from penna.cli.panels.agent import DONE_FADE_S, FooterHysteresis
 from penna.cli.render import (
     JsonOutput,
-    diagnostic_warning,
     safe,
-    section,
     status_line,
     task_status_bits,
 )
 from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
-from penna.cli.spinner import spinner_spec_from_config
+from penna.cli.startup_ui import (
+    build_session_renderer,
+    make_plan_exit_approver,
+    prepare_startup_memory,
+    print_startup_banner,
+    start_mcp_and_notices,
+)
 from penna.cli.task_list import all_tasks_completed, task_list_lines
 from penna.cli.theme import current_theme
-from penna.cli.tui_state import Choice
 from penna.cli.views import (
     background_summary_label,
     cached_pending_artifacts,
     context_estimate,
     effective_window,
     project_shell_rows,
-    window_fact,
 )
 from penna.context.session import inspect_controller, session_turn_lock
 from penna.model.pool import NoModelConfiguredError
+from penna.runtime.core.executor import PermissionResult
 from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
     FAILED,
@@ -60,15 +64,8 @@ from penna.runtime.subagent.registry import (
     QUEUED,
     RUNNING,
 )
-from penna.tools.plan_mode import (
-    PlanExitAction,
-    PlanExitDecision,
-    PlanExitRequest,
-    write_plan_artifact,
-)
 from penna.utils import events as ev
 from penna.utils.redact import redact
-from penna.utils.shell import current_shell
 
 if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState
@@ -92,17 +89,20 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-
-class _StartupNoticesProto(Protocol):
-    def flush(self) -> object: ...
-
 NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個模型節點後再開始對話。"
 _LOG_TAIL_LIMIT = 65_536
 
 
+@runtime_checkable
+class _AsyncClosable(Protocol):
+    def aclose(self) -> Awaitable[object]: ...
+
+
 def warn_trace_failure(session: Session | None, console: Console) -> None:
     trace = getattr(session, "trace", None)
-    failed = trace.take_failure() if trace is not None else ""
+    if trace is None:
+        return
+    failed = trace.take_failure()
     if failed:
         console.print(
             Text(
@@ -117,10 +117,12 @@ def emit_no_model_hint(renderer: Renderer | JsonOutput) -> None:
     console = getattr(renderer, "console", None)
     if console is not None:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
-    elif callable(getattr(renderer, "emit_error", None)):
-        renderer.emit_error(NO_MODEL_HINT)
     else:
-        renderer.handle(ev.Error(message=NO_MODEL_HINT))
+        emit_error = getattr(renderer, "emit_error", None)
+        if callable(emit_error):
+            emit_error(NO_MODEL_HINT)
+        else:
+            renderer.handle(ev.Error(message=NO_MODEL_HINT))
 
 
 async def run_once(
@@ -131,6 +133,7 @@ async def run_once(
     *,
     output_schema: OutputSchema | None = None,
     attachments: Sequence[UserAttachment] = (),
+    on_commit: Callable[[], None] | None = None,
 ) -> ev.Done | None:
     from penna.runtime.core.loop import query
 
@@ -138,6 +141,7 @@ async def run_once(
         emit_no_model_hint(renderer)
         return None
     done = None
+    committed = False
     renderer.begin_request()
     gen = query(
         prompt,
@@ -148,14 +152,23 @@ async def run_once(
     )
     try:
         async for e in gen:
+            if not committed:
+                committed = True
+                if on_commit is not None:
+                    on_commit()
             renderer.handle(e)
             if isinstance(e, ev.Done):
                 done = e
+        if not committed:
+            committed = True
+            if on_commit is not None:
+                on_commit()
     except NoModelConfiguredError:
         emit_no_model_hint(renderer)
         return None
     finally:
-        await gen.aclose()
+        if isinstance(gen, _AsyncClosable):
+            await gen.aclose()
         renderer.end_stream()
         renderer.end_request()
     return done
@@ -230,7 +243,7 @@ class TaskCacheController:
             self._refresh_inflight = True
             self._loop.create_task(self._refresh_bg())
 
-    def get(self) -> list[Any] | None:
+    def get(self) -> list[Task] | None:
         store = self._store()
         if store is None:
             return None
@@ -305,7 +318,7 @@ def shell_row_to_activity_item(row: AgentRow, job: Job | None) -> ActivityItem:
     )
 
 
-def build_activity_items(rows: list[Any], raw_jobs: dict[str, Any]) -> list[ActivityItem]:
+def build_activity_items(rows: Sequence[AgentRow], raw_jobs: Mapping[str, Job]) -> list[ActivityItem]:
     items: list[ActivityItem] = []
     for row in rows:
         if row.name == MAIN or row.kind == MAIN:
@@ -321,7 +334,7 @@ def compute_activity_digest(
     rows: list[AgentRow],
     running_shells: int,
     held_rows: object,
-) -> tuple[Any, ...]:
+) -> tuple[object, ...]:
     non_main = [r for r in rows if r.name != MAIN]
     running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
     queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
@@ -452,11 +465,11 @@ def _unified_rows(
     app: App,
     dismissed_shells: set[str],
     shell_mono_times: dict[str, tuple[float, float | None]],
-    project_shell_rows_fn: Callable[..., list[Any]],
+    project_shell_rows_fn: Callable[..., list[AgentRow]],
     now: float | None = None,
     *,
     pause_eviction: bool = False,
-) -> list[Any]:
+) -> list[AgentRow]:
     ts = time.monotonic() if now is None else now
     registry = app.agent.services.agent_registry
     lead_m = app.agent.lead_model
@@ -516,7 +529,7 @@ async def setup_interactive_ui(
     loop: asyncio.AbstractEventLoop,
     unsub_ui_listeners: list[Callable[[], None]],
     *,
-    project_shell_rows_fn: Callable[..., list[Any]] | None = None,
+    project_shell_rows_fn: Callable[..., list[AgentRow]] | None = None,
 ) -> tuple[Callable[[], None], Callable[[], None], Callable[[], None]]:
     # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
     try:
@@ -541,12 +554,12 @@ async def setup_interactive_ui(
     shell_rows_fn = project_shell_rows_fn if project_shell_rows_fn is not None else project_shell_rows
     row_cache_ttl_s = 0.25
     rows_version = [0]
-    rows_cache: dict[bool, tuple[int, float, list[object]]] = {}
+    rows_cache: dict[bool, tuple[int, float, list[AgentRow]]] = {}
 
     def _invalidate_rows() -> None:
         rows_version[0] += 1
 
-    def _rows(now: float | None = None, *, pause_eviction: bool = False) -> list[Any]:
+    def _rows(now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
         ts = time.monotonic() if now is None else now
         cached = rows_cache.get(pause_eviction)
         if cached is not None and cached[0] == rows_version[0] and 0.0 <= ts - cached[1] < row_cache_ttl_s:
@@ -570,9 +583,9 @@ async def setup_interactive_ui(
         now = time.monotonic()
         return footer_hysteresis.render(_rows(now, pause_eviction=pause_fade), width, now=now, selected=selected, pause_fade=pause_fade)
 
-    def _footer_selectable(selected: str | None, pause_fade: bool) -> list[Any]:
+    def _footer_selectable(selected: str | None, pause_fade: bool) -> list[object]:
         now = time.monotonic()
-        return footer_hysteresis.selectable_rows(_rows(now, pause_eviction=pause_fade), now, selected=selected, pause_fade=pause_fade)
+        return list(footer_hysteresis.selectable_rows(_rows(now, pause_eviction=pause_fade), now, selected=selected, pause_fade=pause_fade))
 
     def _footer_next_expiry() -> float | None:
         if screen is None:
@@ -596,7 +609,7 @@ async def setup_interactive_ui(
         *,
         single_item: bool = False,
     ) -> ActivityPanel:
-        subview = "detail" if (single_item or initial_subview == "detail") else "list"
+        subview: Literal["list", "detail"] = "detail" if (single_item or initial_subview == "detail") else "list"
         pool = getattr(app.agent.services, "model_pool", None)
         slot_fn = getattr(pool, "slot_summary", None)
         return ActivityPanel(
@@ -651,7 +664,7 @@ async def setup_interactive_ui(
     return attach_ui_callbacks, task_cache.invalidate, task_cache.mark_turn_boundary
 
 
-def task_was_interrupted(task: asyncio.Task[Any]) -> bool:
+def task_was_interrupted(task: asyncio.Task[_T]) -> bool:
     if task.cancelled():
         return True
     if task.done() and task.exception() is None:
@@ -660,21 +673,8 @@ def task_was_interrupted(task: asyncio.Task[Any]) -> bool:
     return False
 
 
-def handle_interrupt_dequeue(router: InputRouter, screen: FullScreen | None) -> None:
-    drain = getattr(router, "drain_pending_on_interrupt", None)
-    drained = drain() if callable(drain) else []
-    if not drained:
-        return
-    if screen is not None:
-        screen.restore_draft_or_notice(drained)
-        return
-    restore = getattr(router, "restore_draft_or_notice", None)
-    if callable(restore):
-        restore(drained)
-
-
 async def run_interruptible_work(
-    work: Coroutine[Any, Any, _T],
+    work: Coroutine[object, None, _T],
     *,
     interrupter: RequestInterrupter,
     router: InputRouter,
@@ -722,8 +722,9 @@ async def run_prompt_turn(
     screen: FullScreen | None,
     interrupter: RequestInterrupter,
     can_use_tool: CanUseTool | None,
-    probe_task: asyncio.Task[Any] | None = None,
+    probe_task: asyncio.Task[None] | None = None,
     attachments: Sequence[UserAttachment] = (),
+    on_turn_commit: Callable[[], None] | None = None,
 ) -> bool:
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
@@ -771,23 +772,37 @@ async def run_prompt_turn(
                             soft_wrap=True,
                         )
                         return None
-                res = await run_once(text, agent, renderer, can_use_tool, attachments=attachments)
+                res = await run_once(
+                    text,
+                    agent,
+                    renderer,
+                    can_use_tool,
+                    attachments=attachments,
+                    on_commit=on_turn_commit,
+                )
                 flush_fn = getattr(session, "flush", None)
                 if callable(flush_fn):
                     flush_fn()
                 return res
-        return await run_once(text, agent, renderer, can_use_tool, attachments=attachments)
+        return await run_once(
+            text,
+            agent,
+            renderer,
+            can_use_tool,
+            attachments=attachments,
+            on_commit=on_turn_commit,
+        )
 
     task = await run_interruptible_work(_turn(), interrupter=interrupter, router=router, screen=screen)
     interrupted = task.cancelled()
     if interrupted:
         console.print(Text("· 已中斷", style="dim"))
-        handle_interrupt_dequeue(router, screen)
+        await cancel_tree_and_dequeue(agent, router, screen)
     else:
         done = task.result()
         if done is not None and isinstance(done.terminal, ev.TerminalInterrupted):
             interrupted = True
-            handle_interrupt_dequeue(router, screen)
+            await cancel_tree_and_dequeue(agent, router, screen)
     warn_trace_failure(agent.scope.session, console)
     if await refresh_project_async(app):
         console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
@@ -805,7 +820,7 @@ async def run_slash_command(
     screen: FullScreen | None,
     interrupter: RequestInterrupter,
     can_use_tool: CanUseTool | None,
-    probe_task: asyncio.Task[Any] | None = None,
+    probe_task: asyncio.Task[None] | None = None,
 ) -> tuple[bool, bool]:
     head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
     rest = text.strip().split(None, 1)[1].strip() if len(text.strip().split(None, 1)) > 1 else ""
@@ -824,7 +839,7 @@ async def run_slash_command(
         renderer.end_stream()  # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
         renderer.end_request()
         console.print(Text("· 已中斷", style="dim"))
-        handle_interrupt_dequeue(router, screen)
+        await cancel_tree_and_dequeue(agent, router, screen)
         warn_trace_failure(agent.scope.session, console)
         return False, True
     res = task.result()
@@ -874,7 +889,7 @@ async def run_shell_escape_command(
         renderer.end_stream()
         renderer.end_request()
         console.print(Text("· 已中斷", style="dim"))
-        handle_interrupt_dequeue(router, screen)
+        await cancel_tree_and_dequeue(agent, router, screen)
     else:
         task.result()
     warn_trace_failure(agent.scope.session, console)
@@ -895,11 +910,26 @@ def expand_line_skills(line: str, *, console: Console, agent: Agent) -> str:
 
 
 def next_held_provider(router: InputRouter) -> Callable[[], QueueItem | None]:
-    take_next_held = getattr(router, "take_next_held", None)
-    if callable(take_next_held):
-        return take_next_held
+    if hasattr(router, "take_next_held") and callable(router.take_next_held):
+        return router.take_next_held
     held_iter = iter(router.take_held())
     return lambda: next(held_iter, None)
+
+
+def _next_held_with_seq_provider(router: InputRouter) -> Callable[[], tuple[QueueItem, int | None] | None]:
+    take_with_seq = getattr(router, "take_next_held_with_seq", None)
+    if callable(take_with_seq):
+        def _pop_pair() -> tuple[QueueItem, int | None] | None:
+            res = take_with_seq()
+            return res if isinstance(res, tuple) else None
+        return _pop_pair
+    fallback = next_held_provider(router)
+
+    def _pop_fallback() -> tuple[QueueItem, int | None] | None:
+        item = fallback()
+        return None if item is None else (item, None)
+
+    return _pop_fallback
 
 
 async def drain_held_commands(
@@ -912,10 +942,13 @@ async def drain_held_commands(
     screen: FullScreen | None,
     interrupter: RequestInterrupter,
     can_use_tool: CanUseTool | None,
-    probe_task: asyncio.Task[Any] | None = None,
+    probe_task: asyncio.Task[None] | None = None,
 ) -> bool:
-    next_held = next_held_provider(router)
-    while (held := next_held()) is not None:
+    next_held = _next_held_with_seq_provider(router)
+    ack_held = getattr(router, "ack_held", None)
+    release_held = getattr(router, "release_held", None)
+    while (pair := next_held()) is not None:
+        held, held_seq = pair
         if not isinstance(held, str):
             consumed = router.show_consumed(held)
             if isinstance(consumed, str):
@@ -926,19 +959,35 @@ async def drain_held_commands(
                 prompt_attachments = consumed.attachments
             if prompt_text:
                 prompt_text = expand_line_skills(prompt_text, console=console, agent=agent)
-            if await run_prompt_turn(
-                prompt_text,
-                app=app,
-                console=console,
-                agent=agent,
-                renderer=renderer,
-                router=router,
-                screen=screen,
-                interrupter=interrupter,
-                can_use_tool=can_use_tool,
-                probe_task=probe_task,
-                attachments=prompt_attachments,
-            ):
+            committed = False
+
+            def _on_turn_commit(seq: int | None = held_seq) -> None:
+                nonlocal committed
+                if committed:
+                    return
+                committed = True
+                if seq is not None and callable(ack_held):
+                    ack_held([seq])
+
+            try:
+                interrupted = await run_prompt_turn(
+                    prompt_text,
+                    app=app,
+                    console=console,
+                    agent=agent,
+                    renderer=renderer,
+                    router=router,
+                    screen=screen,
+                    interrupter=interrupter,
+                    can_use_tool=can_use_tool,
+                    probe_task=probe_task,
+                    attachments=prompt_attachments,
+                    on_turn_commit=_on_turn_commit,
+                )
+            finally:
+                if not committed and held_seq is not None and callable(release_held):
+                    release_held([held_seq])
+            if interrupted:
                 return False
             continue
         if screen is None:
@@ -993,20 +1042,22 @@ async def run_interactive_loop(
     interactive_tty: bool,
     invalidate_tasks: Callable[[], None] | None,
     mark_tasks_turn_boundary: Callable[[], None] | None,
-    probe_task: asyncio.Task[Any] | None = None,
+    probe_task: asyncio.Task[None] | None = None,
 ) -> None:
     boot.mark("ready")
     if trace is not None:
         boot.flush_to(trace)
         trace.lifecycle("ready")
         trace.lifecycle("running", detail="repl")
-    wake = IdleWake(
-        has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
-        or agent.services.background_tasks.has_notices(agent.scope.task_owner),
-        has_draft=router.has_draft,
-        notify=lambda msg: console.print(Text(msg, style="dim")),
-        is_blocked=(lambda: screen.panel is not None or screen.in_footer) if screen is not None else None,
-    )
+    wake = build_idle_wake(agent, router, console, screen)
+
+    async def _drain_held() -> bool:
+        return await drain_held_commands(
+            app=app, console=console, agent=agent, renderer=renderer,
+            router=router, screen=screen, interrupter=interrupter,
+            can_use_tool=can_use_tool, probe_task=probe_task,
+        )
+
     while True:
         if interactive_tty:
             if invalidate_tasks is not None:
@@ -1046,17 +1097,7 @@ async def run_interactive_loop(
                 attachments=attachments,
             ):
                 continue
-            if await drain_held_commands(
-                app=app,
-                console=console,
-                agent=agent,
-                renderer=renderer,
-                router=router,
-                screen=screen,
-                interrupter=interrupter,
-                can_use_tool=can_use_tool,
-                probe_task=probe_task,
-            ):
+            if await _drain_held():
                 break
             continue
         line = (incoming or "").strip()
@@ -1065,7 +1106,7 @@ async def run_interactive_loop(
         if interactive_tty and not woken and mark_tasks_turn_boundary is not None:
             mark_tasks_turn_boundary()
         if line.startswith("/"):
-            should_exit, _ = await run_slash_command(
+            should_exit, interrupted = await run_slash_command(
                 line,
                 app=app,
                 console=console,
@@ -1079,9 +1120,11 @@ async def run_interactive_loop(
             )
             if should_exit:
                 break
+            if not interrupted and await _drain_held():
+                break
             continue
         if line.startswith("!"):
-            await run_shell_escape_command(
+            interrupted = await run_shell_escape_command(
                 line,
                 app=app,
                 console=console,
@@ -1091,6 +1134,8 @@ async def run_interactive_loop(
                 screen=screen,
                 interrupter=interrupter,
             )
+            if not interrupted and await _drain_held():
+                break
             continue
         line = expand_line_skills(line, console=console, agent=agent)
         if await run_prompt_turn(
@@ -1106,65 +1151,8 @@ async def run_interactive_loop(
             probe_task=probe_task,
         ):
             continue
-        if await drain_held_commands(
-            app=app,
-            console=console,
-            agent=agent,
-            renderer=renderer,
-            router=router,
-            screen=screen,
-            interrupter=interrupter,
-            can_use_tool=can_use_tool,
-            probe_task=probe_task,
-        ):
+        if await _drain_held():
             break
-
-
-def build_session_renderer(
-    console: Console,
-    agent: Agent,
-    cfg: Config,
-    screen: FullScreen | None,
-    *,
-    renderer_cls: type[Renderer],
-    print_mode: bool,
-    json_out: bool,
-    stream_json: bool = False,
-    session_id: str,
-) -> tuple[Renderer, Renderer | JsonOutput]:
-    def compaction_thresholds() -> tuple[int, int]:
-        comp = agent.effective_compaction()
-        return comp.clear_at, comp.summarize_at
-
-    is_remote = getattr(agent.services, "remote", None) is not None
-    session = getattr(agent.scope, "session", None)
-    session_layout = getattr(session, "layout", None)
-    raw_spills = getattr(session_layout, "spills_dir", None) if getattr(session, "persist", False) else None
-    spills_dir = raw_spills if isinstance(raw_spills, Path) else None
-    renderer = renderer_cls(
-        console,
-        window=lambda: effective_window(agent, cfg),
-        context_fn=lambda: context_estimate(agent),
-        thresholds_fn=compaction_thresholds,
-        ui_store=screen.ui.store if screen is not None else None,
-        workdir=None if is_remote else cfg.workdir,
-        spills_dir=spills_dir,
-        is_remote=is_remote,
-        show_turn_telemetry=cfg.show_turn_telemetry,
-        thinking_display=cfg.thinking_display,
-    )
-    if print_mode and not json_out:
-        renderer.answer_console = Console(highlight=False)  # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
-    if screen is not None:
-        renderer.card_sink = screen.put_card
-        renderer.on_status_stale = screen.invalidate_status
-        screen.on_toggle_expand = renderer.toggle_all_cards
-        screen.on_clear_transcript = renderer.reset_cards
-        screen.set_spinner_spec(spinner_spec_from_config(cfg))
-        renderer.agent_log_fn = agent.services.agent_registry.transcript
-        renderer.agent_timeline_fn = agent.services.agent_registry.timeline_snapshot
-    out = JsonOutput(stream_json, session_id) if json_out else renderer
-    return renderer, out
 
 
 def create_session_router(
@@ -1188,6 +1176,9 @@ def create_session_router(
         read_denied=read_denied,
         is_remote=is_remote,
     )
+    set_session = getattr(router, "set_session", None)
+    if callable(set_session):
+        set_session(agent.scope.session)
     if screen is not None and interrupter is not None:
         router.attach_screen(screen)
         screen.is_idle = lambda: interrupter.request is None
@@ -1205,9 +1196,9 @@ def wire_interactive_session(
     interrupter: RequestInterrupter,
     *,
     screen: FullScreen | None,
-    make_permission_prompt_fn: Callable[..., Any],
-    make_bg_handler_fn: Callable[[Any], Any],
-    make_user_asker_fn: Callable[..., Any],
+    make_permission_prompt_fn: Callable[..., object],
+    make_bg_handler_fn: Callable[[object], object],
+    make_user_asker_fn: Callable[..., object],
     cycle_mode_fn: Callable[..., str],
 ) -> tuple[App, CanUseTool]:
     router.start()
@@ -1220,7 +1211,19 @@ def wire_interactive_session(
     router.on_status_flush = renderer.print_status
     is_remote = getattr(agent.services, "remote", None) is not None
     preview_workdir = None if is_remote else cfg.workdir
-    can_use_tool = make_permission_prompt_fn(console, renderer, router, prompt_lock, workdir=preview_workdir)
+    raw_can_use = make_permission_prompt_fn(console, renderer, router, prompt_lock, workdir=preview_workdir)
+    if not callable(raw_can_use):
+        raise TypeError("make_permission_prompt_fn must return a callable")
+
+    async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
+        res = raw_can_use(req)
+        if not isinstance(res, Awaitable):
+            raise TypeError("permission prompt callback must return an awaitable")
+        decision = await res
+        if not isinstance(decision, PermissionResult):
+            raise TypeError(f"Expected PermissionResult, got {type(decision).__name__}")
+        return decision
+
     bg_can_use_tool = make_permission_prompt_fn(
         console,
         renderer,
@@ -1230,8 +1233,24 @@ def wire_interactive_session(
         workdir=preview_workdir,
         defer_when_drafting=True,
     )
-    agent.services.permission_queue.set_handler(make_bg_handler_fn(bg_can_use_tool))
-    ask_user_cb = make_user_asker_fn(renderer, router, prompt_lock)
+    bg_handler = make_bg_handler_fn(bg_can_use_tool)
+    if bg_handler is None or callable(bg_handler):
+        agent.services.permission_queue.set_handler(bg_handler)
+    else:
+        raise TypeError("make_bg_handler_fn must return a callable or None")
+    raw_ask_user = make_user_asker_fn(renderer, router, prompt_lock)
+    if not callable(raw_ask_user):
+        raise TypeError("make_user_asker_fn must return a callable")
+
+    async def ask_user_cb(question: ev.UserQuestion) -> list[ev.QuestionAnswer]:
+        res = raw_ask_user(question)
+        if not isinstance(res, Awaitable):
+            raise TypeError("ask_user callback must return an awaitable")
+        answers = await res
+        if not isinstance(answers, list):
+            return []
+        return [a for a in answers if isinstance(a, ev.QuestionAnswer)]
+
     agent.scope.ask_user = ask_user_cb
     if agent.services.mcp is not None:
         agent.services.mcp.ask_user = ask_user_cb
@@ -1251,77 +1270,16 @@ def wire_interactive_session(
         if screen is not None:
             screen.invalidate_status()
 
-    async def _approve_plan_exit(req: PlanExitRequest) -> PlanExitDecision:
-        async with prompt_lock:
-            renderer.end_stream()
-            heading = req.title.strip() or "實作計畫（Plan）"
-            console.print(section(console, heading, Markdown(req.plan)))
-            restore = req.pre_plan_mode or "default"
-            choices = [
-                Choice(
-                    "1",
-                    f"批准並恢復原本模式（{restore}）",
-                    "建立 pre-build 檢查點、儲存計畫並切回原模式",
-                    value="approve_restore",
-                ),
-                Choice(
-                    "2",
-                    "批准並切到 acceptEdits",
-                    "建立 pre-build 檢查點、儲存計畫並自動允許工作區檔案編輯",
-                    value="approve_accept_edits",
-                ),
-                Choice(
-                    "3",
-                    "留在 Plan 模式（或直接輸入修改意見）",
-                    "不寫入任何檔案，繼續調整計畫",
-                    value="reject",
-                ),
-            ]
-            try:
-                raw = await router.ask_choice(
-                    "審核計畫並選擇後續動作：",
-                    choices,
-                    default="1",
-                    allow_free_text=True,
-                )
-            except EOFError:
-                return PlanExitDecision(action="reject")
-            picked = raw.strip()
-            if picked in ("approve_restore", "approve_accept_edits"):
-                action: PlanExitAction = "approve_restore" if picked == "approve_restore" else "approve_accept_edits"
-                cp_id = await agent.take_pre_build_checkpoint()
-                if cp_id is not None:
-                    console.print(Text(f"· 已建立 pre-build 檢查點 #{cp_id}（可用 /rewind 還原）", style="dim"))
-                result = await asyncio.to_thread(
-                    write_plan_artifact,
-                    agent.scope.session,
-                    req.plan,
-                    title=req.title,
-                )
-                rec = result.record
-                agent.scope.session.record(
-                    ev.ArtifactWritten(
-                        artifact_id=rec.id,
-                        title=rec.title,
-                        kind=rec.kind,
-                        format=rec.format,
-                        version=rec.version,
-                        summary=rec.summary,
-                        size_bytes=rec.size_bytes,
-                        review_state=rec.review_state,
-                        created=result.created,
-                        path=str(result.path),
-                    )
-                )
-                return PlanExitDecision(action=action, saved_path=str(result.path), checkpoint_id=cp_id)
-            feedback = "" if picked in ("", "reject") else picked
-            return PlanExitDecision(action="reject", feedback=feedback)
-
     agent.scope.on_mode_change = _on_mode_change
-    agent.scope.approve_plan_exit = _approve_plan_exit
+    agent.scope.approve_plan_exit = make_plan_exit_approver(console, agent, renderer, router, prompt_lock)
     agent.use_plan_mode()
     app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
+    set_session = getattr(router, "set_session", None)
+    if callable(set_session):
+        set_session(agent.scope.session)
     agent.scope.steer = router.drain_steer
+    if hasattr(router, "ack_steers"):
+        agent.scope.steer_ack = router.ack_steers
     agent.scope.steer_return = router.return_steers
     btw_slot: dict[str, asyncio.Task[object] | None] = {"task": None}
 
@@ -1348,137 +1306,38 @@ def wire_interactive_session(
     return app, can_use_tool
 
 
-def _accepts_kwarg(fn: Callable[..., object], name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
-def prepare_startup_memory(
-    agent: Agent,
-    cfg: Config,
-    *,
-    schedule_consolidation_fn: Callable[..., Any],
-) -> asyncio.Task[Any] | None:
-    if getattr(agent.services, "remote", None) is not None:
-        agent.reconfigure(memory_extraction=False, memory_read_only=True)
-        return None
-    enabled = bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project)
-    agent.reconfigure(
-        memory_extraction=enabled,
-        memory_read_only=bool(cfg.restrict_project),
-    )
-    if enabled and agent.services.project is not None:
-        proj_store = next((s for s in agent.services.project.memory_stores if s.scope == "project"), None)
-        if proj_store is not None:
-            act_reg = getattr(agent.services, "agent_registry", None)
-            kwargs: dict[str, object] = {
-                "workspace_root": cfg.workdir,
-                "session": agent.scope.session,
-            }
-            if _accepts_kwarg(schedule_consolidation_fn, "activity_registry"):
-                kwargs["activity_registry"] = act_reg
-            extractor = getattr(agent.services, "memory_extractor", None)
-            ctx_factory = getattr(extractor, "consolidation_context", None)
-            if callable(ctx_factory):
-                with ctx_factory(activity_registry=act_reg):
-                    res = schedule_consolidation_fn(
-                        proj_store,
-                        agent.services.model_pool,
-                        **kwargs,
-                    )
-            else:
-                res = schedule_consolidation_fn(
-                    proj_store,
-                    agent.services.model_pool,
-                    **kwargs,
-                )
-            return res
-    return None
-
-
-def print_startup_banner(
-    console: Console,
-    agent: Agent,
-    cfg: Config,
-    *,
-    version: str,
-    model_name: str,
-    screen: FullScreen | None,
-    startup_notices: _StartupNoticesProto | None,
-    startup_window_notes: list[Any],
-    startup_slot_note: str | None,
-    startup_hook_events: list[Any],
-    out: Renderer | JsonOutput,
-    attach_ui_callbacks: Callable[[], None] | None,
-) -> None:
-    fact = window_fact(agent)
-    pool = agent.services.model_pool
-    active_lead = agent.lead_model
-    if attach_ui_callbacks is not None:
-        attach_ui_callbacks()
-    sandbox_status = getattr(agent.services, "sandbox_status", None)
-    sandbox_label = sandbox_status.label() if sandbox_status is not None else ""
-    remote = getattr(agent.services, "remote", None)
-    print_welcome(
-        console,
-        version=version,
-        model=model_name,
-        base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
-        context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
-        context_source=fact.label if fact else "",
-        workdir=remote.cwd if remote is not None else str(agent.scope.workdir),
-        mode=agent.config.mode,
-        session_id=agent.scope.session.id,
-        resumed_messages=len(agent.scope.session.messages),
-        shell=remote.shell_label if remote is not None else current_shell().label,
-        model_configured=pool.is_configured,
-        restricted=bool(cfg.restrict_project),
-        sandbox=sandbox_label,
-        remote=remote.target.display_label() if remote is not None else "",
-    )
-    project = agent.services.project
-    plugin_packs = project.plugin_discovery.packs if project.plugin_discovery is not None else ()
-    loaded = [
-        f"{len(project.instructions)} 個專案說明檔" if project.instructions else "",
-        f"{len(project.skills)} 個 Skill" if project.skills else "",
-        f"{len(plugin_packs)} 個 Plugin Pack" if plugin_packs else "",
-        f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else "",
-    ]
-    if any(loaded):
-        console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
-    if startup_notices is not None:
-        startup_notices.flush()
-    for note in startup_window_notes:
-        console.print(diagnostic_warning(note, console=console), soft_wrap=True)
-    if startup_slot_note is not None:
-        console.print(Text(startup_slot_note, style="dim"))
-    for ran in startup_hook_events:
-        out.handle(ran)
-    if screen is not None:
-        screen.starting_up = False
-        screen.mark_dirty("status", "footer", "tasks", "transcript")
-
-
-async def start_mcp_and_notices(console: Console, agent: Agent, router: InputRouter) -> None:
-    if agent.services.mcp is not None and agent.services.mcp.configs:
-        statuses = await agent.services.mcp.start_all(agent.scope.tools)
-        ok_n = sum(1 for s in statuses if s.connected)
-        tool_n = sum(s.tool_count for s in statuses if s.connected)
-        if ok_n:
-            console.print(Text(f"· 已連線 {ok_n} 個 MCP 伺服器（{tool_n} 個延遲工具，可用 /mcp 查看）", style="dim"))
-        for s in statuses:
-            if not s.connected and s.error != "disabled":
-                console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
-    if router.fallback_notice:
-        console.print(Text(f"· {router.fallback_notice}", style="dim"))
+__all__ = [
+    "NO_MODEL_HINT",
+    "TaskCacheController",
+    "active_memory_labels",
+    "build_activity_items",
+    "build_memory_activity_fragments",
+    "build_session_renderer",
+    "build_status_line",
+    "clear_background_row",
+    "compute_activity_digest",
+    "create_session_router",
+    "drain_held_commands",
+    "emit_no_model_hint",
+    "expand_line_skills",
+    "format_job_log",
+    "log_background_row",
+    "named_agent_defs",
+    "next_held_provider",
+    "prepare_startup_memory",
+    "print_startup_banner",
+    "restore_recovered_inbox",
+    "run_interactive_loop",
+    "run_interruptible_work",
+    "run_once",
+    "run_prompt_turn",
+    "run_shell_escape_command",
+    "run_slash_command",
+    "setup_interactive_ui",
+    "shell_row_to_activity_item",
+    "start_mcp_and_notices",
+    "stop_background_row",
+    "task_was_interrupted",
+    "warn_trace_failure",
+    "wire_interactive_session",
+]

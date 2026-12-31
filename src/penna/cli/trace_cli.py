@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from penna.runtime.core.replay import (
     ReplayReport,
@@ -209,11 +210,14 @@ def _print_diff_rich(report: TraceDiffReport, console: Console) -> None:
     from rich.panel import Panel
     from rich.table import Table
 
+    run_a_engine = report.engine_diff.get("run_a")
+    run_b_engine = report.engine_diff.get("run_b")
+    eng_a = (run_a_engine.get("name") if isinstance(run_a_engine, Mapping) else None) or "-"
+    eng_b = (run_b_engine.get("name") if isinstance(run_b_engine, Mapping) else None) or "-"
     console.print(Panel(
         f"A: {report.run_a_id}\nB: {report.run_b_id}\n"
         f"Stop reason: {report.stop_reason_diff.run_a or '-'} -> {report.stop_reason_diff.run_b or '-'}\n"
-        f"Engine changed: {report.engine_diff['changed']} "
-        f"({report.engine_diff['run_a'].get('name') or '-'} -> {report.engine_diff['run_b'].get('name') or '-'})",
+        f"Engine changed: {report.engine_diff.get('changed')} ({eng_a} -> {eng_b})",
         title="Trace Diff",
         expand=False,
     ))
@@ -268,7 +272,7 @@ def _print_replay_rich(report: ReplayReport, console: Console, exported_path: Pa
         console.print(tbl)
 
 
-def _emit_json(payload: dict[str, Any], stream: TextIO | None = None) -> None:
+def _emit_json(payload: Mapping[str, object], stream: TextIO | None = None) -> None:
     out = stream or sys.stdout
     out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     out.flush()

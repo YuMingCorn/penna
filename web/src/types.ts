@@ -250,6 +250,8 @@ export interface WebMessage {
   fullLength?: number;
   optimisticId?: string;
   pending?: boolean;
+  messageIndex?: number;
+  steering?: boolean;
 }
 
 export interface PendingApproval {
@@ -307,6 +309,11 @@ export interface SubagentRow {
   longLived: boolean;
   blockedReason: string;
   error: string;
+  idleReason?: string;
+  wakeCount?: number;
+  hopCount?: number;
+  worktreeId?: string;
+  tombstoned?: boolean;
 }
 
 export interface TimelineItem {
@@ -345,11 +352,13 @@ export interface UsageInfo {
 
 export interface QueuedTurn {
   id: string;
+  seq?: number;
   prompt: string;
   attachments: string[];
   workspacePaths?: string[];
-  createdAt: string;
+  createdAt: number | string;
   optimisticId?: string | null;
+  source?: string;
 }
 
 export interface BackgroundJobInfo {
@@ -449,6 +458,9 @@ export interface SessionDetailPayload {
   subagents: SubagentRow[];
   memoryActivities?: MemoryActivityItem[];
   queuedTurns?: QueuedTurn[];
+  recoveryNotices?: string[];
+  recoveredInbox?: QueuedTurn[];
+  readOnly?: boolean;
   artifacts?: ArtifactSummary[];
   pendingArtifactReviews?: number;
   usage: UsageInfo;

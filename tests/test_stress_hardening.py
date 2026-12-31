@@ -13,10 +13,10 @@ from penna.context.compact import CompactionConfig, estimate_tokens
 from penna.context.session import Session
 from penna.runtime.core.compaction import _recovery_header
 from penna.runtime.core.loop import (
-    MAX_BG_NOTICE_BATCH_CHARS,
     _background_task_text,
     query,
 )
+from penna.runtime.core.steering import MAX_BG_NOTICE_BATCH_CHARS
 from penna.runtime.subagent.policy import SubagentReport, format_subagent_report
 from penna.runtime.subagent.runner import _abort_spawn
 from penna.task.runner import TaskRecord

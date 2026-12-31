@@ -238,8 +238,21 @@ export const api = {
     ),
 
   stopSession: (projectId: string, sessionId: string) =>
-    requestJson<{ ok: boolean; wasRunning: boolean }>(
+    requestJson<{
+      ok: boolean;
+      stopped: boolean;
+      sessionId: string;
+      cancelledTurns?: QueuedTurn[];
+    }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/stop`,
+      { method: "POST" }
+    ),
+
+  dismissRecovery: (projectId: string, sessionId: string) =>
+    requestJson<{ ok: boolean; dismissed: number; sessionId: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+        sessionId
+      )}/recovery/dismiss`,
       { method: "POST" }
     ),
 

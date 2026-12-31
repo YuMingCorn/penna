@@ -107,8 +107,13 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "cli/args.py",
             "cli/bootstrap.py",
             "cli/launch.py",
+            "cli/startup_ui.py",
             "cli/app.py",
+            "cli/app_config.py",
+            "cli/app_workspace.py",
+            "cli/app_builder.py",
             "cli/session_runner.py",
+            "cli/print_mode.py",
             "cli/trust_gate.py",
             "cli/banner.py",
             "cli/quill.py",
@@ -135,6 +140,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "cli/clipboard.py",
             "cli/history.py",
             "cli/idle_wake.py",
+            "cli/inbox_wiring.py",
             "cli/pager.py",
             "cli/ask_form.py",
         ),
@@ -169,6 +175,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "cli/panels/settings_views.py",
             "cli/panels/settings_models.py",
             "cli/panels/model.py",
+            "cli/panels/model_draft.py",
             "cli/panels/activity.py",
             "cli/panels/agent.py",
             "cli/panels/memory.py",
@@ -211,12 +218,22 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "web/projects.py",
             "web/projection.py",
             "web/turns.py",
+            "web/turn_events.py",
+            "web/turn_commands.py",
+            "web/inbox_ops.py",
+            "web/rewind_ops.py",
             "web/session_wiring.py",
+            "web/session_builder.py",
+            "web/workspace_trust.py",
             "web/manager.py",
             "web/slash.py",
+            "web/route_helpers.py",
             "web/routes_core.py",
             "web/routes_files.py",
             "web/routes_manage.py",
+            "web/routes_settings.py",
+            "web/routes_memory.py",
+            "web/routes_plugins.py",
             "web/routes_artifacts.py",
         ),
         ("Web Surface", "Approval Bar", "Artifact"),
@@ -224,18 +241,25 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Agent Container, Scope Derivation & Wiring",
         "RuntimeServices shared container, AgentScope, RunConfig, ChildSpec, named AgentDefs, capability attachers",
-        ("runtime/agent/agent.py", "runtime/agent/config.py", "runtime/agent/defs.py", "runtime/agent/wiring.py"),
+        (
+            "runtime/agent/agent.py",
+            "runtime/agent/services.py",
+            "runtime/agent/prompt_ops.py",
+            "runtime/agent/config.py",
+            "runtime/agent/defs.py",
+            "runtime/agent/wiring.py",
+        ),
         ("Named Agent",),
     ),
     Capability(
         "Turn Execution Loop, Streaming Tools & Budgets",
         "TurnRunner state machine, query() SDK stream, prefix-gated read early-launch, serialized writes, RunLimits & UsageTracker",
-        ("runtime/core/loop.py", "runtime/core/turn_lease.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
+        ("runtime/core/loop.py", "runtime/core/steering.py", "runtime/core/turn_lease.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
     ),
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",
         "Peelable Rule/State/LLM doom-loop guard, 13-event HookDispatcher (command/http/prompt/python), post-edit checks, offline replay",
-        ("runtime/core/loop_guard.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
+        ("runtime/core/loop_guard.py", "runtime/core/loop_judge.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
         ("Tiered Loop Guard", "Lifecycle Hook"),
     ),
     Capability(
@@ -243,6 +267,9 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Foreground/background agent_tool runner, AgentRegistry, policy narrowing, endpoint slots, structured timeline",
         (
             "runtime/subagent/runner.py",
+            "runtime/subagent/cold_wake.py",
+            "runtime/subagent/spawn_prep.py",
+            "runtime/subagent/messaging.py",
             "runtime/subagent/registry.py",
             "runtime/subagent/policy.py",
             "runtime/subagent/slots.py",
@@ -255,6 +282,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Append-only JSONL WAL + crash recovery, frozen KV-cache system prompt, layered settings.json & baseline sync",
         (
             "context/session.py",
+            "context/session_inbox.py",
+            "context/session_recovery.py",
             "context/session_layout.py",
             "context/session_controller.py",
             "context/session_mode.py",
@@ -276,9 +305,12 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "runtime/core/compaction.py",
             "runtime/core/compaction_fork.py",
             "runtime/core/compaction_sidecar.py",
+            "runtime/core/compaction_summary.py",
             "context/compact.py",
             "context/compact_clearing.py",
             "context/compact_incremental.py",
+            "context/compact_truncation.py",
+            "context/compact_headers.py",
             "context/rehydration.py",
             "context/precompute.py",
             "context/recap.py",
@@ -916,7 +948,6 @@ def _render_main_map(
         f"{len(present_subpkgs)} subpackages). All module paths below are relative to `src/penna/`.",
         f"Full signatures, imported-by and tested-by live in `{detail_dir}/<subpkg>.md`; "
         "signatures there are abbreviated with `...` and long name lists end with `(+N more)`.",
-        "Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.",
         "",
         "## 1. Architecture Layers & Subpackage Dependency Matrix",
         "",
@@ -1145,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         issues = stale_outputs(root, result)
         if issues:
-            print("codemap: out of date. fix: run 'uv run python scripts/codemap.py' and stage the updated files.")
+            print("codemap: out of date. fix: run 'uv run python scripts/codemap.py' to refresh local CODEMAP.md and docs/codemap/.")
             for issue in issues:
                 print(f"  - {issue}")
             return 1

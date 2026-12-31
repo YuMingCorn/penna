@@ -10,7 +10,6 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
 
 from penna.trace._redaction import (
     env_known_secrets,
@@ -63,13 +62,13 @@ def load_trace_json(root: Path, rel: str, *, _root_resolved: bool = False) -> ob
     )
 
 
-def read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+def read_manifest_and_events(root: Path) -> tuple[dict[str, object], list[dict[str, object]], int]:
     """Read manifest.json and events.jsonl, tolerating missing manifests and truncated trailing lines."""
     root_resolved = root.resolve()
     events_path = safe_trace_path(root_resolved, "events.jsonl", _root_resolved=True)
     if not events_path.is_file():
         raise FileNotFoundError(f"events.jsonl not found in {root}")
-    manifest: dict[str, Any] = {}
+    manifest: dict[str, object] = {}
     manifest_path = root_resolved / "manifest.json"
     if manifest_path.is_file():
         try:
@@ -78,7 +77,7 @@ def read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str,
                 manifest = loaded
         except (OSError, ValueError, RecursionError):
             manifest = {}
-    rows: list[dict[str, Any]] = []
+    rows: list[dict[str, object]] = []
     skipped = 0
     raw = events_path.read_bytes()
     for line in raw.split(b"\n"):
@@ -180,7 +179,7 @@ class ModelCallRecord:
     parent_agent: str = ""
     parent_tool_call_id: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -198,7 +197,7 @@ class ToolResultRecord:
     content_preview: str
     is_loop_guard: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -212,9 +211,9 @@ class TimelineEvent:
     summary: str
     parent_agent: str = ""
     parent_tool_call_id: str = ""
-    details: dict[str, Any] = field(default_factory=dict)
+    details: dict[str, object] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -229,7 +228,7 @@ class ResourceAnomaly:
     active_children: int
     active_tasks: int
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -251,7 +250,7 @@ class AgentSummary:
     models: tuple[str, ...]
     engines: tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -260,8 +259,8 @@ class TraceRun:
     root: str
     run_id: str
     schema: int
-    manifest: dict[str, Any]
-    events: tuple[dict[str, Any], ...]
+    manifest: dict[str, object]
+    events: tuple[dict[str, object], ...]
     agents: tuple[str, ...]
     agent_summaries: tuple[AgentSummary, ...]
     model_calls: tuple[ModelCallRecord, ...]
@@ -276,8 +275,8 @@ class TraceRun:
     setting_events: tuple[TimelineEvent, ...]
     permission_events: tuple[TimelineEvent, ...]
     resource_anomalies: tuple[ResourceAnomaly, ...]
-    guards: dict[str, Any]
-    engine: dict[str, Any]
+    guards: dict[str, object]
+    engine: dict[str, object]
     total_prompt_tokens: int
     total_completion_tokens: int
     total_cached_tokens: int
@@ -287,8 +286,8 @@ class TraceRun:
     total_duration_s: float
     parse_warnings: int = 0
 
-    def to_dict(self, *, include_events: bool = False) -> dict[str, Any]:
-        data: dict[str, Any] = {
+    def to_dict(self, *, include_events: bool = False) -> dict[str, object]:
+        data: dict[str, object] = {
             "root": self.root,
             "run_id": self.run_id,
             "schema": self.schema,
@@ -332,7 +331,7 @@ class CacheBustCause:
     added_tools: tuple[str, ...] = ()
     removed_tools: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -359,7 +358,7 @@ class CacheTurnEntry:
     retained_prefix_tokens: int = 0
     prefix_retention_rate: float = 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -396,7 +395,7 @@ class CacheAttributionReport:
     compaction_cold_prefills: int = 0
     compaction_reprefilled_tokens: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -407,7 +406,7 @@ class FieldDiff:
     run_b: object
     delta: object = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -418,20 +417,20 @@ class TraceDiffReport:
     run_a_root: str
     run_b_root: str
     guard_diffs: tuple[FieldDiff, ...]
-    engine_diff: dict[str, Any]
+    engine_diff: dict[str, object]
     metric_diffs: tuple[FieldDiff, ...]
     stop_reason_diff: FieldDiff
-    model_diffs: dict[str, Any]
+    model_diffs: dict[str, object]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
-def _model_call_from_row(row: dict[str, Any], *, redact: bool, secrets: tuple[str, ...]) -> ModelCallRecord:
+def _model_call_from_row(row: dict[str, object], *, redact: bool, secrets: tuple[str, ...]) -> ModelCallRecord:
     raw_usage = row.get("usage")
-    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+    usage: dict[str, object] = raw_usage if isinstance(raw_usage, dict) else {}
     raw_shas_val = row.get("message_shas")
-    raw_shas: list[Any] = raw_shas_val if isinstance(raw_shas_val, list) else []
+    raw_shas: list[object] = raw_shas_val if isinstance(raw_shas_val, list) else []
     msg_shas = tuple(str(s) for s in raw_shas if isinstance(s, str))
     return ModelCallRecord(
         seq=safe_int(row.get("seq")),
@@ -459,7 +458,7 @@ def _model_call_from_row(row: dict[str, Any], *, redact: bool, secrets: tuple[st
     )
 
 
-def _tool_result_from_row(row: dict[str, Any], *, redact: bool, secrets: tuple[str, ...]) -> ToolResultRecord:
+def _tool_result_from_row(row: dict[str, object], *, redact: bool, secrets: tuple[str, ...]) -> ToolResultRecord:
     raw_content = str(row.get("content") or "")
     exit_code_raw = row.get("exit_code")
     exit_code = safe_int(exit_code_raw) if exit_code_raw is not None and not isinstance(exit_code_raw, bool) else None
@@ -479,10 +478,10 @@ def _tool_result_from_row(row: dict[str, Any], *, redact: bool, secrets: tuple[s
 
 
 def _make_timeline_event(
-    row: dict[str, Any],
+    row: dict[str, object],
     category: str,
     summary: str,
-    details: dict[str, Any],
+    details: dict[str, object],
     *,
     redact: bool,
     secrets: tuple[str, ...],
@@ -497,20 +496,20 @@ def _make_timeline_event(
         summary=redact_text(summary, redact=redact, known_secrets=secrets),
         parent_agent=str(row.get("parent_agent") or ""),
         parent_tool_call_id=str(row.get("parent_tool_call_id") or ""),
-        details=clean_details if isinstance(clean_details, dict) else {},
+        details=clean_details,
     )
 
 
-def _strip_meta(row: dict[str, Any]) -> dict[str, Any]:
+def _strip_meta(row: dict[str, object]) -> dict[str, object]:
     return {k: v for k, v in row.items() if k not in ("seq", "ts", "type", "agent")}
 
 
 def _event_spec(
-    row: dict[str, Any],
+    row: dict[str, object],
     *,
     redact: bool,
     secrets: tuple[str, ...],
-) -> tuple[str, str, dict[str, Any]] | None:
+) -> tuple[str, str, dict[str, object]] | None:
     etype = str(row.get("type") or "")
     if etype in _COMPACTION_TYPES:
         return _compaction_spec(row, etype)
@@ -523,7 +522,7 @@ def _event_spec(
         })
     if etype == "memory_selected":
         raw_mems = row.get("memories")
-        mems: list[Any] = raw_mems if isinstance(raw_mems, list) else []
+        mems: list[object] = raw_mems if isinstance(raw_mems, list) else []
         method = str(row.get("method") or "")
         cands = safe_int(row.get("candidates"))
         picked = [f"{m.get('scope', '')}/{m.get('slug', m.get('name', ''))}" for m in mems if isinstance(m, dict)]
@@ -546,10 +545,11 @@ def _event_spec(
     return _loop_guard_spec(row, etype, redact=redact, secrets=secrets)
 
 
-def _compaction_spec(row: dict[str, Any], etype: str) -> tuple[str, str, dict[str, Any]]:
+def _compaction_spec(row: dict[str, object], etype: str) -> tuple[str, str, dict[str, object]]:
     if etype == "compaction_cleared":
-        ids = row.get("tool_call_ids") or []
-        return ("compaction", f"cleared {len(ids)} tool results", {"tool_call_ids": list(ids)})
+        raw_ids = row.get("tool_call_ids")
+        ids = list(raw_ids) if isinstance(raw_ids, (list, tuple)) else []
+        return ("compaction", f"cleared {len(ids)} tool results", {"tool_call_ids": ids})
     kind = str(row.get("kind") or "")
     tb, ta = safe_int(row.get("tokens_before")), safe_int(row.get("tokens_after"))
     if etype == "compaction_done":
@@ -565,12 +565,12 @@ def _compaction_spec(row: dict[str, Any], etype: str) -> tuple[str, str, dict[st
 
 
 def _loop_guard_spec(
-    row: dict[str, Any],
+    row: dict[str, object],
     etype: str,
     *,
     redact: bool,
     secrets: tuple[str, ...],
-) -> tuple[str, str, dict[str, Any]] | None:
+) -> tuple[str, str, dict[str, object]] | None:
     if etype == "repetition_warning":
         return ("loop_guard", f"repetition warning ({row.get('channel') or ''}): {row.get('reason') or ''}", _strip_meta(row))
     if etype == "notice" and is_loop_guard_text(row.get("text")):
@@ -586,7 +586,7 @@ def _loop_guard_spec(
 
 
 def _classify_special_event(
-    row: dict[str, Any],
+    row: dict[str, object],
     *,
     redact: bool,
     secrets: tuple[str, ...],
@@ -598,7 +598,7 @@ def _classify_special_event(
     return _make_timeline_event(row, category, summary, details, redact=redact, secrets=secrets)
 
 
-def _resource_anomaly_from_row(row: dict[str, Any]) -> ResourceAnomaly | None:
+def _resource_anomaly_from_row(row: dict[str, object]) -> ResourceAnomaly | None:
     if row.get("type") != "obs" or row.get("category") != "resource":
         return None
     raw_anomalies = row.get("anomalies")
@@ -638,7 +638,7 @@ def _build_agent_summaries(
     links: dict[str, tuple[str, str]],
     model_calls: list[ModelCallRecord],
     tool_results: list[ToolResultRecord],
-    dones: dict[str, dict[str, Any]],
+    dones: dict[str, dict[str, object]],
 ) -> tuple[AgentSummary, ...]:
     summaries: list[AgentSummary] = []
     for agent in agent_order:
@@ -691,9 +691,9 @@ class _TraceAccumulator:
         "permission": [],
     })
     resource_anomalies: list[ResourceAnomaly] = field(default_factory=list)
-    dones: dict[str, dict[str, Any]] = field(default_factory=dict)
-    guards: dict[str, Any] = field(default_factory=dict)
-    engine: dict[str, Any] = field(default_factory=dict)
+    dones: dict[str, dict[str, object]] = field(default_factory=dict)
+    guards: dict[str, object] = field(default_factory=dict)
+    engine: dict[str, object] = field(default_factory=dict)
 
     def seen_agent(self, name: str) -> None:
         if name and name not in self.agent_order:
@@ -702,7 +702,7 @@ class _TraceAccumulator:
 
 def _ingest_event_row(
     acc: _TraceAccumulator,
-    row: dict[str, Any],
+    row: dict[str, object],
     *,
     redact: bool,
     secrets: tuple[str, ...],
@@ -719,10 +719,12 @@ def _ingest_event_row(
             acc.seen_agent(child)
             _record_agent_link(acc.links, child, agent or "lead", str(row.get("tool_call_id") or ""))
     elif etype == "request":
-        if isinstance(row.get("guards"), dict) and (not acc.guards or agent == "lead"):
-            acc.guards = redact_value(dict(row["guards"]), redact=redact, known_secrets=secrets)
-        if isinstance(row.get("engine"), dict) and (not acc.engine or agent == "lead"):
-            acc.engine = redact_value(dict(row["engine"]), redact=redact, known_secrets=secrets)
+        raw_guards = row.get("guards")
+        if isinstance(raw_guards, dict) and (not acc.guards or agent == "lead"):
+            acc.guards = redact_value(dict(raw_guards), redact=redact, known_secrets=secrets)
+        raw_engine = row.get("engine")
+        if isinstance(raw_engine, dict) and (not acc.engine or agent == "lead"):
+            acc.engine = redact_value(dict(raw_engine), redact=redact, known_secrets=secrets)
     elif etype == "model_call":
         acc.model_calls.append(_model_call_from_row(row, redact=redact, secrets=secrets))
     elif etype == "tool_result":
@@ -750,8 +752,6 @@ def load_trace_run(
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     manifest, rows, skipped = read_manifest_and_events(root)
     clean_manifest = redact_value(manifest, redact=redact, known_secrets=secrets)
-    if not isinstance(clean_manifest, dict):
-        clean_manifest = {}
 
     acc = _TraceAccumulator()
     for row in rows:
@@ -827,7 +827,7 @@ def _tool_names_for_sha(root: Path, tools_sha: str, cache: dict[str, set[str] | 
         if not isinstance(item, dict):
             continue
         raw_fn = item.get("function")
-        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
+        fn: dict[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
         name = fn.get("name") or item.get("name")
         if isinstance(name, str) and name:
             names.add(name)
@@ -871,7 +871,7 @@ def _intervening_events(
 ) -> list[dict[str, object]]:
     if curr_seq <= prev_seq + 1:
         return []
-    matched: list[dict[str, Any]] = []
+    matched: list[dict[str, object]] = []
     if seq_index is None:
         for row in events:
             seq = safe_int(row.get("seq"))
@@ -1255,11 +1255,11 @@ def diff_traces(
     )
 
     eng_a, eng_b = a.engine, b.engine
-    engine_diff = {"changed": eng_a != eng_b, "run_a": dict(eng_a), "run_b": dict(eng_b)}
+    engine_diff: dict[str, object] = {"changed": eng_a != eng_b, "run_a": dict(eng_a), "run_b": dict(eng_b)}
 
     models_a = sorted({m.model for m in a.model_calls if m.model})
     models_b = sorted({m.model for m in b.model_calls if m.model})
-    model_diffs = {"changed": models_a != models_b, "run_a": models_a, "run_b": models_b}
+    model_diffs: dict[str, object] = {"changed": models_a != models_b, "run_a": models_a, "run_b": models_b}
 
     def num_diff(name: str, va: int | float, vb: int | float, precision: int = 4) -> FieldDiff:
         delta = round(vb - va, precision) if isinstance(va, float) or isinstance(vb, float) else (vb - va)

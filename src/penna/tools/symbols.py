@@ -11,7 +11,6 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from penna.tools.base import Tool, ToolContext, async_handler, obj
 from penna.tools.files import denied_reads
@@ -311,14 +310,23 @@ def format_symbols(symbols: list[Symbol]) -> str:
     return "\n".join(lines)
 
 
-def _symbol_outline(args: dict[str, Any], ctx: ToolContext) -> str:
+def _int_arg(value: object, default: int) -> int:
+    if not value:
+        return default
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"expected int, got {type(value).__name__}")
+
+
+def _symbol_outline(args: dict[str, object], ctx: ToolContext) -> str:
     if ctx.remote is not None:
         return "Error: SymbolOutline is not supported on remote SSH targets in v1 (ADR 0011)."
-    p = resolve_path(ctx.workdir, args["file_path"])
+    raw_path = str(args["file_path"])
+    p = resolve_path(ctx.workdir, raw_path)
     if not p.exists():
-        return f"Error: file not found: {args['file_path']}"
+        return f"Error: file not found: {raw_path}"
     if not p.is_file():
-        return f"Error: not a file: {args['file_path']}"
+        return f"Error: not a file: {raw_path}"
     syms = extract_symbols(p)
     if not syms:
         return f"{rel_path(ctx.workdir, p)}: (no symbols found)"
@@ -342,15 +350,16 @@ def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None)
     return found
 
 
-def _repo_map(args: dict[str, Any], ctx: ToolContext) -> str:
+def _repo_map(args: dict[str, object], ctx: ToolContext) -> str:
     if ctx.remote is not None:
         return "Error: RepoMap is not supported on remote SSH targets in v1 (ADR 0011)."
-    base = resolve_path(ctx.workdir, args.get("path") or ".")
-    max_files = max(1, int(args.get("max_files") or 50))
-    max_chars = max(200, int(args.get("max_chars") or 12_000))
+    raw_path = str(args.get("path") or ".")
+    base = resolve_path(ctx.workdir, raw_path)
+    max_files = max(1, _int_arg(args.get("max_files"), 50))
+    max_chars = max(200, _int_arg(args.get("max_chars"), 12_000))
 
     if not base.exists():
-        return f"Error: path not found: {args.get('path') or '.'}"
+        return f"Error: path not found: {raw_path}"
     files = [base] if base.is_file() else _walk_source_files(base, denied_reads(ctx))
     if not files:
         return "(no supported source files found)"

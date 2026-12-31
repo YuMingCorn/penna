@@ -14,9 +14,10 @@ from rich.text import Text
 
 from penna.cli.theme import current_theme
 from penna.runtime.subagent.registry import (
-    ACTIVE_STATUSES,
     DONE,
     FAILED,
+    IDLE,
+    LIVE_STATUSES,
     LONG_LIVED_KINDS,
     MAIN,
     QUEUED,
@@ -34,7 +35,14 @@ INDENT = "  "
 POINTER = "❯ "
 GAP = 2                 # 左右兩塊之間至少留的空格
 SEP = " · "
-_GLYPH = {RUNNING: ("◯", ""), QUEUED: ("◌", "yellow"), DONE: ("✓", "green"), FAILED: ("✗", "red"), STOPPED: ("✗", "yellow")}
+_GLYPH = {
+    RUNNING: ("◯", ""),
+    QUEUED: ("◌", "yellow"),
+    IDLE: ("◇", "dim"),
+    DONE: ("✓", "green"),
+    FAILED: ("✗", "red"),
+    STOPPED: ("✗", "yellow"),
+}
 # 窄螢幕依序丟的欄位：0 全部、1 去掉「自 <時刻>」、2 再去掉描述、3 再去掉 ↑、4 再去掉 ↓（只留耗時）
 LEVELS = 5
 
@@ -106,6 +114,11 @@ def _activity(row: AgentRow, shells: int) -> str:
             return row.activity
         reason = getattr(row, "blocked_reason", "")
         return f"queued ({reason})" if reason else "queued"
+    if row.status == IDLE:
+        idle_reason = getattr(row, "idle_reason", "")
+        if idle_reason == "question":
+            return "等待主代理回覆"
+        return row.activity or "待機中"
     if row.status != RUNNING:
         base = {DONE: "完成", FAILED: "失敗", STOPPED: "已停止"}.get(row.status, "")
         if row.activity:
@@ -165,7 +178,7 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     glyph, style = ("●", "bold") if is_main else _GLYPH.get(row.status, ("◯", ""))
     label = _row_label(row)
 
-    is_active = row.status in ACTIVE_STATUSES
+    is_active = row.status in LIVE_STATUSES
     prefix = Text(no_wrap=True)
     prefix.append(POINTER if selected else INDENT, style=f"bold {theme.accent}")
     prefix.append(glyph, style=style)
@@ -238,7 +251,7 @@ def _overflow_priority(row: AgentRow, idx: int, *, selected: str | None) -> tupl
     """
     if selected is not None and row.name == selected:
         return (0, 0, 0.0, idx)
-    if row.status in ACTIVE_STATUSES:
+    if row.status in LIVE_STATUSES:
         kind = _row_kind(row)
         is_long = kind in LONG_LIVED_KINDS or (_row_long_lived(row) and kind not in SYSTEM_ACTIVITY_KINDS)
         if not is_long:
@@ -246,6 +259,8 @@ def _overflow_priority(row: AgentRow, idx: int, *, selected: str | None) -> tupl
         if row.status == RUNNING:
             sub = 0 if kind == "monitor" else 1
             return (1, sub, 0.0, idx)
+        if row.status == IDLE:
+            return (2, 1, 0.0, idx)
         return (2, 0, 0.0, idx)
     finished = _row_finished_at(row)
     if finished is not None:
@@ -277,14 +292,14 @@ def _plan(
 
     if allow_terminal_grace and budget > 0 and len(chosen) == budget:
         all_active = all(
-            others[idx].status in ACTIVE_STATUSES or (selected is not None and others[idx].name == selected)
+            others[idx].status in LIVE_STATUSES or (selected is not None and others[idx].name == selected)
             for _, idx in chosen
         )
         if all_active:
             pushed_terminal = [
                 (prio, idx)
                 for prio, idx in entries[budget:]
-                if others[idx].status not in ACTIVE_STATUSES
+                if others[idx].status not in LIVE_STATUSES
             ]
             if pushed_terminal:
                 picked_indices.add(pushed_terminal[0][1])
@@ -380,7 +395,7 @@ class FooterHysteresis:
                 if not main_rows:
                     main_rows.append(r)
                 continue
-            if r.status in ACTIVE_STATUSES:
+            if r.status in LIVE_STATUSES:
                 non_main.append(r)
         if not non_main:
             return []
@@ -395,19 +410,19 @@ class FooterHysteresis:
         selected: str | None = None,
         pause_fade: bool = False,
     ) -> list[AgentRow]:
-        """回傳目前底部面板可見且可由鍵盤選取的執行中／排隊中長任務列（不含 main、終態列與短促系統活動）。"""
+        """回傳目前底部面板可見且可由鍵盤選取的執行中／排隊中／待機中長任務列（不含 main、終態列與短促系統活動）。"""
         vis = self.visible_rows(rows, now, pause_fade=pause_fade)
-        if not any(r.name != MAIN and _row_kind(r) != MAIN and r.status in ACTIVE_STATUSES for r in vis):
+        if not any(r.name != MAIN and _row_kind(r) != MAIN and r.status in LIVE_STATUSES for r in vis):
             return []
         active_selected = (
             selected
-            if selected is not None and any(r.name == selected and r.status in ACTIVE_STATUSES for r in vis)
+            if selected is not None and any(r.name == selected and r.status in LIVE_STATUSES for r in vis)
             else None
         )
         shown, _ = _plan(vis, shells or {}, selected=active_selected, allow_terminal_grace=False)
         return [
             r for r in shown
-            if r.name != MAIN and _row_kind(r) != MAIN and r.status in ACTIVE_STATUSES
+            if r.name != MAIN and _row_kind(r) != MAIN and r.status in LIVE_STATUSES
         ]
 
     def next_expiry(
@@ -435,7 +450,7 @@ class FooterHysteresis:
         vis = self.visible_rows(rows, now, pause_fade=pause_fade)
         active_selected = (
             selected
-            if selected is not None and any(r.name == selected and r.status in ACTIVE_STATUSES for r in vis)
+            if selected is not None and any(r.name == selected and r.status in LIVE_STATUSES for r in vis)
             else None
         )
         if any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):

@@ -7,7 +7,7 @@ import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from rich.console import Console, RenderableType
 from rich.text import Text
@@ -61,7 +61,6 @@ from penna.config.sources import (
     written_value_notice,
 )
 from penna.config.specs import (
-    CONFIG_FIELD,
     CONFIG_GROUPS,
     CONFIG_SPECS,
     SAMPLING_ENV_KEYS,
@@ -77,6 +76,7 @@ from penna.context.config import (
 )
 from penna.context.settings import (
     SCOPES,
+    Scope,
     load_settings,
     reset_constant,
     reset_setting,
@@ -198,10 +198,226 @@ def _apply_repetition(cfg: Config, agent: Agent, model: ModelClient | None) -> N
     if model is not None and hasattr(model, "repetition_config"):
         model.repetition_config = repetition_config(cfg, model.repetition_config)
 
-def _apply_renderer_attr(app: App, cfg: Config, attr: str, value: object) -> None:
-    setattr(cfg, attr, value)
-    if app.renderer is not None:
-        setattr(app.renderer, attr, value)
+def _as_scope(raw: str) -> Scope:
+    if raw == "user":
+        return "user"
+    if raw == "project":
+        return "project"
+    if raw == "local":
+        return "local"
+    raise ValueError(f"未知範圍 {raw!r}；可用 {', '.join(SCOPES)}")
+
+
+def _as_number(value: object, default: int | float) -> int | float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return default
+
+
+def _as_positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _req_str(key: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{key} expects str, got {type(value).__name__}")
+    return value
+
+
+def _opt_str(key: str, value: object) -> str | None:
+    if value is None:
+        return None
+    return _req_str(key, value)
+
+
+def _req_int(key: str, value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{key} expects int, got {type(value).__name__}")
+    return value
+
+
+def _opt_int(key: str, value: object) -> int | None:
+    if value is None:
+        return None
+    return _req_int(key, value)
+
+
+def _req_float(key: str, value: object) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{key} expects float, got {type(value).__name__}")
+    return float(value)
+
+
+def _opt_float(key: str, value: object) -> float | None:
+    if value is None:
+        return None
+    return _req_float(key, value)
+
+
+def _req_bool(key: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} expects bool, got {type(value).__name__}")
+    return value
+
+
+def _opt_dict(key: str, value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TypeError(f"{key} expects dict | None, got {type(value).__name__}")
+    return {str(k): v for k, v in value.items()}
+
+
+def _set_core_config_field(cfg: Config, key: str, value: object) -> bool:
+    if key == "language":
+        cfg.language = _req_str(key, value)
+    elif key == "permission_mode":
+        cfg.mode = _req_str(key, value)
+    elif key == "max_turns":
+        cfg.max_turns = _req_int(key, value)
+    elif key == "max_query_tokens":
+        cfg.max_query_tokens = _req_int(key, value)
+    elif key == "compaction_strategy":
+        cfg.compaction_strategy = _req_str(key, value)
+    elif key == "compact_threshold":
+        cfg.compact_threshold = _req_float(key, value)
+    elif key == "compact_clear_ratio":
+        cfg.compact_clear_ratio = _req_float(key, value)
+    elif key == "compact_precompute_ratio":
+        cfg.compact_precompute_ratio = _req_float(key, value)
+    elif key == "compact_keep_recent":
+        cfg.compact_keep_recent = _req_int(key, value)
+    elif key == "compact_swap_cap_tokens":
+        cfg.compact_swap_cap_tokens = _req_int(key, value)
+    elif key == "compact_shard_min_tokens":
+        cfg.compact_shard_min_tokens = _req_int(key, value)
+    elif key == "compact_user_messages_budget":
+        cfg.compact_user_messages_budget = _req_int(key, value)
+    else:
+        return False
+    return True
+
+
+def _set_feature_config_field(cfg: Config, key: str, value: object) -> bool:
+    if key == "auto_memory":
+        cfg.auto_memory = _req_bool(key, value)
+    elif key == "memory_recall":
+        cfg.memory_recall = _req_str(key, value)
+    elif key == "memory_select":
+        cfg.memory_select = _req_bool(key, value)
+    elif key == "memory_extraction":
+        cfg.memory_extraction = _req_bool(key, value)
+    elif key == "memory_extraction_skip_external":
+        cfg.memory_extraction_skip_external = _req_bool(key, value)
+    elif key == "repetition_guard":
+        cfg.repetition_guard = _req_bool(key, value)
+    elif key == "repetition_max_repeats":
+        cfg.repetition_max_repeats = _req_int(key, value)
+    elif key == "repetition_max_chars":
+        cfg.repetition_max_chars = _req_int(key, value)
+    elif key == "loop_guard_rules":
+        cfg.loop_guard_rules = _req_bool(key, value)
+    elif key == "loop_guard_state":
+        cfg.loop_guard_state = _req_bool(key, value)
+    elif key == "loop_guard_llm":
+        cfg.loop_guard_llm = _req_bool(key, value)
+    elif key == "browser":
+        cfg.browser = _req_bool(key, value)
+    elif key == "worktrees":
+        cfg.worktrees = _req_bool(key, value)
+    elif key == "llm_judges_enabled":
+        cfg.llm_judges_enabled = _req_bool(key, value)
+    else:
+        return False
+    return True
+
+
+def _set_ui_sandbox_config_field(cfg: Config, key: str, value: object) -> bool:
+    if key == "sandbox_backend":
+        cfg.sandbox_backend = _req_str(key, value)
+    elif key == "sandbox_allow_network":
+        cfg.sandbox_allow_network = _req_bool(key, value)
+    elif key == "sandbox_allowed_domains":
+        cfg.sandbox_allowed_domains = _req_str(key, value)
+    elif key == "sandbox_docker_image":
+        cfg.sandbox_docker_image = _req_str(key, value)
+    elif key == "sandbox_wsl_distro":
+        cfg.sandbox_wsl_distro = _req_str(key, value)
+    elif key == "trace_enabled":
+        cfg.trace_enabled = _req_bool(key, value)
+    elif key == "trace_dir":
+        cfg.trace_dir = _req_str(key, value)
+    elif key == "show_turn_telemetry":
+        cfg.show_turn_telemetry = _req_bool(key, value)
+    elif key == "thinking_display":
+        cfg.thinking_display = _req_str(key, value)
+    elif key == "thinking_visual":
+        cfg.thinking_visual = _req_str(key, value)
+    elif key == "spinner_preset":
+        cfg.spinner_preset = _req_str(key, value)
+    elif key == "spinner_custom_frames":
+        cfg.spinner_custom_frames = _req_str(key, value)
+    elif key == "spinner_interval_ms":
+        cfg.spinner_interval_ms = _req_int(key, value)
+    elif key == "spinner_ping_pong":
+        cfg.spinner_ping_pong = _req_bool(key, value)
+    elif key == "spinner_shimmer":
+        cfg.spinner_shimmer = _req_bool(key, value)
+    elif key == "prefers_reduced_motion":
+        cfg.prefers_reduced_motion = _req_bool(key, value)
+    else:
+        return False
+    return True
+
+
+def _set_model_config_field(cfg: Config, key: str, value: object) -> bool:
+    if key == "model":
+        cfg.model = _req_str(key, value)
+    elif key == "base_url":
+        cfg.base_url = _req_str(key, value)
+    elif key == "api_key":
+        cfg.api_key = _req_str(key, value)
+    elif key == "provider":
+        cfg.provider = _req_str(key, value)
+    elif key == "context_tokens":
+        cfg.context_tokens = _req_int(key, value)
+    elif key == "temperature":
+        cfg.temperature = _req_float(key, value)
+    elif key == "top_p":
+        cfg.top_p = _opt_float(key, value)
+    elif key == "top_k":
+        cfg.top_k = _opt_int(key, value)
+    elif key == "min_p":
+        cfg.min_p = _opt_float(key, value)
+    elif key == "presence_penalty":
+        cfg.presence_penalty = _opt_float(key, value)
+    elif key == "repetition_penalty":
+        cfg.repetition_penalty = _opt_float(key, value)
+    elif key == "max_tokens":
+        cfg.max_tokens = _opt_int(key, value)
+    elif key == "seed":
+        cfg.seed = _opt_int(key, value)
+    elif key == "extra_body":
+        cfg.extra_body = _opt_dict(key, value)
+    elif key == "effort":
+        cfg.effort = _opt_str(key, value)
+    else:
+        return False
+    return True
+
+
+def _set_config_field(cfg: Config, key: str, value: object) -> None:
+    if (
+        _set_core_config_field(cfg, key, value)
+        or _set_feature_config_field(cfg, key, value)
+        or _set_ui_sandbox_config_field(cfg, key, value)
+        or _set_model_config_field(cfg, key, value)
+    ):
+        return
+    raise KeyError(f"Unknown config key: {key!r}")
+
 
 def _apply_spinner(app: App, cfg: Config) -> None:
     screen = getattr(app.input_layer, "screen", None)
@@ -221,7 +437,7 @@ def apply_config(app: App, key: str, value: object) -> str:
         return "（下次啟動生效）"
     if cfg is None:
         raise RuntimeError("app.cfg is not initialized")
-    setattr(cfg, CONFIG_FIELD.get(key, key), value)
+    _set_config_field(cfg, key, value)
     memory_note = _apply_memory_setting(cfg, agent, key, value)
     if memory_note is not None:
         return memory_note
@@ -246,9 +462,15 @@ def apply_config(app: App, key: str, value: object) -> str:
     elif key.startswith("repetition_"):
         _apply_repetition(cfg, agent, model)
     elif key == "show_turn_telemetry":
-        _apply_renderer_attr(app, cfg, "show_turn_telemetry", bool(value))
+        enabled = bool(value)
+        cfg.show_turn_telemetry = enabled
+        if app.renderer is not None:
+            app.renderer.show_turn_telemetry = enabled
     elif key == "thinking_display":
-        _apply_renderer_attr(app, cfg, "thinking_display", str(value))
+        mode_str = str(value)
+        cfg.thinking_display = mode_str
+        if app.renderer is not None:
+            app.renderer.thinking_display = mode_str
     elif key in _SPINNER_KEYS:
         _apply_spinner(app, cfg)
     elif key in _NEXT_START_KEYS:
@@ -267,7 +489,7 @@ def apply_and_record(app: App, key: str, value: object, scope: str, source: str)
     remember_applied(app, key, value)
     return note
 
-def parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
+def parse_scope(rest: str, default: str = "user") -> tuple[list[str], Scope]:
     try:
         tokens = shlex.split(rest, posix=False)
     except ValueError:
@@ -280,9 +502,7 @@ def parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
             scope = w.split("=", 1)[1]
         else:
             words.append(w)
-    if scope not in SCOPES:
-        raise ValueError(f"未知範圍 {scope!r}；可用 {', '.join(SCOPES)}")
-    return words, scope
+    return words, _as_scope(scope)
 
 def _config_key(app: App, words: list[str], usage: str) -> str | None:
     if not words:
@@ -380,9 +600,14 @@ class ConfigChange:
     live: str = ""              # 套用到這次對話時的附註
 
 def change_config(app: App, key: str, raw: object, scope: str = "user", source: str = "/config set") -> ConfigChange:
-    if is_remote_app(app) and scope in ("project", "local"):
+    try:
+        target_scope = _as_scope(scope)
+    except ValueError as e:
+        return ConfigChange(str(e), "red", error=True)
+    if is_remote_app(app) and target_scope in ("project", "local"):
         return ConfigChange(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red", error=True)
     spec = CONFIG_SPECS[key]
+    value: object
     try:
         if key == "base_url":
             value = validate_base_url(str(raw or ""))
@@ -392,26 +617,26 @@ def change_config(app: App, key: str, raw: object, scope: str = "user", source: 
         return ConfigChange(str(e), "red", error=True)
     workdir = app.agent.scope.workdir
     user_only = key in USER_SCOPE_KEYS
-    if user_only and scope != "user":
+    if user_only and target_scope != "user":
         if key == "llm_judges_enabled" and not value:
             pass  # 專案/本機設定允許明確關閉 llm_judges_enabled
         else:
-            return ConfigChange(f"{key} 只能寫入使用者設定檔（--scope user），不可設定於 {scope}", "red", error=True)
-    path = scope_path(app, scope)
+            return ConfigChange(f"{key} 只能寫入使用者設定檔（--scope user），不可設定於 {target_scope}", "red", error=True)
+    path = scope_path(app, target_scope)
     try:
-        saved = save_setting(key, value, scope, workdir, path=path)
+        saved = save_setting(key, value, target_scope, workdir, path=path)
     except (ValueError, OSError) as e:                     # 金鑰存不進 ~/.penna/.env（訊息不含金鑰）或設定檔不可寫
         return ConfigChange(str(e), "red", error=True)
     if not saved:
         note = apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（無法寫入設定檔，僅本次對話有效：{path}）{note}", "yellow",
                             error=True, changed=True, value=value, head=f"無法寫入設定檔，僅本次對話有效：{path}", live=note)
-    blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
+    blocked = "" if user_only else written_value_notice(effective_sources(app)[key], target_scope,
                                                         lambda _v: spec.format(live_config_value(app, key)))
     if blocked:
-        return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow", head=f"已寫入 {scope}：{path}")
-    note = apply_and_record(app, key, value, scope, source)
-    where = f"已寫入 {scope}：{path}" + ("；金鑰存在 ~/.penna/.env（PENNA_KEY_DEFAULT）" if key == "api_key" else "")
+        return ConfigChange(f"已寫入 {target_scope}：{path}；{blocked}", "yellow", head=f"已寫入 {target_scope}：{path}")
+    note = apply_and_record(app, key, value, target_scope, source)
+    where = f"已寫入 {target_scope}：{path}" + ("；金鑰存在 ~/.penna/.env（PENNA_KEY_DEFAULT）" if key == "api_key" else "")
     return ConfigChange(f"{key} = {spec.format(value)}（{where}）{note}", "green",
                         changed=True, value=value, head=where, live=note)
 
@@ -600,15 +825,16 @@ def constant_rows(app: App) -> list[ConstantRow]:
         if name == "DEFAULT_CONTEXT_WINDOW":
             continue
         r = resolved[name]
+        val = _as_number(r.value, spec.default)
         fmt = constant_formatter(spec)
         live = constant(name)
         pending = ""
-        if live != r.value:
+        if live != val:
             pending = (f"執行中仍是 {fmt(live)}，下次啟動才生效" if spec.restart_bound
                        else f"執行中是 {fmt(live)}；/config reload 可套用")
         errors = settings.constant_errors.get(name, {})
         rows.append(ConstantRow(
-            name=name, group=GROUPS[spec.group], shown=fmt(r.value), raw=_raw_constant(r.value),
+            name=name, group=GROUPS[spec.group], shown=fmt(val), raw=_raw_constant(val),
             source=short_label(r) + ("*" if r.shadowed else ""), default=fmt(spec.default),
             bounds=f"{fmt(spec.minimum)} ~ {fmt(spec.maximum)}", restart_bound=spec.restart_bound,
             description=spec.description, kind="int" if spec.kind is int else "float",
@@ -639,39 +865,43 @@ def change_constant(app: App, name: str, raw: str | None, scope: str = "user", s
     """Panel edit of one Operational Constant (`raw` None = reset): validate against the registry, write the `constants`
     block of `scope`, apply to this session unless Restart-Bound or shadowed, and say which source wins if it is not
     the one just written."""
-    if is_remote_app(app) and scope in ("project", "local"):
+    try:
+        target_scope = _as_scope(scope)
+    except ValueError as e:
+        return ConfigChange(str(e), "red", error=True)
+    if is_remote_app(app) and target_scope in ("project", "local"):
         return ConfigChange(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red", error=True)
     spec = CONSTANTS[name]
     fmt = constant_formatter(spec)
-    workdir, path = app.agent.scope.workdir, scope_path(app, scope)
+    workdir, path = app.agent.scope.workdir, scope_path(app, target_scope)
     before, _ = constant_resolutions(app)
     if raw is None:
-        return _reset_constant(app, spec, scope, path, before[name], source)
+        return _reset_constant(app, spec, target_scope, path, before[name], source)
     try:
         value = _parse_constant_text(spec, raw)
     except ValueError as e:
         return ConfigChange(str(e), "red", error=True)
     try:
-        saved = save_constant(name, value, scope, workdir, path=path)
+        saved = save_constant(name, value, target_scope, workdir, path=path)
     except ValueError as e:
         return ConfigChange(str(e), "red", error=True)
     if not saved:
-        return ConfigChange(f"{scope} 範圍的設定檔讀不進來或寫不進去，沒有修改：{path}", "red", error=True)
-    where = f"已寫入 {scope}"                     # 面板的訊息只有一行：路徑不放，重點才不會被截掉
-    if scope == "project" and getattr(app.cfg, "restrict_project", False):
+        return ConfigChange(f"{target_scope} 範圍的設定檔讀不進來或寫不進去，沒有修改：{path}", "red", error=True)
+    where = f"已寫入 {target_scope}"                     # 面板的訊息只有一行：路徑不放，重點才不會被截掉
+    if target_scope == "project" and getattr(app.cfg, "restrict_project", False):
         return ConfigChange(f"{name} = {fmt(value)}（{where}；專案尚未受信任，這一層的常數不會生效）", "yellow", head=where)
     after, _ = constant_resolutions(app)
-    blocked = written_value_notice(after[name], scope, fmt)
+    blocked = written_value_notice(after[name], target_scope, fmt)
     if blocked:
         return ConfigChange(f"{name}：{where}；{blocked}", "yellow", head=where)
-    record_setting(app, scope, name, before[name].value, value, source)
+    record_setting(app, target_scope, name, before[name].value, value, source)
     if spec.restart_bound:
         return ConfigChange(f"{name} = {fmt(value)}（{where}；下次啟動才生效）", "green", changed=True, value=value,
                             head=where, live="下次啟動才生效")
     _apply_constant(name, value)
     return ConfigChange(f"{name} = {fmt(value)}（{where}）", "green", changed=True, value=value, head=where)
 
-def _reset_constant(app: App, spec: Constant, scope: str, path: Path, before: Resolved, source: str) -> ConfigChange:
+def _reset_constant(app: App, spec: Constant, scope: Scope, path: Path, before: Resolved, source: str) -> ConfigChange:
     """Same meaning as /config reset: User Scope gets the built-in default written back, Project and Local lose the key."""
     name = spec.name
     fmt = constant_formatter(spec)
@@ -679,20 +909,21 @@ def _reset_constant(app: App, spec: Constant, scope: str, path: Path, before: Re
     head = (f"已把 {scope} 範圍的 {name} 還原成內建預設值" if scope == "user" else f"已從 {scope} 移除 {name}") if removed \
         else (f"{scope} 範圍的 {name} 已經是內建預設值" if scope == "user" else f"{scope} 範圍沒有設定 {name}")
     after = constant_resolutions(app)[0][name]
+    after_val = _as_number(after.value, spec.default)
     if not removed or before.source != scope:
-        return ConfigChange(f"{head}；目前值維持 {fmt(after.value)}", "yellow", head=head)
-    record_setting(app, scope, name, before.value, after.value, source)
+        return ConfigChange(f"{head}；目前值維持 {fmt(after_val)}", "yellow", head=head)
+    record_setting(app, scope, name, before.value, after_val, source)
     if spec.restart_bound:
-        return ConfigChange(f"{head}；目前值 {fmt(after.value)}（下次啟動才生效）", "green", changed=True,
-                            value=after.value, head=head, live="下次啟動才生效")
-    _apply_constant(name, after.value)
-    return ConfigChange(f"{head}；目前值 {fmt(after.value)}", "green", changed=True, value=after.value, head=head)
+        return ConfigChange(f"{head}；目前值 {fmt(after_val)}（下次啟動才生效）", "green", changed=True,
+                            value=after_val, head=head, live="下次啟動才生效")
+    _apply_constant(name, after_val)
+    return ConfigChange(f"{head}；目前值 {fmt(after_val)}", "green", changed=True, value=after_val, head=head)
 
 async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not can_prompt(app):
         return False
-    changes: list[tuple[str, str, Any]] = []
+    changes: list[tuple[str, str, object]] = []
 
     def on_set(key: str, raw: object, scope: str) -> tuple[bool, str, str]:
         ch = change_config(app, key, raw, scope, "settings_panel")
@@ -703,12 +934,12 @@ async def open_settings(app: App, tab: str) -> bool:
     def view(builder: Callable[[App, Console], list[RenderableType]]) -> Callable[[int], list[Fragments]]:
         return lambda width: rich_lines(builder(app, _measure_console(app, width)), width)
 
-    constant_changes: list[tuple[str, str, Any, bool]] = []
+    constant_changes: list[tuple[str, str, int | float, bool]] = []
 
     def on_constant(name: str, raw: str | None, scope: str) -> tuple[bool, str, str]:
         ch = change_constant(app, name, raw, scope)
         if ch.changed:
-            constant_changes.append((scope, name, ch.value, raw is None))
+            constant_changes.append((scope, name, _as_number(ch.value, CONSTANTS[name].default), raw is None))
         return not ch.error, ch.message, ch.style
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
@@ -742,6 +973,22 @@ def _measure_console(app: App, width: int) -> Console:
     file = type("EncodedStringIO", (io.StringIO,), {"encoding": enc})()
     return Console(file=file, width=width, force_terminal=True, highlight=False)
 
+def _reload_constants_report(
+    constants_before: dict[str, int | float],
+    file_constants: dict[str, int | float],
+) -> list[str]:
+    report: list[str] = []
+    for name, cspec in CONSTANTS.items():
+        now = constant(name)
+        if now != constants_before[name]:
+            report.append(f"常數 {name}：{constants_before[name]} → {now}")
+        if cspec.restart_bound:
+            wanted = file_constants.get(name, cspec.default)
+            if wanted != now:
+                report.append(f"常數 {name}：檔案裡是 {wanted}，執行中仍是 {now}（下次啟動才生效，這次沒有套用）")
+    return report
+
+
 def _config_reload(app: App, rest: str) -> Result:
     """Re-read the settings files and apply what a hand edit changed (no file watcher, Q19). Only keys whose value in
     force changed because of the files are applied: a session-only switch (/language, Shift+Tab) stays as it is."""
@@ -764,12 +1011,13 @@ def _config_reload(app: App, rest: str) -> Result:
     set_constant_overrides(applied)         # 重啟才生效的常數維持執行中的值；檔案裡的新值只報告，不套用
     resolved = resolve_config_settings(getattr(cfg, "source_inputs", None) or SourceInputs(), settings.layers,
                                        settings.generated_settings())
-    old_global_conc = getattr(cfg, "max_concurrent_model_calls", None) if cfg is not None else None
-    new_global_conc = (
-        (resolved["max_concurrent_model_calls"].value or None)
+    old_global_conc = cfg.max_concurrent_model_calls if cfg is not None else None
+    raw_global_conc: object = (
+        resolved["max_concurrent_model_calls"].value
         if "max_concurrent_model_calls" in resolved
         else old_global_conc
     )
+    new_global_conc = _as_positive_int(raw_global_conc)
     if cfg is not None:
         cfg.max_concurrent_model_calls = new_global_conc
     remembered = getattr(cfg, "resolved_values", None)
@@ -796,22 +1044,11 @@ def _config_reload(app: App, rest: str) -> Result:
         lines.append(f"{key}：{spec.format(old)} → {spec.format(new)}{note}")
     if cfg is not None:
         cfg.resolved_values = remembered
-    for name, cspec in CONSTANTS.items():
-        now = constant(name)
-        if now != constants_before[name]:
-            lines.append(f"常數 {name}：{constants_before[name]} → {now}")
-        if cspec.restart_bound:
-            wanted = settings.constants.get(name, cspec.default)
-            if wanted != now:
-                lines.append(f"常數 {name}：檔案裡是 {wanted}，執行中仍是 {now}（下次啟動才生效，這次沒有套用）")
+    lines.extend(_reload_constants_report(constants_before, settings.constants))
 
     new_fg_sub = int_constant("MAX_CONCURRENT_SUBAGENTS")
     new_bg_tasks = int_constant("MAX_BACKGROUND_TASKS")
     new_bg_explicit = "MAX_BACKGROUND_TASKS" in constant_overrides()
-    if cfg is not None:
-        cfg.max_concurrent_subagents = new_fg_sub
-        cfg.max_background_tasks = new_bg_tasks
-        cfg.max_background_tasks_explicit = new_bg_explicit
     if hasattr(app.agent, "reconfigure"):
         app.agent.reconfigure(
             max_concurrent_subagents=new_fg_sub,

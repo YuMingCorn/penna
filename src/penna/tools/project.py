@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from penna.context.project import ProjectContext, listed_skills, skill_text, skill_unmet
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.utils.events import SkillLoaded
@@ -36,7 +34,7 @@ def _tool_names(ctx: ToolContext) -> list[str] | None:
 def skill_tool(project: ProjectContext) -> Tool:
     import difflib
 
-    async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
         name = str(args.get("name", "")).strip()
         cleaned = name.removeprefix("/")
         live = _current_project(project, ctx)        # 先確認專案沒有過期

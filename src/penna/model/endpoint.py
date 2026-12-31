@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
 PRIORITY_LEAD = 0
@@ -95,15 +95,17 @@ class ResizableSemaphore:
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._seq += 1
         heapq.heappush(self._waiters, (eff_priority, self._seq, waiter))
+        completed = False
         try:
             await waiter
-        except BaseException:
-            if waiter.done() and not waiter.cancelled():
-                self.release()
-            else:
-                waiter.cancel()
-                self._drop_done_waiters()
-            raise
+            completed = True
+        finally:
+            if not completed:
+                if waiter.done() and not waiter.cancelled():
+                    self.release()
+                else:
+                    waiter.cancel()
+                    self._drop_done_waiters()
 
     def release(self) -> None:
         self._active = max(0, self._active - 1)
@@ -186,6 +188,7 @@ class SlotReservation:
         gen = self._snapshot_generation
         cur_prio = current_slot_priority()
         prio = max(cur_prio, PRIORITY_BACKGROUND) if background else cur_prio
+        completed = False
         try:
             with bind_slot_priority(prio):
                 if shared_with_lead and background:
@@ -211,13 +214,14 @@ class SlotReservation:
                             if self._state == "held":
                                 self._state = "released"
                                 self._endpoint._release_snapshot_reservation(gen)
-        except BaseException:
-            if self._state == "reserved":
+            completed = True
+        finally:
+            if not completed and self._state == "reserved":
                 self.release()
-            raise
 
 
 class EndpointMember(Protocol):
+    base_url: str
     endpoint: Endpoint
 
     def derived_concurrency(self) -> int: ...
@@ -265,8 +269,22 @@ class Endpoint:
         return self._reserved
 
     def _compute_limit(self) -> int:
-        for tier in ("concurrency_setting", "global_concurrency"):
-            explicit = [int(getattr(m, tier)) for m in self.members if getattr(m, tier)]
+        for explicit in (
+            [
+                v
+                for m in self.members
+                if isinstance((v := getattr(m, "concurrency_setting", None)), int)
+                and not isinstance(v, bool)
+                and v
+            ],
+            [
+                v
+                for m in self.members
+                if isinstance((v := getattr(m, "global_concurrency", None)), int)
+                and not isinstance(v, bool)
+                and v
+            ],
+        ):
             if explicit:
                 return max(1, min(explicit))
         return max(1, max(int(m.derived_concurrency()) for m in self.members))
@@ -274,17 +292,18 @@ class Endpoint:
     @property
     def has_known_slots(self) -> bool:
         return bool(self.reported_slots) or any(
-            getattr(m, tier, None)
-            for tier in ("concurrency_setting", "global_concurrency")
+            getattr(m, "concurrency_setting", None) or getattr(m, "global_concurrency", None)
             for m in self.members
         )
 
     def slot_source(self) -> tuple[int, str]:
         """Return (effective_slots, source_badge) where source_badge is '手動' / '探測' / '預設'."""
         limit = self.semaphore.limit
-        for tier in ("concurrency_setting", "global_concurrency"):
-            if any(getattr(m, tier, None) for m in self.members):
-                return (limit, "手動")
+        if any(
+            getattr(m, "concurrency_setting", None) or getattr(m, "global_concurrency", None)
+            for m in self.members
+        ):
+            return (limit, "手動")
         if self.reported_slots:
             return (limit, "探測")
         return (limit, "預設")
@@ -376,7 +395,7 @@ class Endpoint:
                 free_count, unsupported = await asyncio.wait_for(coro, timeout=timeout_s)
             except asyncio.CancelledError:
                 raise
-            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - slot probe errors trigger cooldown fallback
                 cache.server_free = None
                 cache.fetched_at = None
                 cache.cooldown_until = clock() + cooldown_s
@@ -458,8 +477,8 @@ class Endpoint:
         self.refresh()
 
 
-def wire(models: Iterable[Any]) -> None:
-    groups: dict[str, list[Any]] = {}
+def wire(models: Iterable[EndpointMember]) -> None:
+    groups: dict[str, list[EndpointMember]] = {}
     for m in models:
         groups.setdefault(endpoint_key(m.base_url), []).append(m)
     for members in groups.values():

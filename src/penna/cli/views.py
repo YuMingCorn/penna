@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Generic, NamedTuple, Protocol, TypeVar
 from weakref import WeakKeyDictionary
 
 from rich.console import Console, Group, RenderableType
@@ -39,7 +39,19 @@ from penna.utils.humanize import fmt_tokens_si
 
 if TYPE_CHECKING:
     from penna.cli.commands import App
+    from penna.context.compact import CompactionConfig
     from penna.runtime.agent.agent import Agent
+    from penna.runtime.subagent.registry import AgentRow
+
+
+class _SkillLike(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str: ...
+
+
+_SkillT = TypeVar("_SkillT", bound=_SkillLike)
 
 
 _MESSAGE_ESTIMATES: WeakKeyDictionary[Session, MessageTokenMemo] = WeakKeyDictionary()
@@ -111,7 +123,7 @@ def _window_source(app: App, window: int) -> str:
     return f"{fmt_k(window)} = {fact.label}" if fact is not None else f"{fmt_k(window)} = AGENT_CONTEXT_TOKENS"
 
 
-def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Text:
+def _context_head(c: Console, cur: int, window: int, bar_width: int, comp: CompactionConfig) -> Text:
     level = context_level(cur, window, comp.clear_at, comp.summarize_at)
     head = Text()
     head.append(f"{fmt_k(cur)} / {fmt_k(window)} tokens", style="bold")
@@ -224,7 +236,7 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
 
     breakdown = usage.breakdown()
     if len(breakdown) > 1:
-        table_rows = []
+        table_rows: list[list[str | Text]] = []
         for name, u in breakdown:
             cost_col = format_cost_usd(u.cost_usd) if u.cost_usd > 0 else "-"
             table_rows.append([name, fmt_tokens_si(u.prompt_tokens), fmt_tokens_si(u.completion_tokens),
@@ -252,9 +264,9 @@ class HistoryStats:
     completion_tokens: int = 0
     duration_s: float = 0.0
     tool_calls: int = 0
-    days: Counter = field(default_factory=Counter)
-    tools: Counter = field(default_factory=Counter)
-    stops: Counter = field(default_factory=Counter)
+    days: Counter[str] = field(default_factory=Counter)
+    tools: Counter[str] = field(default_factory=Counter)
+    stops: Counter[str] = field(default_factory=Counter)
     longest: LongestSession = LongestSession("", 0)
 
 
@@ -277,33 +289,35 @@ def collect_stats(workdir: Path, *, workspace_key: str | None = None) -> History
         st.sessions += 1
         day, requests = _session_day(layout.session_id), 0
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+            with path.open("rb") as fh:
+                for raw_line in fh:
+                    if b'"done"' not in raw_line and b'"tool_calls"' not in raw_line:
+                        continue
+                    try:
+                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("kind") == "message":
+                        for call in (rec.get("message") or {}).get("tool_calls") or []:
+                            st.tool_calls += 1
+                            st.tools[((call or {}).get("function") or {}).get("name") or "?"] += 1
+                        continue
+                    e = rec.get("event") or {}
+                    if rec.get("kind") != "event" or e.get("type") != "done":
+                        continue
+                    usage = e.get("usage") or {}
+                    st.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                    st.completion_tokens += int(usage.get("completion_tokens") or 0)
+                    if e.get("agent", "lead") != "lead":
+                        continue
+                    requests += 1
+                    st.turns += int(e.get("turns") or 0)
+                    st.duration_s += float(e.get("duration_s") or 0.0)
+                    st.stops[e.get("stop_reason") or "?"] += 1
         except OSError:
             continue
-        for line in lines:
-            if '"done"' not in line and '"tool_calls"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("kind") == "message":
-                for call in (rec.get("message") or {}).get("tool_calls") or []:
-                    st.tool_calls += 1
-                    st.tools[((call or {}).get("function") or {}).get("name") or "?"] += 1
-                continue
-            e = rec.get("event") or {}
-            if rec.get("kind") != "event" or e.get("type") != "done":
-                continue
-            usage = e.get("usage") or {}
-            st.prompt_tokens += int(usage.get("prompt_tokens") or 0)
-            st.completion_tokens += int(usage.get("completion_tokens") or 0)
-            if e.get("agent", "lead") != "lead":
-                continue
-            requests += 1
-            st.turns += int(e.get("turns") or 0)
-            st.duration_s += float(e.get("duration_s") or 0.0)
-            st.stops[e.get("stop_reason") or "?"] += 1
         st.requests += requests
         if day and requests:
             st.days[day] += requests
@@ -322,7 +336,7 @@ def _heat_level(n: int, peak: int) -> int:
     return min(4, 1 + (n * 4 - 1) // peak)
 
 
-def activity_heatmap(c: Console, days: Counter, today: dt.date, weeks: int = HEAT_WEEKS) -> Text:
+def activity_heatmap(c: Console, days: Counter[str], today: dt.date, weeks: int = HEAT_WEEKS) -> Text:
     cell = "■" if can_print(c, "■") else "#"
     start = today - dt.timedelta(days=today.weekday() + 7 * (weeks - 1))
     peak = max(days.values(), default=0)
@@ -414,7 +428,8 @@ def context_parts(agent: Agent) -> list[ContextPart]:
         sizes[_block_part(name)] += estimate_text(text)
     for schema in agent.scope.tools.schemas(include_deferred=False, hide=agent.hides_tool):
         fn = schema.get("function", schema)
-        key = "MCP 工具" if str(fn.get("name", "")).startswith("mcp__") else "系統工具"
+        name = fn.get("name", "") if isinstance(fn, dict) else ""
+        key = "MCP 工具" if str(name).startswith("mcp__") else "系統工具"
         sizes[key] += estimate_tokens([schema])
     session = agent.scope.session
     sizes["對話訊息"] = estimate_tokens(session.model_messages()) if session.messages else 0
@@ -517,7 +532,7 @@ def context_panel(
     body.append(bar)
 
     base = window if (window > 0 and not overflow) else used
-    rows: list[list[Any]] = [
+    rows: list[list[str | Text]] = [
         [Text.assemble((g_swatch, p.color), f" {p.label}"), fmt_tokens(p.tokens), fmt_share(p.tokens, base)]
         for p in parts
     ]
@@ -533,9 +548,9 @@ UNGROUPED_SKILL_LABEL = "未分組"
 
 
 @dataclass(frozen=True)
-class SkillPrefixGroup:
+class SkillPrefixGroup(Generic[_SkillT]):
     prefix: str
-    skills: tuple[Any, ...]
+    skills: tuple[_SkillT, ...]
 
     @property
     def label(self) -> str:
@@ -547,8 +562,8 @@ def skill_prefix(name: str) -> str:
     return prefix.strip() if sep else ""
 
 
-def group_skills_by_prefix(skills: Iterable[Any]) -> list[SkillPrefixGroup]:
-    buckets: dict[str, list[Any]] = {}
+def group_skills_by_prefix(skills: Iterable[_SkillT]) -> list[SkillPrefixGroup[_SkillT]]:
+    buckets: dict[str, list[_SkillT]] = {}
     for sk in skills:
         buckets.setdefault(skill_prefix(sk.name), []).append(sk)
     ordered = sorted((p for p in buckets if p), key=lambda p: (p.casefold(), p))
@@ -564,11 +579,11 @@ def group_skills_by_prefix(skills: Iterable[Any]) -> list[SkillPrefixGroup]:
 
 
 def build_context_skill_rows(
-    skills: Iterable[Any],
+    skills: Iterable[_SkillLike],
     *,
     show_all: bool = False,
     max_per_prefix: int = 3,
-) -> tuple[list[list[Any]], int]:
+) -> tuple[list[list[str | Text]], int]:
     groups = group_skills_by_prefix(skills)
     if not groups:
         return [], 0
@@ -579,7 +594,7 @@ def build_context_skill_rows(
         or groups[0].prefix != ""
         or (not show_all and len(groups[0].skills) > limit)
     )
-    rows: list[list[Any]] = []
+    rows: list[list[str | Text]] = []
     hidden_count = 0
 
     for group in groups:
@@ -608,7 +623,7 @@ def project_shell_rows(
     mono_times: dict[str, tuple[float, float | None]] | None = None,
     wall_now: float | None = None,
     pause_eviction: bool = False,
-) -> list[Any]:
+) -> list[AgentRow]:
     """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
     import time
 

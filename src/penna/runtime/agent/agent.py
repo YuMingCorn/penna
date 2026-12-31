@@ -3,55 +3,50 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
-import logging
-import os
 import threading
-import time
 import weakref
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-logger = logging.getLogger(__name__)
-
-from penna.config.defaults import int_constant
-from penna.config.modes import never_asks
-from penna.config.primitives import ChildEnv
-from penna.context import precompute
-from penna.context.memory.extract import (
-    MemoryExtractor,
-    maybe_consolidate_project_store,
-)
-from penna.context.precompute import SidecarState
-from penna.context.project import Block
-from penna.context.prompt import static_system_blocks, system_reminder
+from penna.context.compact import CompactionConfig
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
-from penna.model.pool import ModelPool, NoModelConfiguredError
+from penna.model.pool import NoModelConfiguredError
 from penna.model.pricing import estimate_cost_usd
-from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.agent.config import (
     CONFIG_DERIVATIONS,
-    PROMPT_CONFIG_FIELDS,
     SCOPE_DERIVATIONS,
     AgentScope,
     AskUserFn,
     BackgroundPermissionDecision,
-    BackgroundPermissionQueue,
     BackgroundPermissionRequest,
     ChildSpec,
-    Inherit,
     RunConfig,
     SteerFn,
     child_session,
     derive,
     new_run_limits,
-    policy,
     resolve_subagent_token_budget,
-    run_all_closers,
 )
+from penna.runtime.agent.prompt_ops import (
+    ReminderState,
+    build_check_scope,
+    build_main_request,
+    build_system_prompt_blocks,
+    build_system_reminder,
+    discard_sidecar_state,
+    handle_sidecar_changed,
+    hides_tool,
+    install_hook_runners,
+    maybe_consolidate_project_store,
+    memory_stores_and_headers,
+    run_session_end_memory,
+    schedule_post_extraction_consolidation,
+    static_prefix_blocks,
+)
+from penna.runtime.agent.services import RuntimeServices
 from penna.runtime.agent.wiring import (
     attach_browser,
     attach_plan_mode,
@@ -59,172 +54,158 @@ from penna.runtime.agent.wiring import (
     attach_subagents,
     attach_tasks,
     attach_worktrees,
+    cancel_supervision_tree,
 )
 from penna.runtime.core.hook_origin import HookOrigin
-from penna.runtime.core.hooks import HookDispatcher, ask_model
-from penna.runtime.subagent.registry import DONE, FAILED, STOPPED, AgentRegistry
-from penna.runtime.subagent.slots import effective_max_background_tasks
 from penna.runtime.usage import UsageTracker
-from penna.task.runner import BackgroundTaskRunner
 from penna.tools import ToolRegistry, default_tools
-from penna.tools.base import CallCounter
-from penna.tools.bash import JobManager
-from penna.utils.async_ops import accepts_kwarg
-from penna.utils.attachments import hydrate_messages
-from penna.utils.redact import redact
-from penna.utils.shell import Shell
 
 if TYPE_CHECKING:
-    from penna.context.compact import CompactionConfig
     from penna.context.memory.extract import ExtractionBoundary, ExtractionResult
+    from penna.context.memory.store import FileMemoryStore, MemoryHeader
     from penna.context.precompute import Sidecar
-    from penna.context.project import ProjectContext
+    from penna.context.project import Block, ProjectContext
     from penna.context.session import Session
     from penna.model.client import ModelClient
-    from penna.permission.checkpoint import CheckpointManager
+    from penna.permission.engine import CheckScope
     from penna.runtime.agent.defs import AgentDefs
     from penna.runtime.core.compaction import Tokens
-    from penna.sandbox.proxy import SandboxAllowlistProxy
-    from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
     from penna.task.store import TaskStore
     from penna.task.worktree import WorktreeManager
     from penna.tools.base import Tool
     from penna.tools.browser import BrowserSession
-    from penna.tools.mcp import MCPManager
     from penna.tools.remote.backend import RemoteWorkspace
     from penna.tools.remote.worktree import RemoteWorktreeManager
     from penna.utils import events as ev
 
 
-_PLAN_MODE_TOOLS = frozenset({"EnterPlanMode", "ExitPlanMode"})
-_LEAD_WORKTREE_TOOLS = frozenset({"EnterWorktree", "ExitWorktree"})
+def _prompt_config_snapshot(cfg: RunConfig) -> dict[str, object]:
+    """Static field snapshot matching PROMPT_CONFIG_FIELDS without dynamic getattr."""
+    return {"language": cfg.language}
 
 
-@dataclass(eq=False)
-class RuntimeServices:
-    permissions: PermissionEngine = policy(Inherit.INHERIT)
-    hooks: HookDispatcher = policy(Inherit.INHERIT)
-    model_pool: ModelPool = policy(Inherit.INHERIT)
-    jobs: JobManager = policy(Inherit.INHERIT, default_factory=JobManager)
-    web_search_counter: CallCounter = policy(Inherit.INHERIT, default_factory=CallCounter)
-    background_tasks: BackgroundTaskRunner = policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
-    agent_registry: AgentRegistry = policy(Inherit.INHERIT, default_factory=AgentRegistry)
-    permission_queue: BackgroundPermissionQueue = policy(Inherit.INHERIT, default_factory=BackgroundPermissionQueue)
-    memory_extractor: MemoryExtractor = policy(Inherit.INHERIT, default_factory=MemoryExtractor)
-    project: ProjectContext | None = policy(Inherit.INHERIT, default=None)
-    agent_defs: AgentDefs | None = policy(Inherit.INHERIT, default=None)
-    tasks: TaskStore | None = policy(Inherit.INHERIT, default=None)
-    browser: BrowserSession | None = policy(Inherit.INHERIT, default=None)
-    worktrees: WorktreeManager | RemoteWorktreeManager | None = policy(Inherit.INHERIT, default=None)
-    checkpoints: CheckpointManager | None = policy(Inherit.INHERIT, default=None)
-    mcp: MCPManager | None = policy(Inherit.INHERIT, default=None)
-    child_env: ChildEnv = policy(Inherit.INHERIT, default_factory=ChildEnv)
-    sandbox_policy: SandboxPolicy | None = policy(Inherit.INHERIT, default=None)
-    sandbox_status: SandboxStatus | None = policy(Inherit.INHERIT, default=None)
-    sandbox_proxy: SandboxAllowlistProxy | None = policy(Inherit.INHERIT, default=None)
-    remote: RemoteWorkspace | None = policy(Inherit.INHERIT, default=None)
-    owner_ids: Iterator[int] = policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
-    _background_event_sink: Callable[[ev.Event], None] | None = policy(Inherit.INHERIT, default=None, repr=False)
-    _shared_workspace_locks: dict[str, asyncio.Lock] = policy(Inherit.INHERIT, default_factory=dict, repr=False)
-    _bg_subagent_slots: ResizableSemaphore | None = policy(Inherit.INHERIT, default=None, repr=False)
+def _req_str(key: str, val: object) -> str:
+    if not isinstance(val, str):
+        raise TypeError(f"{key} must be str, got {type(val).__name__}")
+    return val
 
-    def __post_init__(self) -> None:
-        if getattr(self.memory_extractor, "activity_registry", None) is None:
-            self.memory_extractor.activity_registry = self.agent_registry
-        if getattr(self.hooks, "activity_registry", None) is None:
-            self.hooks.activity_registry = self.agent_registry
 
-    @classmethod
-    def minimal(
-        cls,
-        workdir: Path,
-        model: ModelClient | None = None,
-        model_pool: ModelPool | None = None,
-    ) -> RuntimeServices:
-        child_env = ChildEnv()
-        pool = (
-            model_pool
-            if model_pool is not None
-            else ModelPool.single(model, child_env=child_env)
-            if model is not None
-            else ModelPool(child_env=child_env)
-        )
-        return cls(
-            permissions=PermissionEngine(),
-            hooks=HookDispatcher(workdir, child_env=child_env),
-            model_pool=pool,
-            child_env=child_env,
-        )
+def _req_opt_str(key: str, val: object) -> str | None:
+    if val is not None and not isinstance(val, str):
+        raise TypeError(f"{key} must be str | None, got {type(val).__name__}")
+    return val
 
-    def next_owner_id(self) -> int:
-        return next(self.owner_ids)
 
-    def shared_workspace_lock(self, workdir: Path) -> asyncio.Lock:
-        key = os.path.normcase(str(Path(workdir).resolve()))
-        lock = self._shared_workspace_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._shared_workspace_locks[key] = lock
-        return lock
+def _req_bool(key: str, val: object) -> bool:
+    if not isinstance(val, bool):
+        raise TypeError(f"{key} must be bool, got {type(val).__name__}")
+    return val
 
-    def bg_subagent_slots(self, limit: int) -> ResizableSemaphore:
-        cap = max(1, int(limit))
-        sem = self._bg_subagent_slots
-        if sem is None:
-            sem = ResizableSemaphore(cap)
-            self._bg_subagent_slots = sem
-        else:
-            sem.set_limit(cap)
-        return sem
 
-    def sync_concurrency(
-        self,
-        *,
-        pool: ModelPool | None,
-        cfg: RunConfig,
-        fg_slots: ResizableSemaphore | None = None,
-    ) -> int:
-        active_pool = self.model_pool if pool is None else pool
-        bg_configured = getattr(cfg, "max_background_tasks", None)
-        if bg_configured is None:
-            bg_configured = int_constant("MAX_BACKGROUND_TASKS")
-        explicit = bool(getattr(cfg, "max_background_tasks_explicit", False))
-        cap = effective_max_background_tasks(active_pool, int(bg_configured), explicit=explicit)
-        if self._bg_subagent_slots is not None:
-            self._bg_subagent_slots.set_limit(cap)
-        if fg_slots is not None:
-            fg_limit = getattr(cfg, "max_concurrent_subagents", None)
-            if fg_limit is None:
-                fg_limit = int_constant("MAX_CONCURRENT_SUBAGENTS")
-            fg_slots.set_limit(max(1, int(fg_limit)))
-        return cap
+def _req_opt_bool(key: str, val: object) -> bool | None:
+    if val is not None and not isinstance(val, bool):
+        raise TypeError(f"{key} must be bool | None, got {type(val).__name__}")
+    return val
 
-    def set_background_event_sink(self, sink: Callable[[ev.Event], None] | None) -> None:
-        self._background_event_sink = sink
 
-    def emit_background_event(self, event: ev.Event) -> None:
-        sink = self._background_event_sink
-        if sink is not None:
-            try:
-                sink(event)
-            except Exception:  # noqa: BLE001 - isolate background event sink errors
-                logger.debug("background event sink failed", exc_info=True)
+def _req_int(key: str, val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{key} must be int, got {type(val).__name__}")
+    return val
 
-    async def aclose(self, closer_timeout_s: float = 2.5) -> None:
-        self.permission_queue.deny_all("shutdown")
-        await run_all_closers(
-            [
-                self.jobs.shutdown,
-                *([self.browser.close] if self.browser is not None else []),
-                *([self.mcp.close_all] if self.mcp is not None else []),
-                *([self.sandbox_proxy.stop] if self.sandbox_proxy is not None else []),
-                *([self.remote.aclose] if self.remote is not None else []),
-                self.background_tasks.shutdown,
-                self.memory_extractor.aclose,
-                self.model_pool.aclose,
-            ],
-            timeout_s=closer_timeout_s,
-        )
+
+def _req_float(key: str, val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{key} must be float, got {type(val).__name__}")
+    return float(val)
+
+
+def _set_compaction(cfg: RunConfig, val: object) -> RunConfig:
+    if not isinstance(val, CompactionConfig):
+        raise TypeError(f"compaction must be CompactionConfig, got {type(val).__name__}")
+    return replace(cfg, compaction=val)
+
+
+def _set_guards(cfg: RunConfig, val: object) -> RunConfig:
+    if not isinstance(val, Mapping):
+        raise TypeError(f"guards must be Mapping, got {type(val).__name__}")
+    return replace(cfg, guards={str(k): v for k, v in val.items()})
+
+
+def _set_memory_recall(cfg: RunConfig, val: object) -> RunConfig:
+    if val is None:
+        return replace(cfg, memory_recall=None)
+    if val == "auto":
+        return replace(cfg, memory_recall="auto")
+    if val == "index_only":
+        return replace(cfg, memory_recall="index_only")
+    if val == "keyword":
+        return replace(cfg, memory_recall="keyword")
+    if val == "llm":
+        return replace(cfg, memory_recall="llm")
+    raise ValueError(f"invalid memory_recall: {val!r}")
+
+
+def _set_token_budget(cfg: RunConfig, val: object) -> RunConfig:
+    if val == "auto":
+        return replace(cfg, token_budget="auto")
+    if isinstance(val, int) and not isinstance(val, bool):
+        return replace(cfg, token_budget=val)
+    raise TypeError(f"token_budget must be int or 'auto', got {val!r}")
+
+
+_ConfigSetter = Callable[[RunConfig, object], RunConfig]
+
+_CONFIG_SETTERS: dict[str, _ConfigSetter] = {
+    "mode": lambda c, v: replace(c, mode=_req_str("mode", v)),
+    "deny_asks": lambda c, v: replace(c, deny_asks=_req_bool("deny_asks", v)),
+    "pre_plan_mode": lambda c, v: replace(c, pre_plan_mode=_req_opt_str("pre_plan_mode", v)),
+    "max_turns": lambda c, v: replace(c, max_turns=_req_int("max_turns", v)),
+    "max_stop_continuations": lambda c, v: replace(c, max_stop_continuations=_req_int("max_stop_continuations", v)),
+    "compaction": _set_compaction,
+    "language": lambda c, v: replace(c, language=_req_str("language", v)),
+    "guards": _set_guards,
+    "memory_select": lambda c, v: replace(c, memory_select=_req_bool("memory_select", v)),
+    "memory_recall": _set_memory_recall,
+    "memory_read_only": lambda c, v: replace(c, memory_read_only=_req_bool("memory_read_only", v)),
+    "llm_judges_enabled": lambda c, v: replace(c, llm_judges_enabled=_req_bool("llm_judges_enabled", v)),
+    "default_subagent_background": lambda c, v: replace(
+        c, default_subagent_background=_req_bool("default_subagent_background", v)
+    ),
+    "memory_extraction": lambda c, v: replace(c, memory_extraction=_req_bool("memory_extraction", v)),
+    "memory_extraction_skip_external": lambda c, v: replace(
+        c, memory_extraction_skip_external=_req_bool("memory_extraction_skip_external", v)
+    ),
+    "max_depth": lambda c, v: replace(c, max_depth=_req_int("max_depth", v)),
+    "event_queue_maxsize": lambda c, v: replace(c, event_queue_maxsize=_req_int("event_queue_maxsize", v)),
+    "token_budget": _set_token_budget,
+    "repeat_failure_limit": lambda c, v: replace(c, repeat_failure_limit=_req_int("repeat_failure_limit", v)),
+    "tool_timeout_s": lambda c, v: replace(c, tool_timeout_s=_req_float("tool_timeout_s", v)),
+    "max_parallel_tools": lambda c, v: replace(c, max_parallel_tools=_req_int("max_parallel_tools", v)),
+    "max_concurrent_subagents": lambda c, v: replace(
+        c, max_concurrent_subagents=_req_int("max_concurrent_subagents", v)
+    ),
+    "max_total_subagents": lambda c, v: replace(c, max_total_subagents=_req_int("max_total_subagents", v)),
+    "max_background_tasks": lambda c, v: replace(c, max_background_tasks=_req_int("max_background_tasks", v)),
+    "max_background_tasks_explicit": lambda c, v: replace(
+        c, max_background_tasks_explicit=_req_opt_bool("max_background_tasks_explicit", v)
+    ),
+    "max_background_jobs": lambda c, v: replace(c, max_background_jobs=_req_int("max_background_jobs", v)),
+    "max_concurrent_in_progress_tasks": lambda c, v: replace(
+        c, max_concurrent_in_progress_tasks=_req_int("max_concurrent_in_progress_tasks", v)
+    ),
+}
+
+
+def _apply_config_changes(cfg: RunConfig, changes: Mapping[str, object]) -> RunConfig:
+    """Validate and apply keyword overrides onto a frozen RunConfig without Any."""
+    cur = cfg
+    for key, val in changes.items():
+        setter = _CONFIG_SETTERS.get(key)
+        if setter is None:
+            raise TypeError(f"RunConfig has no field {key!r}")
+        cur = setter(cur, val)
+    return cur
 
 
 @dataclass(eq=False)
@@ -233,13 +214,13 @@ class Agent:
     services: RuntimeServices
     scope: AgentScope
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
-    _last_reminded_state: tuple[str, str, str, bool, str] | None = field(default=None, init=False, repr=False)
+    _last_reminded_state: ReminderState | None = field(default=None, init=False, repr=False)
     _tokens: Tokens | None = field(default=None, init=False, repr=False)
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
     session_context: str = field(default="", init=False, repr=False)
     _session_open: bool = field(default=False, init=False, repr=False)
     _consolidation_task: asyncio.Task[object] | None = field(default=None, init=False, repr=False)
-    _pending_sidecar_writes: list[Callable[[], Any]] = field(default_factory=list, init=False, repr=False)
+    _pending_sidecar_writes: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False)
     _sidecar_disk_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @classmethod
@@ -301,51 +282,7 @@ class Agent:
 
     def install_hook_runners(self) -> None:
         """Bind the prompt-hook LLM runner onto services.hooks when llm_judges_enabled is active."""
-        hooks = self.services.hooks
-        if hooks.prompt_hooks_enabled is None:
-            hooks.prompt_hooks_enabled = bool(self.config.llm_judges_enabled)
-        if not hooks.prompt_hooks_enabled:
-            hooks.prompt_runner = None
-            return
-        if hooks.prompt_runner is None:
-            def _prompt_model_name() -> str:
-                pool = self.services.model_pool
-                if pool is None or not pool.is_configured:
-                    return ""
-                try:
-                    if hasattr(pool, "preview_auxiliary"):
-                        decision = pool.preview_auxiliary("hook", deferrable=False, background=False)
-                        if decision is not None:
-                            return str(getattr(decision.model, "name", "") or "")
-                    return str(getattr(pool.for_role("compact"), "name", "") or "")
-                except NoModelConfiguredError:
-                    return ""
-
-            hooks.prompt_model_name = _prompt_model_name
-
-            async def prompt_runner(prompt: str) -> str:
-                usage = self.scope.usage.root().child("hook")
-                on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
-                pool = self.services.model_pool
-                if pool is not None and hasattr(pool, "dispatch_auxiliary") and pool.is_configured:
-                    decision = await pool.dispatch_auxiliary("hook", deferrable=False, background=False)
-                    if decision is None:
-                        raise RuntimeError("hook auxiliary dispatch returned None")
-                    res = decision.reservation
-                    lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-                    shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
-                    model = pool.failover(decision.model, role="hook")
-                    try:
-                        if res is not None:
-                            async with res.hold(shared_with_lead=shared, background=False):
-                                return await ask_model(model, prompt, on_usage)
-                        return await ask_model(model, prompt, on_usage)
-                    finally:
-                        if res is not None:
-                            res.release()
-                return await ask_model(pool.failover(pool.for_role("compact"), role="hook"), prompt, on_usage)
-
-            hooks.prompt_runner = prompt_runner
+        install_hook_runners(self)
 
     @property
     def is_remote(self) -> bool:
@@ -384,32 +321,9 @@ class Agent:
 
     def take_system_reminder(self, *, today: str | None = None) -> str:
         """Return a late-bound <system-reminder> on first turn or whenever date, mode, or workspace state changes."""
-        date_str = today or time.strftime("%Y-%m-%d")
-        remote = self.services.remote
-        if remote is not None and remote.worker_info is not None:
-            remote_target = remote.canonical_uri
-            remote_workdir = remote.cwd
-            is_git_repo = bool(remote.is_git_repo)
-            workdir_str = remote_workdir or str(self.scope.workdir)
-        else:
-            remote_target = ""
-            remote_workdir = None
-            is_git_repo = (self.scope.workdir / ".git").exists()
-            workdir_str = str(self.scope.workdir)
-        state = (date_str, self.config.mode, remote_target, is_git_repo, workdir_str)
-        if self._last_reminded_state == state:
-            return ""
+        state, reminder = build_system_reminder(self, today=today, last_state=self._last_reminded_state)
         self._last_reminded_state = state
-        return system_reminder(
-            self.config.mode,
-            today=date_str,
-            is_lead=self.scope.is_lead,
-            workdir=self.scope.workdir,
-            is_git_repo=is_git_repo,
-            remote_target=remote_target or None,
-            remote_workdir=remote_workdir,
-            remote_is_git_repo=is_git_repo if remote_target else None,
-        )
+        return reminder
 
     async def begin_session(self, source: str) -> list[ev.HookRan]:
         origin = HookOrigin(self.scope.session, self.scope.name, self.scope.depth)
@@ -421,42 +335,12 @@ class Agent:
         self,
         reason: str,
         *,
-        snapshot_messages: Sequence[dict[str, Any]] | None = None,
+        snapshot_messages: Sequence[Mapping[str, object]] | None = None,
     ) -> list[ev.HookRan]:
         if not self._session_open:
             return []
         if self.scope.is_lead and self.config.memory_extraction:
-            pool = self.services.model_pool
-            lease = None
-            gated_by_scheduler = False
-            if pool is not None and hasattr(pool, "scheduler"):
-                mem_model: object = None
-                if hasattr(pool, "preview_auxiliary"):
-                    decision = pool.preview_auxiliary("memory", deferrable=True, background=True)
-                    if decision is not None:
-                        mem_model = decision.model
-                if mem_model is None:
-                    try:
-                        mem_model = pool.for_role("memory")
-                    except NoModelConfiguredError:
-                        mem_model = self.lead_model
-                if mem_model is not None:
-                    mem_key, mem_cap, mem_iso = pool.scheduler_target_for(mem_model)
-                    lead_key, _, _ = pool.scheduler_target_for(self.lead_model)
-                    isolated = mem_iso or (bool(lead_key) and bool(mem_key) and mem_key != lead_key)
-                    gated_by_scheduler = bool(mem_key) and not isolated
-                    lease = pool.scheduler.try_acquire_idle(
-                        mem_key,
-                        mem_cap,
-                        kv_isolated=isolated,
-                        session_boundary=True,
-                        task_id=f"{self.scope.name}:memory_wal_p3",
-                    )
-            if lease is not None:
-                async with lease:
-                    await self.run_memory_extraction("session_end", messages=snapshot_messages)
-            elif not gated_by_scheduler:
-                await self.run_memory_extraction("session_end", messages=snapshot_messages)
+            await run_session_end_memory(self, snapshot_messages=snapshot_messages)
         self._session_open = False
         self.session_context = ""
         events = await self.services.hooks.session_end(
@@ -469,62 +353,35 @@ class Agent:
         context, self.session_context = self.session_context, ""
         return context
 
+    async def cancel_supervision_tree(self, *, reason: str = "user_cancelled") -> tuple[object, ...]:
+        """Cancel active subagents, shell jobs, barriers, approvals, and Lead's unclaimed inbox items."""
+        return await cancel_supervision_tree(self, reason=reason)
+
     def take_memory_notices(self) -> list[str]:
         return self.services.memory_extractor.take_notices() if self.scope.is_lead else []
 
-    def _memory_stores_and_headers(self) -> tuple[Sequence[Any], Sequence[Any]]:
-        proj = self.services.project
-        if proj is not None and proj.memory_stores:
-            return proj.memory_stores, proj.memories
-        return self.services.permissions.memory_stores, ()
+    def _memory_stores_and_headers(self) -> tuple[Sequence[FileMemoryStore], Sequence[MemoryHeader]]:
+        return memory_stores_and_headers(self)
 
     def _schedule_post_extraction_consolidation(self, res: ExtractionResult | None) -> None:
-        if res is None or not res.written_project or not self.scope.is_lead or self.config.memory_read_only:
-            return
-        stores, _ = self._memory_stores_and_headers()
-        proj_store = next((s for s in stores if s.scope == "project"), None)
-        if proj_store is None:
-            return
-        existing = self._consolidation_task
-        if existing is not None and not existing.done():
-            return
-
-        async def _run() -> object:
-            try:
-                return await maybe_consolidate_project_store(
-                    proj_store,
-                    self.services.model_pool,
-                    workspace_root=self.scope.workdir,
-                    session=self.scope.session,
-                )
-            except asyncio.CancelledError:
-                raise
-            except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
-                try:
-                    self.scope.session.log("memory_consolidation_error", error=f"{type(exc).__name__}: {exc}")
-                except OSError:
-                    pass
-                return None
-
-        try:
-            task = asyncio.get_running_loop().create_task(_run())
-        except RuntimeError:
-            return
-        self._consolidation_task = task
+        schedule_post_extraction_consolidation(self, res, consolidate_fn=maybe_consolidate_project_store)
 
     async def run_memory_extraction(
         self,
         boundary: ExtractionBoundary,
         *,
-        messages: Sequence[dict[str, Any]] | None = None,
+        messages: Sequence[Mapping[str, object]] | None = None,
     ) -> ExtractionResult | None:
         if not (self.scope.is_lead and self.config.memory_extraction and not self.config.memory_read_only):
             return None
         stores, headers = self._memory_stores_and_headers()
         self.services.memory_extractor.enabled = True
         self.services.memory_extractor.skip_external_taint = self.config.memory_extraction_skip_external
+        source_messages: Sequence[Mapping[str, object]] = (
+            self.scope.session.messages if messages is None else messages
+        )
         res = await self.services.memory_extractor.extract(
-            messages=self.scope.session.messages if messages is None else messages,
+            messages=source_messages,
             stores=stores,
             pool=self.services.model_pool,
             boundary=boundary,
@@ -558,18 +415,18 @@ class Agent:
             self.scope.session.record(e)
         return events
 
-    def reconfigure(self, **changes: Any) -> None:
+    def reconfigure(self, **changes: object) -> None:
         if "memory_recall" in changes and "memory_select" not in changes:
             changes["memory_select"] = changes["memory_recall"] != "index_only"
         elif "memory_select" in changes and "memory_recall" not in changes:
             changes["memory_recall"] = "auto" if changes["memory_select"] else "index_only"
-        shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
+        before_prompt = _prompt_config_snapshot(self.config)
         strategy = self.config.compaction.strategy
-        before = {k: getattr(self.config, k) for k in changes if k in PROMPT_CONFIG_FIELDS}
-        self.config = replace(self.config, **changes)
-        if shown:
+        self.config = _apply_config_changes(self.config, changes)
+        after_prompt = _prompt_config_snapshot(self.config)
+        if after_prompt != before_prompt:
             self.refresh_system_prompt()
-            if any(k != "mode" and getattr(self.config, k) != old for k, old in before.items()):
+            if any(k != "mode" and after_prompt[k] != before_prompt[k] for k in after_prompt):
                 self.discard_sidecar("system prompt changed")
         if self.config.compaction.strategy != strategy:
             self.discard_sidecar("compaction strategy changed")
@@ -585,44 +442,7 @@ class Agent:
             )
 
     def check_scope(self) -> CheckScope:
-        session = self.scope.session
-        trace = session.trace
-        roots: list[Path] = []
-        if bool(getattr(session, "persist", False)):
-            layout = getattr(session, "layout", None)
-            spills_dir = getattr(layout, "spills_dir", None)
-            if isinstance(spills_dir, Path):
-                roots.append(spills_dir)
-        ephemeral = getattr(session, "ephemeral_root", None)
-        if isinstance(ephemeral, Path) and ephemeral not in roots:
-            roots.append(ephemeral)
-        base_read_roots = tuple(roots)
-        remote = self.services.remote
-        if remote is not None and remote.worker_info is not None:
-            return CheckScope(
-                self.config.mode,
-                self.scope.workdir,
-                trace.root / "outputs" if trace is not None else None,
-                self.config.deny_asks,
-                is_lead=self.scope.is_lead,
-                memory_read_only=self.config.memory_read_only,
-                extra_read_roots=base_read_roots,
-                remote_workdir=remote.cwd,
-                remote_home=remote.home,
-                remote_repo_root=remote.git_root,
-                remote_platform=remote.platform or "linux",
-            )
-        project = self.services.project
-        skill_read_roots = project.verified_skill_read_roots() if project is not None else ()
-        return CheckScope(
-            self.config.mode,
-            self.scope.workdir,
-            trace.root / "outputs" if trace is not None else None,
-            self.config.deny_asks,
-            is_lead=self.scope.is_lead,
-            memory_read_only=self.config.memory_read_only,
-            extra_read_roots=base_read_roots + skill_read_roots,
-        )
+        return build_check_scope(self)
 
     def window_tokens(self) -> int:
         fact = getattr(self.lead_model, "window", None)
@@ -666,33 +486,7 @@ class Agent:
 
     def discard_sidecar(self, reason: str, *, defer_disk: bool = False) -> Callable[[], None] | None:
         """Cancel and drop the background Summary, pending or ready."""
-        sidecar, self.sidecar = self.sidecar, None
-        if sidecar is None:
-            return None
-        with self._sidecar_disk_lock:
-            before = len(self._pending_sidecar_writes)
-        if defer_disk and accepts_kwarg(sidecar.discard, "defer_disk"):
-            sidecar.discard(reason, defer_disk=True)
-        else:
-            sidecar.discard(reason)
-        if not defer_disk:
-            return None
-        with self._sidecar_disk_lock:
-            queued = list(self._pending_sidecar_writes[before:])
-        if not queued:
-            return None
-
-        def _flush() -> None:
-            to_run: list[Callable[[], Any]] = []
-            with self._sidecar_disk_lock:
-                for fn in queued:
-                    if fn in self._pending_sidecar_writes:
-                        self._pending_sidecar_writes.remove(fn)
-                        to_run.append(fn)
-            for fn in to_run:
-                fn()
-
-        return _flush
+        return discard_sidecar_state(self, reason, defer_disk=defer_disk)
 
     def flush_pending_sidecar_disk(self) -> None:
         """Flush any sidecar trace JSON / log writes deferred by optimistic clear."""
@@ -704,61 +498,7 @@ class Agent:
 
     def sidecar_changed(self, sidecar: Sidecar, *, defer_disk: bool = False) -> Callable[[], None] | None:
         """Log and track every Sidecar state transition."""
-        session = self.scope.session
-        log_fields: dict[str, Any] = {
-            "agent": self.scope.name,
-            "state": sidecar.state.value,
-            "snapshot": sidecar.snapshot,
-            "error": redact(sidecar.error),
-            "reason": sidecar.reason,
-        }
-        deferred: list[Callable[[], Any]] = []
-        if defer_disk:
-            if accepts_kwarg(session.log, "defer_disk"):
-                session.log("sidecar", defer_disk=True, **log_fields)
-            else:
-                deferred.append(lambda: session.log("sidecar", **log_fields))
-            if session.trace is not None and sidecar.state is not SidecarState.PENDING:
-                trace_root = session.trace.root
-                deferred.append(lambda: precompute.write_sidecar_json(trace_root, sidecar))
-            if deferred:
-                def _write_deferred() -> None:
-                    for fn in deferred:
-                        fn()
-
-                with self._sidecar_disk_lock:
-                    self._pending_sidecar_writes.append(_write_deferred)
-        else:
-            session.log("sidecar", **log_fields)
-            if session.trace is not None and sidecar.state is not SidecarState.PENDING:
-                precompute.write_sidecar_json(session.trace.root, sidecar)
-        reg = self.services.agent_registry
-        if sidecar.state is SidecarState.PENDING:
-            if not sidecar.activity_id:
-                sidecar.activity_id = f"summary-{id(sidecar)}"
-
-            def _cancel_sidecar() -> None:
-                sidecar.discard("cancelled by user")
-
-            reg.register_activity(
-                sidecar.activity_id,
-                kind="summary",
-                model=sidecar.model,
-                summary=f"預先摘要 ({sidecar.snapshot} 則)",
-                cancel_fn=_cancel_sidecar,
-            )
-        elif sidecar.activity_id:
-            if sidecar.state is SidecarState.READY:
-                reg.finish_activity(sidecar.activity_id, status=DONE, summary="背景摘要就緒")
-            elif sidecar.state is SidecarState.FAILED:
-                err = redact(sidecar.error).strip().splitlines()[0][:80] if sidecar.error else "摘要失敗"
-                reg.finish_activity(sidecar.activity_id, status=FAILED, summary=err)
-            elif sidecar.state is SidecarState.DISCARDED:
-                reason = sidecar.reason.strip()[:80] if sidecar.reason else "已取消"
-                reg.finish_activity(sidecar.activity_id, status=STOPPED, summary=reason)
-        if defer_disk and deferred:
-            return self._pending_sidecar_writes[-1]
-        return None
+        return handle_sidecar_changed(self, sidecar, defer_disk=defer_disk)
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         attach_tasks(self, store, reminder_every=reminder_every)
@@ -850,22 +590,7 @@ class Agent:
         )
 
     def hides_tool(self, tool: Tool) -> bool:
-        if tool.name in _PLAN_MODE_TOOLS:
-            if (
-                not self.scope.is_lead
-                or self.scope.approve_plan_exit is None
-                or self.scope.on_mode_change is None
-                or never_asks(self.config.mode, self.config.deny_asks)
-            ):
-                return True
-            return self.services.permissions.hidden_from_model(tool)
-        if tool.name in _LEAD_WORKTREE_TOOLS and not self.scope.is_lead:
-            return True
-        if tool.needs_user and self.scope.ask_user is None:
-            return True
-        if self.config.mode == "plan" and self.services.permissions.hidden_in_plan(tool):
-            return True
-        return self.services.permissions.hidden_from_model(tool)
+        return hides_tool(self, tool)
 
     def system_prompt_blocks(self) -> list[Block]:
         """Return the frozen system prompt blocks, rebuilding only when tool names change or invalidated."""
@@ -880,69 +605,17 @@ class Agent:
         self._frozen_prompt = None
 
     def static_prefix_blocks(self) -> tuple[Block, ...]:
-        dynamic = ("額外上下文（system_prompt_extra）", "延遲載入工具目錄", "權限模式", "plan 模式提示", "auto 模式提示")
-        prefix: list[Block] = []
-        for block in self.system_prompt_blocks():
-            if block.name in dynamic:
-                break
-            prefix.append(block)
-        return tuple(prefix)
+        return static_prefix_blocks(self.system_prompt_blocks())
 
     def _build_system_prompt_blocks(self) -> list[Block]:
-        cfg, scope = self.config, self.scope
-        if scope.inherited_static_prefix is not None:
-            blocks = list(scope.inherited_static_prefix)
-        else:
-            remote = self.services.remote
-            if remote is not None and remote.worker_info is not None:
-                blocks = static_system_blocks(
-                    scope.workdir,
-                    shell=Shell("bash", remote.shell_label),
-                    language=cfg.language,
-                    context_tokens=self.window_tokens(),
-                    lean=not scope.include_skills and not scope.include_memory,
-                    remote_target=remote.canonical_uri,
-                    remote_workdir=remote.cwd,
-                    remote_platform=remote.platform or "linux",
-                    remote_is_git_repo=remote.is_git_repo,
-                )
-            else:
-                blocks = static_system_blocks(
-                    scope.workdir,
-                    language=cfg.language,
-                    context_tokens=self.window_tokens(),
-                    lean=not scope.include_skills and not scope.include_memory,
-                )
-            if self.services.project:
-                blocks += self.services.project.section_texts(
-                    tool_names=scope.tools.names(),
-                    context_tokens=self.window_tokens(),
-                    include_skills=scope.include_skills,
-                    include_memory=scope.include_memory,
-                    memory_read_only=cfg.memory_read_only,
-                )
-        if scope.system_prompt_extra.strip():
-            blocks.append(Block("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))
-        catalog = scope.tools.render_deferred_catalog(self.hides_tool)
-        if catalog:
-            blocks.append(Block("延遲載入工具目錄", catalog))
-        return blocks
+        return build_system_prompt_blocks(self)
 
     def system_prompt(self) -> str:
         return "\n\n".join(text for _, text in self.system_prompt_blocks())
 
-    def main_request(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def main_request(self) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
         """Return messages and tool schemas for the next main model request."""
-        session = self.scope.session
-        messages: list[dict[str, object]] = [
-            {"role": "system", "content": self.system_prompt()},
-            *hydrate_messages(
-                session.model_messages(),
-                session_id=session.id,
-                attachments_dir=session.layout.attachments_dir,
-            ),
-        ]
-        return messages, self.scope.tools.schemas(include_deferred=False, hide=self.hides_tool)
+        return build_main_request(self)
 
     def system_prompt_without_mode(self) -> str:
         """The frozen system prompt (mode and date now live in late-bound <system-reminder> blocks)."""

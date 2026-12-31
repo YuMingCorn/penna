@@ -19,6 +19,7 @@ import stat
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -271,7 +272,33 @@ def _target_project_dirs(
     return [(proj_dir.name, proj_dir)]
 
 
-def _session_effective_mtime(layout: SessionLayout) -> float:
+def _index_legacy_siblings(proj_dir: Path) -> dict[str, list[Path]]:
+    siblings: dict[str, list[Path]] = {}
+    try:
+        with os.scandir(proj_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith((".jsonl", ".lock")):
+                    continue
+                dot = name.find(".")
+                if dot <= 0:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                siblings.setdefault(name[:dot], []).append(Path(entry.path))
+    except OSError:
+        pass
+    return siblings
+
+
+def _session_effective_mtime(
+    layout: SessionLayout,
+    *,
+    siblings: Sequence[Path] | None = None,
+) -> float:
     latest = layout.wal_path.stat().st_mtime
     if layout.is_bundle and layout.subagents_dir.is_dir():
         for child in layout.subagents_dir.glob("*.jsonl"):
@@ -281,30 +308,54 @@ def _session_effective_mtime(layout: SessionLayout) -> float:
                 continue
             if mt > latest:
                 latest = mt
-    elif not layout.is_bundle and layout.sessions_root.is_dir():
-        prefix = f"{layout.session_id}."
-        for child in layout.sessions_root.iterdir():
-            if child.name.startswith(prefix) and child.suffix == ".jsonl" and child.is_file():
-                try:
-                    mt = child.stat().st_mtime
-                except OSError:
-                    continue
-                if mt > latest:
-                    latest = mt
+    elif not layout.is_bundle:
+        if siblings is not None:
+            for child in siblings:
+                if child.suffix == ".jsonl" and child != layout.wal_path:
+                    try:
+                        mt = child.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mt > latest:
+                        latest = mt
+        elif layout.sessions_root.is_dir():
+            prefix = f"{layout.session_id}."
+            for child in layout.sessions_root.iterdir():
+                if child.name.startswith(prefix) and child.suffix == ".jsonl" and child.is_file():
+                    try:
+                        mt = child.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mt > latest:
+                        latest = mt
     return latest
 
 
-def _session_size_bytes(layout: SessionLayout) -> int:
+def _session_size_bytes(
+    layout: SessionLayout,
+    *,
+    siblings: Sequence[Path] | None = None,
+) -> int:
     if layout.is_bundle and layout.bundle_dir is not None:
         return _tree_size_bytes(layout.bundle_dir)
     total = _tree_size_bytes(layout.wal_path)
     total += _tree_size_bytes(layout.lock_path)
     total += _tree_size_bytes(layout.wal_path.with_name(f"{layout.session_id}.{CONTROLLER_LEASE_FILENAME}"))
-    prefix = f"{layout.session_id}."
-    if layout.sessions_root.is_dir():
+    if siblings is not None:
+        for entry in siblings:
+            if entry != layout.wal_path and entry != layout.lock_path:
+                total += _tree_size_bytes(entry)
+    elif layout.sessions_root.is_dir():
+        prefix = f"{layout.session_id}."
         try:
             for entry in layout.sessions_root.iterdir():
-                if entry.name.startswith(prefix) and entry.suffix in (".jsonl", ".lock") and entry.is_file():
+                if (
+                    entry.name.startswith(prefix)
+                    and entry.suffix in (".jsonl", ".lock")
+                    and entry != layout.wal_path
+                    and entry != layout.lock_path
+                    and entry.is_file()
+                ):
                     total += _tree_size_bytes(entry)
         except OSError:
             pass
@@ -374,19 +425,29 @@ def plan_gc(
         except OSError as exc:
             errors.append(f"{proj_dir}: {exc}")
             continue
+        legacy_siblings = (
+            _index_legacy_siblings(proj_dir)
+            if any(not lay.is_bundle for lay in layouts)
+            else None
+        )
         for layout in layouts:
             label = f"{project_key}/{layout.session_id}" if all_projects else layout.session_id
             if inspect_controller(layout) is not None:
                 skipped_active.append(label)
                 continue
+            sibs = (
+                legacy_siblings.get(layout.session_id, ())
+                if (legacy_siblings is not None and not layout.is_bundle)
+                else None
+            )
             try:
-                mtime = _session_effective_mtime(layout)
+                mtime = _session_effective_mtime(layout, siblings=sibs)
             except OSError as exc:
                 errors.append(f"{label}: {exc}")
                 continue
             if cutoff is not None and mtime >= cutoff:
                 continue
-            size_bytes = _session_size_bytes(layout)
+            size_bytes = _session_size_bytes(layout, siblings=sibs)
             trace_dir, trace_bytes = _resolve_trace_dir(
                 proj_dir,
                 layout.session_id,
@@ -417,8 +478,14 @@ def plan_gc(
 
 def _safe_delete_trace_dir(target: Path, label: str) -> None:
     tombstone = target.parent / f"{DELETING_PREFIX}{label}-{uuid.uuid4().hex[:8]}"
-    os.replace(target, tombstone)
-    shutil.rmtree(tombstone)
+    try:
+        os.replace(target, tombstone)
+    except FileNotFoundError:
+        return
+    try:
+        shutil.rmtree(tombstone)
+    except FileNotFoundError:
+        return
 
 
 def run_gc(

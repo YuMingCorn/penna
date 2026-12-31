@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
-from typing import Any
 
 from penna.model.client import OPENAI_EFFORT_LEVELS
 from penna.model.dialect import EngineProbe
@@ -99,7 +98,7 @@ def _gemini_uses_thinking_level(model_name: str) -> bool:
 class ServerCapabilities:
     supported_decoding_params: frozenset[str]
     effort_levels: tuple[str, ...]
-    server_defaults: dict[str, Any] = field(default_factory=dict)
+    server_defaults: dict[str, object] = field(default_factory=dict)
     context_ceiling: int | None = None
     probed_slots: int | None = None
     probed_models: tuple[str, ...] = ()

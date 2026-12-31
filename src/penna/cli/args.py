@@ -11,6 +11,7 @@ from penna.config.modes import MODE_ALIASES, MODES
 TYPE_CHECKING = False   # 型別檢查器認得這個名稱
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Sequence
 
 SUBCOMMANDS = {"config": "/config", "skills": "/skills", "plugin": "/plugins", "plugins": "/plugins"}
 OUTPUT_FORMATS = ("text", "json", "stream-json")
@@ -294,7 +295,7 @@ def default_args(*, trust: bool = False) -> argparse.Namespace:
     )
 
 
-def parse_args(argv=None) -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     import argparse
 
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -346,7 +347,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         sub_name = raw[sub_idx].lower()
         ns = p.parse_args(raw[:sub_idx])
         ns._tui_conflict = _has_tui_conflict(raw[:sub_idx])
-        rest, it = [], iter(raw[sub_idx + 1:])
+        rest: list[str] = []
+        it = iter(raw[sub_idx + 1:])
         for a in it:
             is_config_set_value = (
                 sub_name in ("config", "settings")

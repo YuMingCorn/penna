@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -215,8 +215,8 @@ class RoleModel:
 
     def stream(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
         *,
         output_schema: OutputSchema | None = None,
         sampling: Sampling | None = None,
@@ -243,8 +243,8 @@ class FailoverModel:
 
     def stream(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
         *,
         output_schema: OutputSchema | None = None,
         sampling: Sampling | None = None,
@@ -1016,10 +1016,10 @@ class ModelPool:
     def stream_role(
         self,
         role: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
         *,
-        served: dict[str, Any] | None = None,
+        served: dict[str, object] | None = None,
         notify: Callable[[ev.Notice], None] | None = None,
         on_retry: RetryCallback | None = None,
         output_schema: OutputSchema | None = None,
@@ -1039,11 +1039,11 @@ class ModelPool:
     def stream_with_fallback(
         self,
         model: ModelClient | None,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
         *,
         role: str,
-        served: dict[str, Any] | None = None,
+        served: dict[str, object] | None = None,
         notify: Callable[[ev.Notice], None] | None = None,
         on_retry: RetryCallback | None = None,
         output_schema: OutputSchema | None = None,
@@ -1141,9 +1141,9 @@ class ModelPool:
         self,
         primary: str,
         overrides: Sampling | None,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        served: dict[str, Any] | None,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        served: dict[str, object] | None,
         notify: Callable[[ev.Notice], None] | None,
         role: str,
         *,
@@ -1191,7 +1191,7 @@ class ModelPool:
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
                         yield n
                 return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - failover classifier inspects arbitrary provider errors
                 if not is_failover_error(exc):
                     raise
                 outcome_recorded = True

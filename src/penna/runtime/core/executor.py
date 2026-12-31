@@ -6,14 +6,14 @@ import asyncio
 import json
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
-    Any,
     NamedTuple,
+    TypeVar,
 )
 
 from penna.config.defaults import int_constant
@@ -42,8 +42,10 @@ DONT_ASK_NOTE = ("This call was not run: dontAsk mode does not ask the user. Do 
                  "or tell the user it needs approval.")
 # 判定本身就是拒絕、沒有人可問的來源：模式（plan、dontAsk）、deny 規則、硬拒絕清單。hook 與分類器的判定會變，不算
 POLICY_DENIAL_SOURCES = frozenset({"mode", "rule", "hard_deny"})
-CheckPermission = Callable[[Tool, dict[str, Any], list[dict[str, Any]]], Awaitable[Decision]]
+CheckPermission = Callable[[Tool, dict[str, object], Sequence[Mapping[str, object]]], Awaitable[Decision]]
 CallKey = tuple[str, str]
+_T = TypeVar("_T")
+_PendingFuture = asyncio.Future[bool] | asyncio.Future[ToolOutput] | asyncio.Future[object]
 
 
 @dataclass
@@ -54,7 +56,7 @@ class CallBreaker:
     policy_denials: dict[CallKey, tuple[str, int]] = field(default_factory=dict)
 
     @staticmethod
-    def key(name: str, args: dict[str, Any] | None, raw_args: str) -> CallKey:
+    def key(name: str, args: dict[str, object] | None, raw_args: str) -> CallKey:
         if args is None:
             return name, raw_args
         return name, json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
@@ -132,16 +134,16 @@ class ToolCallState:
     id: str
     name: str
     raw_args: str
-    args: dict[str, Any] | None = None
+    args: dict[str, object] | None = None
     error: str | None = None
     allowed: bool = False
-    extra_content: dict[str, Any] | None = None
+    extra_content: dict[str, object] | None = None
     result: ToolOutput | None = None
     index: int = -1
     hook_context: str = ""
     decision: CallDecision = CallDecision("", "", "")
     circuit_key: CallKey | None = None
-    guard_args: dict[str, Any] | None = None
+    guard_args: dict[str, object] | None = None
 
 
 class EventQueue:
@@ -247,11 +249,11 @@ def _carries_no_arguments(compact: str) -> bool:
     return isinstance(value, (bool, int, float)) or value == ""
 
 
-def _canonical(args: dict[str, Any]) -> str:
+def _canonical(args: dict[str, object]) -> str:
     return json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
+def _strict_args(tool: Tool, raw_args: str) -> dict[str, object] | None:
     try:
         args = loads_untrusted(raw_args or "{}")
     except ValueError:
@@ -267,7 +269,7 @@ def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
     return fitted
 
 
-def _parse_call_args(tool: Tool, raw_args: str) -> dict[str, Any]:
+def _parse_call_args(tool: Tool, raw_args: str) -> dict[str, object]:
     stripped = (raw_args or "").strip()
     if stripped.lower() in _DEGENERATE_EMPTY_ARGS:
         return {}
@@ -290,28 +292,28 @@ def _invalid_arguments(tool: Tool, problems: list[str], registry: ToolRegistry) 
     return text
 
 
-def _may_change_files(tool: Tool, args: dict[str, Any] | None, mode: str) -> bool:
+def _may_change_files(tool: Tool, args: dict[str, object] | None, mode: str) -> bool:
     try:
         return tool.changes_files(args or {}, mode)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - fail-safe isolation for tool predicate callback
         return True
 
 
-def _read_only(tool: Tool | None, args: dict[str, Any] | None) -> bool:
+def _read_only(tool: Tool | None, args: dict[str, object] | None) -> bool:
     if tool is None or args is None:
         return False
     try:
         return bool(tool.is_read_only(args))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - fail-safe isolation for tool predicate callback
         return False
 
 
-def _parallel_safe(tool: Tool | None, args: dict[str, Any] | None) -> bool:
+def _parallel_safe(tool: Tool | None, args: dict[str, object] | None) -> bool:
     if tool is None or args is None:
         return False
     try:
         return bool(tool.is_parallel_safe(args))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - fail-safe isolation for tool predicate callback
         return False
 
 
@@ -321,15 +323,15 @@ class _Prepared:
     id: str
     name: str
     raw_args: str
-    args: dict[str, Any]
-    run_args: dict[str, Any] | None = None
+    args: dict[str, object]
+    run_args: dict[str, object] | None = None
     gate: ToolGate | None = None
     hook_events: list[ev.HookRan] = field(default_factory=list)
     decision: Decision | None = None
     validation_error: str | None = None
     prep: asyncio.Future[bool] | None = None
     task: asyncio.Future[ToolOutput] | None = None
-    thread_task: asyncio.Future[Any] | None = None
+    thread_task: asyncio.Future[str | ToolOutput] | None = None
     scope: CheckScope | None = None
 
 
@@ -371,9 +373,9 @@ class StreamingToolExecutor:
         self._prefix_ok = True
         self._tail: _Prepared | None = None
         self._closed = False
-        self._running: set[asyncio.Future[Any]] = set()
+        self._running: set[asyncio.Future[object]] = set()
         # 一般（非提前啟動）同步工具的執行緒：cancel() 時要等它結束
-        self._threads: set[asyncio.Future[Any]] = set()
+        self._threads: set[asyncio.Future[str | ToolOutput]] = set()
 
     @property
     def is_lead(self) -> bool:
@@ -396,7 +398,9 @@ class StreamingToolExecutor:
             return scope
         return self.agent.check_scope()
 
-    async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
+    async def _check_permission(
+        self, tool: Tool, args: dict[str, object], messages: Sequence[Mapping[str, object]]
+    ) -> Decision:
         agent = self.agent
         return await agent.services.permissions.decide_async(agent.check_scope(), tool, args, messages)
 
@@ -482,8 +486,10 @@ class StreamingToolExecutor:
             on_progress=progress,
         )
 
-    def _pending(self) -> list[asyncio.Future[Any]]:
-        early = [t for p in self._launched.values() for t in (p.prep, p.task) if t is not None]
+    def _pending(self) -> list[_PendingFuture]:
+        early: list[_PendingFuture] = [
+            t for p in self._launched.values() for t in (p.prep, p.task) if t is not None
+        ]
         return [t for t in (*early, *self._running) if not t.done()]
 
     def adopt_finished_early_results(self, calls: list[ToolCallState]) -> None:
@@ -532,7 +538,7 @@ class StreamingToolExecutor:
         if threads:
             await settle(threads)
 
-    def _claim(self, c: ToolCallState, args: dict[str, Any] | None = None) -> _Prepared | None:
+    def _claim(self, c: ToolCallState, args: dict[str, object] | None = None) -> _Prepared | None:
         p = self._launched.get(c.index)
         if p is None or (p.id, p.name) != (c.id, c.name):
             return None
@@ -569,7 +575,7 @@ class StreamingToolExecutor:
         elif brk.strategy_note:
             c.error = f"{c.error}\n{brk.strategy_note}"
 
-    async def finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
+    async def finish(self, calls: list[ToolCallState]) -> AsyncIterator[ev.Event | Forwarded]:
         try:
             async for e in self._finish(calls):
                 yield e
@@ -583,8 +589,9 @@ class StreamingToolExecutor:
         elif brk.strategy_note:
             c.error = f"{c.error}\n{brk.strategy_note}"
 
-    async def _finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
+    async def _finish(self, calls: list[ToolCallState]) -> AsyncIterator[ev.Event | Forwarded]:
         claimed: dict[int, _Prepared] = {}
+        event: ev.Event | Forwarded
         async for event in self._parse_and_claim_calls(calls, claimed):
             yield event
         async for event in self._gate_and_resolve_permissions(calls, claimed):
@@ -632,7 +639,7 @@ class StreamingToolExecutor:
 
     async def _gate_and_resolve_permissions(
         self, calls: list[ToolCallState], claimed: dict[int, _Prepared]
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncIterator[ev.Event]:
         for pos, c in enumerate(calls):
             if c.error:
                 continue
@@ -688,7 +695,7 @@ class StreamingToolExecutor:
 
     async def _dispatch_batches(
         self, calls: list[ToolCallState], claimed: dict[int, _Prepared]
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncIterator[ev.Event | Forwarded]:
         batches: list[list[ToolCallState]] = []
         last_parallel = False
         for c in calls:
@@ -733,7 +740,7 @@ class StreamingToolExecutor:
                 async for e in self._complete(c):
                     yield e
 
-    async def _complete(self, c: ToolCallState) -> AsyncIterator[Any]:
+    async def _complete(self, c: ToolCallState) -> AsyncIterator[ev.Event | Forwarded]:
         result = c.result
         if result is None:   # bounded_gather 正常結束 = 每個呼叫都有結果
             raise RuntimeError(f"tool call {c.id} finished without a result")
@@ -769,7 +776,7 @@ class StreamingToolExecutor:
         self,
         c: ToolCallState,
         tool: Tool,
-        args: dict[str, Any],
+        args: dict[str, object],
         key: CallKey,
         *,
         reason: str,
@@ -902,13 +909,13 @@ class StreamingToolExecutor:
             if cp is not None:
                 self.session.log("checkpoint", **cp.record())
 
-    async def _drain_while(self, aw: Awaitable[Any]) -> AsyncIterator[Any]:
+    async def _drain_while(self, aw: Awaitable[object]) -> AsyncIterator[object]:
         runner = asyncio.ensure_future(aw)
         self._running.add(runner)
         runner.add_done_callback(self._running.discard)
         wake = asyncio.Event()
 
-        def _on_done(_fut: asyncio.Future[Any]) -> None:
+        def _on_done(_fut: asyncio.Future[object]) -> None:
             wake.set()
 
         runner.add_done_callback(_on_done)
@@ -935,7 +942,7 @@ class StreamingToolExecutor:
             yield Forwarded(self.queue.get_nowait())
         yield result
 
-    async def _post(self, c: ToolCallState) -> AsyncIterator[Any]:
+    async def _post(self, c: ToolCallState) -> AsyncIterator[ev.Event | Forwarded]:
         if not c.allowed or c.error or c.result is None:
             return
         tool = self.registry.get(c.name)
@@ -978,13 +985,13 @@ class StreamingToolExecutor:
         if tool is None or c.args is None:
             return ToolOutput(f"Error: unknown tool {c.name!r}", True)
 
-        def on_thread(fut: asyncio.Future[Any]) -> None:
+        def on_thread(fut: asyncio.Future[str | ToolOutput]) -> None:
             self._threads.add(fut)
 
         return await self._run_tool(tool, c.args, self._call_ctx(c.id, c.name), on_thread=on_thread)
 
-    async def _run_tool(self, tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
-                        on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:
+    async def _run_tool(self, tool: Tool, args: dict[str, object], tctx: ToolContext, *,
+                        on_thread: Callable[[asyncio.Future[str | ToolOutput]], None] | None = None) -> ToolOutput:
         limit = tool.timeout_s if tool.timeout_s is not None else self.agent.config.tool_timeout_s
         async with self._slots:
             self.session.log("tool_started", tool_call_id=tctx.tool_call_id, name=tool.name,
@@ -1020,12 +1027,12 @@ class StreamingToolExecutor:
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 
-def _sync_runner(run: Runner) -> Callable[[dict[str, Any], ToolContext], str | ToolOutput] | None:
+def _sync_runner(run: Runner) -> Callable[[dict[str, object], ToolContext], str | ToolOutput] | None:
     fn = getattr(run, "sync_fn", None)
     if not callable(fn):
         return None
 
-    def _call(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+    def _call(args: dict[str, object], ctx: ToolContext) -> str | ToolOutput:
         res = fn(args, ctx)
         if not isinstance(res, (str, ToolOutput)):
             raise TypeError(f"sync tool runner must return str or ToolOutput, got {type(res).__name__}")
@@ -1034,13 +1041,13 @@ def _sync_runner(run: Runner) -> Callable[[dict[str, Any], ToolContext], str | T
     return _call
 
 
-def _discard_task_exception(task: asyncio.Future[Any]) -> None:
+def _discard_task_exception(task: asyncio.Future[_T]) -> None:
     if not task.cancelled():
         task.exception()
 
 
-async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
-                     on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:
+async def _call_tool(tool: Tool, args: dict[str, object], tctx: ToolContext, *,
+                     on_thread: Callable[[asyncio.Future[str | ToolOutput]], None] | None = None) -> ToolOutput:
     try:
         if on_thread is not None and tctx.remote is None and (sync_fn := _sync_runner(tool.run)) is not None:
             inner = asyncio.ensure_future(asyncio.to_thread(sync_fn, args, tctx))
@@ -1051,7 +1058,7 @@ async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
             res = await tool.run(args, tctx)
     except asyncio.CancelledError:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - isolate arbitrary tool execution errors into ToolOutput
         trace = getattr(tctx.session, "trace", None)
         if trace is not None:
             trace.record_error(e, component="executor", operation=f"tool:{tool.name}",

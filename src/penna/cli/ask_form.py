@@ -57,8 +57,9 @@ def parse_reply(raw: str, q: ev.Question) -> ev.QuestionAnswer:
         if len(tokens) == 1 and all(part.isdecimal() for part in typed.split()):
             tokens = typed.split()
         chosen = [_option_for(t, q) for t in tokens]
-        if tokens and all(c is not None for c in chosen):
-            return ev.QuestionAnswer(header=q.header, question=q.question, selected=list(dict.fromkeys(chosen)))
+        matched = [c for c in chosen if c is not None]
+        if tokens and len(matched) == len(chosen):
+            return ev.QuestionAnswer(header=q.header, question=q.question, selected=list(dict.fromkeys(matched)))
     return ev.QuestionAnswer(header=q.header, question=q.question, text=typed)
 
 
@@ -96,7 +97,13 @@ class QuestionForm:
         self.cursor = [0] * n
         self.picked: list[set[int]] = [set() for _ in range(n)]
         self.skipped = [False] * n
-        self.fields = [Buffer(multiline=False, on_text_changed=lambda _buffer, i=i: self._text_changed(i)) for i in range(n)]
+        def _make_field(index: int) -> Buffer:
+            def _on_changed(_buffer: Buffer) -> None:
+                self._text_changed(index)
+
+            return Buffer(multiline=False, on_text_changed=_on_changed)
+
+        self.fields = [_make_field(i) for i in range(n)]
         self.cancel_selected = False
         self.done = False
         self.cancelled = False

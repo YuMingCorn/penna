@@ -7,12 +7,12 @@ import inspect
 import itertools
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import MISSING, Field, dataclass, field, fields, replace
+from dataclasses import _MISSING_TYPE, MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Literal, TypeVar, overload
 
 from penna.config.defaults import (
     CONSTANTS,
@@ -23,7 +23,7 @@ from penna.config.defaults import (
 from penna.config.modes import never_asks
 from penna.config.primitives import DEFAULT_LANGUAGE
 from penna.context.compact import CompactionConfig
-from penna.context.session import Session, SessionLayout
+from penna.context.session import Session, SessionLayout, lead_wal_path_for
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
 from penna.model.pool import NoModelConfiguredError
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
     AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]
 else:
-    AskUserFn = Callable[[Any], Awaitable[list[Any] | None]]
+    AskUserFn = Callable[[object], Awaitable[list[object] | None]]
 
 POSITIVE_LIMITS = (
     "max_turns",
@@ -100,11 +100,48 @@ def policy(
 ) -> _PolicyT: ...
 
 
-def policy(inherit_policy: Inherit, **kwargs: Any) -> object:
-    return field(metadata={POLICY_KEY: inherit_policy}, **kwargs)
+def policy(
+    inherit_policy: Inherit,
+    *,
+    default: object = MISSING,
+    default_factory: Callable[[], object] | _MISSING_TYPE = MISSING,
+    init: bool = True,
+    repr: bool = True,
+    hash: bool | None = None,
+    compare: bool = True,
+    kw_only: bool | _MISSING_TYPE = MISSING,
+) -> object:
+    if not isinstance(default_factory, _MISSING_TYPE):
+        return field(
+            default_factory=default_factory,
+            init=init,
+            repr=repr,
+            hash=hash,
+            compare=compare,
+            metadata={POLICY_KEY: inherit_policy},
+            kw_only=kw_only,
+        )
+    if not isinstance(default, _MISSING_TYPE):
+        return field(
+            default=default,
+            init=init,
+            repr=repr,
+            hash=hash,
+            compare=compare,
+            metadata={POLICY_KEY: inherit_policy},
+            kw_only=kw_only,
+        )
+    return field(
+        init=init,
+        repr=repr,
+        hash=hash,
+        compare=compare,
+        metadata={POLICY_KEY: inherit_policy},
+        kw_only=kw_only,
+    )
 
 
-def policy_of(f: Field[Any]) -> Inherit:
+def policy_of(f: Field[object]) -> Inherit:
     found = f.metadata.get(POLICY_KEY)
     if not isinstance(found, Inherit):
         raise TypeError(f"field {f.name!r} has no Inherit marker")
@@ -120,7 +157,7 @@ class RunConfig:
     max_stop_continuations: int = policy(Inherit.INHERIT, default=3)
     compaction: CompactionConfig = policy(Inherit.INHERIT, default_factory=CompactionConfig)
     language: str = policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
-    guards: Mapping[str, Any] = policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
+    guards: Mapping[str, object] = policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = policy(Inherit.INHERIT, default=True)
     memory_recall: Literal["auto", "index_only", "keyword", "llm"] | None = policy(Inherit.INHERIT, default=None)
     memory_read_only: bool = policy(Inherit.INHERIT, default=False)
@@ -152,9 +189,19 @@ class RunConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.guards, MappingProxyType):
             object.__setattr__(self, "guards", MappingProxyType(dict(self.guards)))
-        for name in POSITIVE_LIMITS:
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        for name, val in (
+            ("max_turns", self.max_turns),
+            ("max_depth", self.max_depth),
+            ("repeat_failure_limit", self.repeat_failure_limit),
+            ("max_parallel_tools", self.max_parallel_tools),
+            ("max_concurrent_subagents", self.max_concurrent_subagents),
+            ("max_total_subagents", self.max_total_subagents),
+            ("max_background_tasks", self.max_background_tasks),
+            ("max_background_jobs", self.max_background_jobs),
+            ("max_concurrent_in_progress_tasks", self.max_concurrent_in_progress_tasks),
+        ):
+            if val < 1:
+                raise ValueError(f"{name} must be >= 1, got {val}")
         max_timeout = float_constant("MAX_TOOL_TIMEOUT")
         if not 0 < self.tool_timeout_s <= max_timeout:
             raise ValueError(f"tool_timeout_s must be in (0, {max_timeout:g}], got {self.tool_timeout_s}")
@@ -211,7 +258,7 @@ class BackgroundPermissionRequest:
     request_id: str
     agent_name: str
     tool_name: str
-    args: dict[str, Any]
+    args: dict[str, object]
     reason: str
     tool_call_id: str = ""
     suggestion: tuple[str, ...] = ()
@@ -232,10 +279,10 @@ class BackgroundPermissionQueue:
 
     def __init__(self) -> None:
         self._ids = itertools.count(1)
-        self._handler: Callable[[BackgroundPermissionRequest], Any] | None = None
+        self._handler: Callable[[BackgroundPermissionRequest], object] | None = None
         self._pending: dict[str, BackgroundPermissionRequest] = {}
 
-    def set_handler(self, handler: Callable[[BackgroundPermissionRequest], Any] | None) -> None:
+    def set_handler(self, handler: Callable[[BackgroundPermissionRequest], object] | None) -> None:
         self._handler = handler
         if handler is None:
             self.deny_all("互動介面已關閉，無法向使用者確認")
@@ -278,7 +325,7 @@ class BackgroundPermissionQueue:
         self,
         agent_name: str,
         tool_name: str,
-        args: dict[str, Any],
+        args: dict[str, object],
         reason: str,
         *,
         tool_call_id: str = "",
@@ -305,7 +352,7 @@ class BackgroundPermissionQueue:
             _future=fut,
         )
         self._pending[req_id] = item
-        handler_task: asyncio.Task[Any] | None = None
+        handler_task: asyncio.Task[None] | None = None
         try:
             outcome = handler(item)
             if inspect.isawaitable(outcome):
@@ -314,7 +361,7 @@ class BackgroundPermissionQueue:
                         res = await outcome
                     except asyncio.CancelledError:
                         raise
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001 - isolate UI permission handler errors into denial
                         if not fut.done():
                             fut.set_result(BackgroundPermissionDecision(allow=False, message=f"{type(exc).__name__}: {exc}"))
                         return
@@ -353,6 +400,7 @@ class AgentScope:
     on_mode_change: OnModeChangeFn | None = policy(Inherit.RESET, default=None)
     approve_plan_exit: ApprovePlanExitFn | None = policy(Inherit.RESET, default=None)
     steer: SteerFn | None = policy(Inherit.RESET, default=None)
+    steer_ack: Callable[[list[str]], None] | None = policy(Inherit.RESET, default=None)
     steer_return: Callable[[list[str]], None] | None = policy(Inherit.RESET, default=None)
     read_mtimes: dict[Path, float] = policy(Inherit.DERIVE, default_factory=dict)
     remote_mtimes: dict[str, float] = policy(Inherit.DERIVE, default_factory=dict)
@@ -388,7 +436,7 @@ class ChildSpec:
 
 PROMPT_CONFIG_FIELDS = frozenset({"language"})
 
-Derivation = Callable[["Agent", ChildSpec], Any]
+Derivation = Callable[["Agent", ChildSpec], object]
 
 
 def _derive_deny_asks(parent: Agent, _spec: ChildSpec) -> bool:
@@ -443,7 +491,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
 D = TypeVar("D", bound="DataclassInstance")
 
 
-def _field_default(f: Field[Any]) -> object:
+def _field_default(f: Field[object]) -> object:
     if f.default is not MISSING:
         return f.default
     if f.default_factory is not MISSING:
@@ -452,11 +500,12 @@ def _field_default(f: Field[Any]) -> object:
 
 
 def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], parent: Agent, spec: ChildSpec) -> D:
-    values: dict[str, Any] = {}
+    values: dict[str, object] = {}
+    current_vars = vars(current)
     for f in fields(cls):
         inherit_policy = policy_of(f)
         if inherit_policy is Inherit.INHERIT:
-            values[f.name] = getattr(current, f.name)
+            values[f.name] = current_vars[f.name]
         elif inherit_policy is Inherit.RESET:
             values[f.name] = _field_default(f)
         else:
@@ -516,6 +565,8 @@ def enforce_single_slot_memory_policy(config: RunConfig, policy_result: SlotMemo
 
 
 def child_session(parent: Session, name: str) -> Session:
+    lead_wal = lead_wal_path_for(parent.path)
+    lead_lease_id = parent.controller_lease.lease_id if parent.controller_lease is not None else ""
     if parent.layout.is_bundle:
         child_layout = SessionLayout.for_bundle_subagent(parent.layout, name, traces_root=parent.traces_root)
         return Session(
@@ -525,6 +576,8 @@ def child_session(parent: Session, name: str) -> Session:
             traces_root=parent.traces_root,
             trace_enabled=bool(parent.trace),
             layout=child_layout,
+            lead_wal_path=lead_wal,
+            lead_controller_lease_id=lead_lease_id,
         )
     return Session(
         parent.path.with_name(f"{parent.id}.{name}.jsonl"),
@@ -532,6 +585,8 @@ def child_session(parent: Session, name: str) -> Session:
         workdir=parent.workdir,
         traces_root=parent.traces_root,
         trace_enabled=bool(parent.trace),
+        lead_wal_path=lead_wal,
+        lead_controller_lease_id=lead_lease_id,
     )
 
 

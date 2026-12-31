@@ -7,9 +7,9 @@ import importlib
 import importlib.util
 import itertools
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 
 def playwright_available() -> bool:
@@ -83,7 +83,7 @@ class _PlaywrightBrowser(Protocol):
 
 
 class _PlaywrightChromium(Protocol):
-    async def launch(self, **kwargs: Any) -> _PlaywrightBrowser: ...
+    async def launch(self, *, headless: bool = ..., executable_path: str | None = ...) -> _PlaywrightBrowser: ...
 
 
 class _PlaywrightInstance(Protocol):
@@ -134,12 +134,12 @@ class PlaywrightBackend:
             except ImportError as e:
                 raise RuntimeError(INSTALL_HINT) from e
             pw: _PlaywrightInstance = await pw_api.async_playwright().start()
-            kw: dict[str, Any] = {"headless": self.headless}
-            if self.executable_path:
-                kw["executable_path"] = self.executable_path
             browser: _PlaywrightBrowser | None = None
             try:
-                browser = await pw.chromium.launch(**kw)
+                if self.executable_path:
+                    browser = await pw.chromium.launch(headless=self.headless, executable_path=self.executable_path)
+                else:
+                    browser = await pw.chromium.launch(headless=self.headless)
                 page = await browser.new_page()
                 page.set_default_timeout(ACTION_TIMEOUT_MS)
             except BaseException as e:
@@ -217,7 +217,7 @@ class BrowserSession:
     def url(self) -> str:
         return getattr(self.backend, "url", "") or ""
 
-    def target_host(self, args: dict[str, Any]) -> str:
+    def target_host(self, args: Mapping[str, object]) -> str:
         if args.get("action") == "navigate":
             return url_host(args)
         return url_host({"url": self.url})
@@ -227,7 +227,7 @@ class BrowserSession:
 
 
 def browser_tool(session: BrowserSession) -> Tool:
-    async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         action = args.get("action")
         b = session.backend
         try:
@@ -240,7 +240,8 @@ def browser_tool(session: BrowserSession) -> Tool:
             if action == "read":
                 if not b.url:
                     return ToolOutput("Error: no page is open; use action=navigate first", True)
-                title, text, elements = await b.read(args.get("selector") or None)
+                raw_sel = args.get("selector")
+                title, text, elements = await b.read(str(raw_sel) if raw_sel else None)
                 head = [f"URL: {b.url}", f"Title: {title}", ""]
                 tail = ["", "Interactive elements (kind  selector  text):", *elements] if elements else []
                 shown = "\n".join([*head, truncate(text.strip(), int_constant("BROWSER_TEXT_LIMIT")), *tail])
@@ -270,11 +271,11 @@ def browser_tool(session: BrowserSession) -> Tool:
             return ToolOutput("Error: action must be navigate, read, click, type, screenshot or close", True)
         except RuntimeError as e:
             return ToolOutput(f"Error: {e}", True)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - isolate Playwright and backend errors into ToolOutput
             msg = str(e).splitlines()[0] if str(e) else type(e).__name__
             return ToolOutput(f"Error: {action} failed: {msg}", True)
 
-    def target_path(args: dict[str, Any], workdir: Path) -> Path | None:
+    def target_path(args: dict[str, object], workdir: Path) -> Path | None:
         if args.get("action") != "screenshot":
             return None
         raw = args.get("path") or ".penna/screenshots/screenshot.png"

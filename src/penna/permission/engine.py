@@ -561,7 +561,8 @@ class PermissionEngine:
                 return Decision("allow", "", "default")
             return Decision("ask", f"瀏覽器 {args.get('action')} {target_host(tool, args) or ''}".rstrip(), "default")
         if tool.kind == "git_merge":
-            return Decision("ask", f"合併任務 #{str(args.get('taskId', '')).lstrip('#')} 的 worktree 到主目錄", "default")
+            raw_id = args.get("worktree_id") or args.get("taskId") or args.get("branch") or ""
+            return Decision("ask", f"合併任務 #{str(raw_id).lstrip('#')} 的 worktree 到主目錄", "default")
         if tool.is_read_only(dict(args)):
             return Decision("allow", "", "default")
         return Decision("ask", f"工具 {tool.name} 沒有對應規則", "default")

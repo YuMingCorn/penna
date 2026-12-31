@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
-from typing import TYPE_CHECKING, Any, TypeVar
-
-if TYPE_CHECKING:
-    import asyncio
+from collections.abc import Awaitable, Callable, Generator, Iterable
+from typing import Protocol, TypeVar
 
 T = TypeVar("T")
+
+
+class _SettleableFuture(Protocol):
+    def done(self) -> bool: ...
+    def cancelled(self) -> bool: ...
+    def exception(self) -> BaseException | None: ...
+    def __await__(self) -> Generator[object, None, object]: ...
 
 
 async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[T]]]) -> list[T]:
@@ -32,13 +36,13 @@ async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[
         raise
 
 
-async def settle(tasks: Iterable[asyncio.Future[Any]]) -> None:
+async def settle(tasks: Iterable[_SettleableFuture]) -> None:
     import asyncio
 
     items = list(tasks)
-    pending = [t for t in items if not t.done()]
+    pending = list(dict.fromkeys(t for t in items if not t.done()))
     if pending:
-        await asyncio.wait(pending)
+        await asyncio.gather(*pending, return_exceptions=True)
     for t in items:
         if t.done() and not t.cancelled():
             t.exception()

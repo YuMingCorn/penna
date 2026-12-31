@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from bisect import bisect_left
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -39,26 +40,48 @@ class RewindPoint:
     checkpoint_label: str = ""
     checkpoint_files: int = 0
 
+def _compile_branch_cuts(branch_cuts: Iterable[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    cuts = list(branch_cuts)
+    if not cuts:
+        return [], []
+    if len(cuts) == 1:
+        ep, at = cuts[0]
+        return [ep], [at]
+    cuts.sort()
+    eps: list[int] = []
+    ats: list[int] = []
+    for ep, at in cuts:
+        if eps and eps[-1] == ep:
+            if at < ats[-1]:
+                ats[-1] = at
+        else:
+            eps.append(ep)
+            ats.append(at)
+    for i in range(len(ats) - 2, -1, -1):
+        if ats[i + 1] < ats[i]:
+            ats[i] = ats[i + 1]
+    return eps, ats
+
+
 def _active_regular_checkpoints(
     checkpoints: Iterable[Checkpoint],
     branch_cuts: Iterable[tuple[int, int]] = (),
 ) -> list[Checkpoint]:
     """過濾掉 undo 快照與已被 rewind 棄置分岔上的快照，保留目前有效分岔的規則快照。"""
-    cuts = tuple(branch_cuts)
-    regular: list[Checkpoint] = []
-    for cp in checkpoints:
-        if cp.undo:
-            continue
-        ep = int(getattr(cp, "epoch", 0) or 0)
-        pos = cp.msg_index if cp.msg_index is not None else cp.turn
-        if any(ep <= cut_epoch and pos >= cut_at for cut_epoch, cut_at in cuts):
-            continue
-        regular.append(cp)
-
+    cp_seq: Sequence[Checkpoint] = checkpoints if isinstance(checkpoints, Sequence) else list(checkpoints)
+    cut_eps, cut_ats = _compile_branch_cuts(branch_cuts)
+    max_cut_ep = cut_eps[-1] if cut_eps else -1
     kept_rev: list[Checkpoint] = []
     min_msg_index: int | None = None
-    for cp in reversed(regular):
+    for cp in reversed(cp_seq):
+        if cp.undo:
+            continue
         idx = cp.msg_index
+        pos = idx if idx is not None else cp.turn
+        if cut_eps:
+            ep = int(getattr(cp, "epoch", 0) or 0)
+            if ep <= max_cut_ep and pos >= cut_ats[bisect_left(cut_eps, ep)]:
+                continue
         if idx is not None:
             if min_msg_index is not None and min_msg_index <= idx:
                 continue
@@ -67,6 +90,49 @@ def _active_regular_checkpoints(
     kept_rev.reverse()
     return kept_rev
 
+
+class _CheckpointMatcher:
+    __slots__ = ("_indexed_cps", "_indexed_pos", "_legacy_cps", "_legacy_turns")
+
+    def __init__(
+        self,
+        checkpoints: Sequence[Checkpoint],
+        branch_cuts: Iterable[tuple[int, int]] = (),
+    ) -> None:
+        regular = _active_regular_checkpoints(checkpoints, branch_cuts)
+        indexed_pos: list[int] = []
+        indexed_cps: list[Checkpoint] = []
+        legacy_best: dict[int, Checkpoint] = {}
+        for cp in regular:
+            if cp.msg_index is not None:
+                indexed_pos.append(cp.msg_index)
+                indexed_cps.append(cp)
+            else:
+                prev = legacy_best.get(cp.turn)
+                if prev is None or cp.id > prev.id:
+                    legacy_best[cp.turn] = cp
+        self._indexed_pos = indexed_pos
+        self._indexed_cps = indexed_cps
+        if legacy_best:
+            ordered_turns = sorted(legacy_best)
+            self._legacy_turns = ordered_turns
+            self._legacy_cps = [legacy_best[t] for t in ordered_turns]
+        else:
+            self._legacy_turns = []
+            self._legacy_cps = []
+
+    def match(self, msg_index: int) -> Checkpoint | None:
+        if self._indexed_pos:
+            idx = bisect_left(self._indexed_pos, msg_index)
+            if idx < len(self._indexed_pos):
+                return self._indexed_cps[idx]
+        if self._legacy_turns:
+            idx = bisect_left(self._legacy_turns, msg_index)
+            if idx < len(self._legacy_turns):
+                return self._legacy_cps[idx]
+        return None
+
+
 def _match_checkpoint_for_turn(
     msg_index: int,
     checkpoints: list[Checkpoint],
@@ -74,27 +140,43 @@ def _match_checkpoint_for_turn(
     branch_cuts: Iterable[tuple[int, int]] = (),
 ) -> Checkpoint | None:
     """為使用者回合找對應的檔案快照：優先完全符合 msg_index（最新分岔優先），否則取該回合之後最近一張非 undo 快照。"""
-    regular = _active_regular_checkpoints(checkpoints, branch_cuts)
-    if not regular:
-        return None
-    exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
-    if exact is not None:
-        return exact
-    indexed_after = [cp for cp in regular if cp.msg_index is not None and cp.msg_index > msg_index]
-    if indexed_after:
-        return min(indexed_after, key=lambda cp: (cp.msg_index, -cp.id))
-    legacy_after = [cp for cp in regular if cp.msg_index is None and cp.turn >= msg_index]
-    if legacy_after:
-        return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
-    return None
+    cut_eps, cut_ats = _compile_branch_cuts(branch_cuts)
+    max_cut_ep = cut_eps[-1] if cut_eps else -1
+    min_idx: int | None = None
+    best_indexed: Checkpoint | None = None
+    best_legacy: Checkpoint | None = None
+    for cp in reversed(checkpoints):
+        if cp.undo:
+            continue
+        idx = cp.msg_index
+        pos = idx if idx is not None else cp.turn
+        if cut_eps:
+            ep = int(getattr(cp, "epoch", 0) or 0)
+            if ep <= max_cut_ep and pos >= cut_ats[bisect_left(cut_eps, ep)]:
+                continue
+        if idx is not None:
+            if min_idx is not None and min_idx <= idx:
+                continue
+            min_idx = idx
+            if idx == msg_index:
+                return cp
+            if idx > msg_index:
+                best_indexed = cp
+            elif best_indexed is not None:
+                return best_indexed
+        elif best_indexed is None and cp.turn >= msg_index:
+            if best_legacy is None or (cp.turn, -cp.id) <= (best_legacy.turn, -best_legacy.id):
+                best_legacy = cp
+    return best_indexed if best_indexed is not None else best_legacy
+
 
 def _build_rewind_points(session: Session, checkpoints: list[Checkpoint]) -> list[RewindPoint]:
     turns = session.user_turn_points()
     if turns:
-        cuts = session.branch_cuts
+        matcher = _CheckpointMatcher(checkpoints, session.branch_cuts)
         points: list[RewindPoint] = []
         for msg_index, preview in turns:
-            cp = _match_checkpoint_for_turn(msg_index, checkpoints, branch_cuts=cuts)
+            cp = matcher.match(msg_index)
             points.append(RewindPoint(
                 msg_index=msg_index,
                 label=preview,

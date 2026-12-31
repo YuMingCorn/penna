@@ -22,6 +22,7 @@ from penna.web.approvals import ApprovalAction, ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.manager import SessionManager
 from penna.web.projects import ProjectRegistry, is_forbidden_project_root
+from penna.web.route_helpers import parse_str_list
 from penna.web.routes_artifacts import artifact_routes
 from penna.web.routes_core import core_routes
 from penna.web.routes_files import file_routes
@@ -52,14 +53,6 @@ def _coerce_approval_action(raw: str) -> ApprovalAction | None:
     return None
 
 
-def _parse_ws_str_list(raw: object, field: str) -> list[str]:
-    if raw is None:
-        return []
-    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
-        raise ValueError(f"{field} must be a list of strings.")
-    return [x.strip() for x in raw if x.strip()]
-
-
 async def _send_ws_turn_error(
     ws: WebSocket,
     project_id: str,
@@ -87,8 +80,8 @@ async def _handle_ws_send_frame(manager: SessionManager, raw: dict[str, object],
     text = raw_text if isinstance(raw_text, str) else ""
     optimistic_id = str(raw.get("optimisticId") or "").strip()
     try:
-        attachment_ids = _parse_ws_str_list(raw.get("attachmentIds"), "attachmentIds")
-        workspace_paths = _parse_ws_str_list(raw.get("workspacePaths"), "workspacePaths")
+        attachment_ids = parse_str_list(raw.get("attachmentIds"), field="attachmentIds")
+        workspace_paths = parse_str_list(raw.get("workspacePaths"), field="workspacePaths")
         if not project_id or not session_id or (not text.strip() and not attachment_ids and not workspace_paths):
             raise ValueError("projectId, sessionId, and text or attachments are required.")
         mode_raw = str(raw.get("mode") or "").strip() or None

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import mimetypes
+import os
 import shutil
 import subprocess
+from operator import itemgetter
 from pathlib import Path
 
 from starlette.requests import Request
@@ -15,7 +17,7 @@ from starlette.routing import Route
 
 from penna.utils.documents import looks_binary
 from penna.utils.temp_files import write_atomic
-from penna.web.routes_core import read_json_body, require_manager
+from penna.web.route_helpers import read_json_body, require_manager
 from penna.web.security import (
     PathContainmentError,
     contain_path,
@@ -49,14 +51,6 @@ _PREVIEW_CSP = (
 )
 
 
-def _project_root(request: Request) -> Path:
-    pid = str(request.path_params["project_id"])
-    entry = require_manager(request).registry.get(pid)
-    if entry is None:
-        raise KeyError(f"Unknown project: {pid}")
-    return Path(entry.path).resolve()
-
-
 def _list_file_tree_sync(project_path: str, rel: str, show_hidden: bool) -> tuple[int, dict[str, object]]:
     root = Path(project_path).resolve()
     try:
@@ -67,39 +61,85 @@ def _list_file_tree_sync(project_path: str, rel: str, show_hidden: bool) -> tupl
     if not target.is_dir():
         return 400, {"error": "Not a directory."}
 
-    entries: list[dict[str, object]] = []
-    truncated = False
+    dir_items: list[tuple[str, os.DirEntry[str], bool]] = []
+    file_items: list[tuple[str, os.DirEntry[str], bool]] = []
     try:
-        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        with os.scandir(target) as scandir_it:
+            for entry in scandir_it:
+                name = entry.name
+                if not show_hidden and name in _DEFAULT_SKIP_DIRS:
+                    continue
+                try:
+                    is_symlink = entry.is_symlink()
+                except OSError:
+                    is_symlink = False
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=is_symlink)
+                except OSError:
+                    is_dir = False
+                item = (name.lower(), entry, is_symlink)
+                if is_dir:
+                    dir_items.append(item)
+                else:
+                    file_items.append(item)
     except OSError as exc:
         return 500, {"error": f"Failed to read directory: {exc}"}
 
-    for child in children:
-        if not show_hidden and child.name in _DEFAULT_SKIP_DIRS:
-            continue
+    base_rel = "" if target == root else target.relative_to(root).as_posix()
+    prefix = f"{base_rel}/" if base_rel else ""
+    entries: list[dict[str, object]] = []
+    truncated = False
+
+    dir_items.sort(key=itemgetter(0))
+    for _lower, entry, is_symlink in dir_items:
         if len(entries) >= 500:
             truncated = True
             break
         try:
-            st = child.lstat()
-            is_dir = child.is_dir()
-            is_symlink = child.is_symlink()
-            rel_posix = child.relative_to(root).as_posix()
-        except (OSError, ValueError):
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
             continue
+        name = entry.name
         entries.append(
             {
-                "name": child.name,
-                "path": rel_posix,
-                "kind": "symlink" if is_symlink else ("dir" if is_dir else "file"),
-                "isDir": is_dir,
+                "name": name,
+                "path": f"{prefix}{name}",
+                "kind": "symlink" if is_symlink else "dir",
+                "isDir": True,
                 "isSymlink": is_symlink,
-                "size": 0 if is_dir else st.st_size,
+                "size": 0,
                 "mtime": st.st_mtime,
             }
         )
+
+    if not truncated and file_items:
+        if len(entries) >= 500:
+            truncated = True
+        else:
+            file_items.sort(key=itemgetter(0))
+            for _lower, entry, is_symlink in file_items:
+                if len(entries) >= 500:
+                    truncated = True
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                name = entry.name
+                entries.append(
+                    {
+                        "name": name,
+                        "path": f"{prefix}{name}",
+                        "kind": "symlink" if is_symlink else "file",
+                        "isDir": False,
+                        "isSymlink": is_symlink,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                )
+
     return 200, {
-        "path": "" if target == root else target.relative_to(root).as_posix(),
+        "path": base_rel,
         "entries": entries,
         "truncated": truncated,
     }
@@ -283,80 +323,108 @@ async def write_file_api(request: Request) -> JSONResponse:
     return JSONResponse(payload, status_code=status_code)
 
 
-async def create_entry_api(request: Request) -> JSONResponse:
-    pid = str(request.path_params["project_id"])
+def _create_entry_sync(project_path: str, rel: str, kind: str) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
     try:
-        root = _project_root(request)
-        body = await read_json_body(request)
-        rel = str(body.get("path") or "").strip()
-        kind = str(body.get("kind") or "file")
         target = contain_path(root, rel, mode="follow_all", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
     except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        return 403, {"error": str(exc)}
 
     if target.exists():
-        return JSONResponse({"error": "Target already exists."}, status_code=409)
+        return 409, {"error": "Target already exists."}
     if kind == "dir":
-        target.mkdir(parents=True, exist_ok=False)
+        try:
+            target.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            return 409, {"error": "Target already exists."}
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(target, b"")
-    if _is_skill_or_project_config_path(rel):
-        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
-    return JSONResponse({"ok": True, "path": target.relative_to(root).as_posix(), "kind": kind}, status_code=201)
+    return 201, {"ok": True, "path": target.relative_to(root).as_posix(), "kind": kind}
+
+
+async def create_entry_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
+    mgr = require_manager(request)
+    entry = mgr.registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    try:
+        body = await read_json_body(request)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    rel = str(body.get("path") or "").strip()
+    kind = str(body.get("kind") or "file")
+    status_code, payload = await asyncio.to_thread(_create_entry_sync, entry.path, rel, kind)
+    if status_code == 201 and _is_skill_or_project_config_path(rel):
+        await asyncio.to_thread(mgr.refresh_and_broadcast_skills, pid, force=True)
+    return JSONResponse(payload, status_code=status_code)
+
+
+def _rename_entry_sync(project_path: str, src_rel: str, dst_rel: str) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
+    try:
+        src = contain_path(root, src_rel, mode="leaf_as_is", allow_root=False)
+        dst = contain_path(root, dst_rel, mode="leaf_as_is", allow_root=False)
+    except PathContainmentError as exc:
+        return 403, {"error": str(exc)}
+
+    if not src.exists() and not src.is_symlink():
+        return 404, {"error": "Source path does not exist."}
+    if dst.exists() or dst.is_symlink():
+        return 409, {"error": "Destination already exists."}
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    return 200, {"ok": True, "from": src_rel, "to": dst.relative_to(root).as_posix()}
 
 
 async def rename_entry_api(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
+    mgr = require_manager(request)
+    entry = mgr.registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     try:
-        root = _project_root(request)
         body = await read_json_body(request)
-        src_rel = str(body.get("from") or "").strip()
-        dst_rel = str(body.get("to") or "").strip()
-        src = contain_path(root, src_rel, mode="leaf_as_is", allow_root=False)
-        dst = contain_path(root, dst_rel, mode="leaf_as_is", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-    except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-
-    if not src.exists() and not src.is_symlink():
-        return JSONResponse({"error": "Source path does not exist."}, status_code=404)
-    if dst.exists() or dst.is_symlink():
-        return JSONResponse({"error": "Destination already exists."}, status_code=409)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    src.rename(dst)
-    if _is_skill_or_project_config_path(src_rel) or _is_skill_or_project_config_path(dst_rel):
-        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
-    return JSONResponse({"ok": True, "from": src_rel, "to": dst.relative_to(root).as_posix()})
+    src_rel = str(body.get("from") or "").strip()
+    dst_rel = str(body.get("to") or "").strip()
+    status_code, payload = await asyncio.to_thread(_rename_entry_sync, entry.path, src_rel, dst_rel)
+    if status_code == 200 and (
+        _is_skill_or_project_config_path(src_rel) or _is_skill_or_project_config_path(dst_rel)
+    ):
+        await asyncio.to_thread(mgr.refresh_and_broadcast_skills, pid, force=True)
+    return JSONResponse(payload, status_code=status_code)
 
 
-async def delete_entry_api(request: Request) -> JSONResponse:
-    pid = str(request.path_params["project_id"])
+def _delete_entry_sync(project_path: str, rel: str) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
     try:
-        root = _project_root(request)
-        rel = request.query_params.get("path", "").strip()
         target = contain_path(root, rel, mode="leaf_as_is", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
     except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+        return 403, {"error": str(exc)}
 
     if not target.exists() and not target.is_symlink():
-        return JSONResponse({"error": "Path not found."}, status_code=404)
+        return 404, {"error": "Path not found."}
     if target.is_symlink() or target.is_file():
         target.unlink()
     else:
         shutil.rmtree(target)
-    if _is_skill_or_project_config_path(rel):
-        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
-    return JSONResponse({"ok": True, "path": rel})
+    return 200, {"ok": True, "path": rel}
+
+
+async def delete_entry_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
+    mgr = require_manager(request)
+    entry = mgr.registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    rel = request.query_params.get("path", "").strip()
+    status_code, payload = await asyncio.to_thread(_delete_entry_sync, entry.path, rel)
+    if status_code == 200 and _is_skill_or_project_config_path(rel):
+        await asyncio.to_thread(mgr.refresh_and_broadcast_skills, pid, force=True)
+    return JSONResponse(payload, status_code=status_code)
 
 
 def _run_git(root: Path, *args: str) -> tuple[int, str]:
@@ -430,34 +498,42 @@ async def git_diff_api(request: Request) -> JSONResponse:
     return JSONResponse(payload, status_code=status_code)
 
 
-async def sandboxed_preview(request: Request) -> Response:
-    """Serve workspace HTML/SVG/asset files with strict CSP and secret-file blocking for iframe preview."""
+def _read_preview_sync(project_path: str, subpath: str) -> tuple[int, bytes | dict[str, object], str]:
+    root = Path(project_path).resolve()
     try:
-        root = _project_root(request)
-        subpath = str(request.path_params.get("subpath") or "").strip()
         target = contain_path(root, subpath, mode="follow_all", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
     except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+        return 403, {"error": str(exc)}, ""
 
     if is_sensitive_preview_path(root, target):
-        return JSONResponse({"error": "Preview of hidden or secret files is forbidden."}, status_code=403)
+        return 403, {"error": "Preview of hidden or secret files is forbidden."}, ""
     if not target.is_file():
-        return JSONResponse({"error": "File not found."}, status_code=404)
+        return 404, {"error": "File not found."}, ""
     if target.stat().st_size > _MAX_PREVIEW_BYTES:
-        return JSONResponse({"error": "Preview file exceeds 4 MB limit."}, status_code=413)
+        return 413, {"error": "Preview file exceeds 4 MB limit."}, ""
 
     mime, _ = mimetypes.guess_type(target.name)
     media_type = _IMAGE_PREVIEW_MIME.get(target.suffix.lower()) or mime or "application/octet-stream"
-    data = target.read_bytes()
+    return 200, target.read_bytes(), media_type
+
+
+async def sandboxed_preview(request: Request) -> Response:
+    """Serve workspace HTML/SVG/asset files with strict CSP and secret-file blocking for iframe preview."""
+    pid = str(request.path_params["project_id"])
+    entry = require_manager(request).registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    subpath = str(request.path_params.get("subpath") or "").strip()
+    status_code, body, media_type = await asyncio.to_thread(_read_preview_sync, entry.path, subpath)
+    if isinstance(body, dict):
+        return JSONResponse(body, status_code=status_code)
     headers = {
         "Content-Security-Policy": _PREVIEW_CSP,
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
         "Cache-Control": "no-store",
     }
-    return Response(content=data, media_type=media_type, headers=headers)
+    return Response(content=body, media_type=media_type, headers=headers)
 
 
 def file_routes() -> list[Route]:

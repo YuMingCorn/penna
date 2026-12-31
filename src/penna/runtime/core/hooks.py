@@ -67,13 +67,14 @@ import inspect
 import itertools
 import json
 import re
+import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import httpx
 
@@ -150,12 +151,12 @@ class HookOutcome:
     stop: bool = False
     stop_reason: str = ""
     error: str = ""
-    updated_input: dict[str, Any] | None = None
+    updated_input: dict[str, object] | None = None
     updated_output: str | None = None
 
 
 HookResult = HookOutcome | str | None
-Func = Callable[[dict[str, Any]], "Awaitable[HookResult] | HookResult"]
+Func = Callable[[dict[str, object]], "Awaitable[HookResult] | HookResult"]
 PromptRunner = Callable[[str], Awaitable[str]]
 
 
@@ -169,7 +170,7 @@ class HookSpec:
     name: str = ""
     source: str = ""
     kind: str = "command"
-    config: dict[str, Any] = field(default_factory=dict)
+    config: dict[str, object] = field(default_factory=dict)
 
     def matches(self, target: str | None) -> bool:
         """target 是 MATCH_FIELD 指定的 payload 欄位值（工具事件是工具名稱）。"""
@@ -194,8 +195,8 @@ class HookResults:
     runs: list[HookRun] = field(default_factory=list)
 
     @property
-    def updated_input(self) -> dict[str, Any] | None:
-        merged: dict[str, Any] | None = None
+    def updated_input(self) -> dict[str, object] | None:
+        merged: dict[str, object] | None = None
         for r in self.runs:
             if r.outcome.updated_input is not None:
                 merged = {**(merged or {}), **r.outcome.updated_input}
@@ -244,7 +245,7 @@ class ToolGate:
     verdict: Verdict | None = None
     reason: str = ""
     blocked: bool = False
-    updated_input: dict[str, Any] | None = None
+    updated_input: dict[str, object] | None = None
     context: str = ""
     stop_reason: str | None = None
 
@@ -269,15 +270,15 @@ class PromptGate:
     context: str = ""
 
 
-def _loads_object(text: str) -> dict[str, Any] | None:
+def _loads_object(text: str) -> dict[str, object] | None:
     try:
         data = loads_untrusted(text)
     except ValueError:
         return None
-    return data if isinstance(data, dict) else None
+    return {str(k): v for k, v in data.items()} if isinstance(data, dict) else None
 
 
-def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
+def outcome_from_json(event: str, data: Mapping[str, object]) -> HookOutcome:
     out = HookOutcome()
     if data.get("continue") is False:
         out.stop, out.stop_reason = True, str(data.get("stopReason") or "")
@@ -285,16 +286,19 @@ def outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome:
         out.block, out.reason = True, str(data.get("reason") or "")
     elif data.get("decision") == "approve" and event == "before_tool":
         out.permission_decision, out.reason = "allow", str(data.get("reason") or "")
-    specific = data.get("hookSpecificOutput")
-    specific = specific if isinstance(specific, dict) else {}
-    if specific.get("permissionDecision") in ("allow", "deny", "ask"):
-        out.permission_decision = specific["permissionDecision"]
+    raw_specific = data.get("hookSpecificOutput")
+    specific: dict[str, object] = (
+        {str(k): v for k, v in raw_specific.items()} if isinstance(raw_specific, dict) else {}
+    )
+    perm_decision = specific.get("permissionDecision")
+    if isinstance(perm_decision, str) and perm_decision in ("allow", "deny", "ask"):
+        out.permission_decision = perm_decision
         out.reason = str(specific.get("permissionDecisionReason") or out.reason)
     if specific.get("additionalContext"):
         out.additional_context = str(specific["additionalContext"])
     updates = [u for u in (data.get("updatedInput"), specific.get("updatedInput")) if isinstance(u, dict)]
     if updates:
-        out.updated_input = {k: v for u in updates for k, v in u.items()}
+        out.updated_input = {str(k): v for u in updates for k, v in u.items()}
     if event == "after_tool":
         replaced = [u for u in (data.get("updatedOutput"), specific.get("updatedOutput")) if u is not None]
         if replaced:
@@ -313,15 +317,15 @@ def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -
     return outcome_from_json(event, data) if data is not None else HookOutcome()
 
 
-def _extract_json_object(text: str) -> dict[str, Any] | None:
+def _extract_json_object(text: str) -> dict[str, object] | None:
     try:
-        found = extract_structured_json(text)
+        found: object = extract_structured_json(text)
     except ValueError:
         try:
             found = repair_tool_json(text)
         except ValueError:
             return None
-    return found if isinstance(found, dict) else None
+    return {str(k): v for k, v in found.items()} if isinstance(found, dict) else None
 
 
 def decision_outcome(event: str, reply: str) -> HookOutcome:
@@ -334,7 +338,7 @@ def decision_outcome(event: str, reply: str) -> HookOutcome:
     return out
 
 
-def render_template(template: str, payload: dict[str, Any]) -> str:
+def render_template(template: str, payload: dict[str, object]) -> str:
     """$ARGUMENTS → 整個 payload 的 JSON；{{欄位}} 或 {{a.b}} → payload 的值（非字串轉成 JSON）。
     找不到的佔位符原樣保留；不用 str.format，所以範本裡的 JSON 大括號不受影響。"""
     def fill(m: re.Match[str]) -> str:
@@ -350,7 +354,7 @@ def render_template(template: str, payload: dict[str, Any]) -> str:
     return PLACEHOLDER_RX.sub(fill, template)
 
 
-def hook_prompt(template: str, payload: dict[str, Any]) -> str:
+def hook_prompt(template: str, payload: dict[str, object]) -> str:
     """prompt hook 實際送出的文字：套用範本；範本沒有 $ARGUMENTS 時把 payload JSON 附在最後。"""
     text = render_template(template, payload)
     if "$ARGUMENTS" in template:
@@ -412,7 +416,7 @@ class HookDispatcher:
                                                   int_constant("HOOK_TIMEOUT_CAP_S")),
                                        name=name or getattr(func, "__name__", "python"), source="python", kind="python"))
 
-    def add_hook(self, event: str, config: dict[str, Any], matcher: str = "", source: str = "") -> HookSpec:
+    def add_hook(self, event: str, config: dict[str, object], matcher: str = "", source: str = "") -> HookSpec:
         """加入一個 settings.json 格式的 hook 條目（type 為 command / prompt / http，預設 command）。
         事件或類型不明、必填欄位缺漏或格式不對時丟 ValueError。"""
         name = settings_event(event)
@@ -425,7 +429,12 @@ class HookDispatcher:
         if not config.get(need):
             raise ValueError(f"{kind} hook 需要 {need!r} 欄位")
         raw_timeout = config.get("timeout")
-        timeout = int_constant("HOOK_DEFAULT_TIMEOUT_S") if raw_timeout is None else int(raw_timeout)
+        if raw_timeout is None:
+            timeout = int_constant("HOOK_DEFAULT_TIMEOUT_S")
+        elif isinstance(raw_timeout, (int, float, str, bytes, bytearray)):
+            timeout = int(raw_timeout)
+        else:
+            raise TypeError(f"timeout 必須是整數，收到 {type(raw_timeout).__name__}")
         if timeout <= 0:
             raise ValueError("timeout 必須是正整數")
         timeout = min(timeout, int_constant("HOOK_PROMPT_TIMEOUT_CAP_S" if kind == "prompt" else "HOOK_TIMEOUT_CAP_S"))
@@ -438,13 +447,13 @@ class HookDispatcher:
         return self._register(HookSpec(name, matcher, timeout=timeout, name=f"{kind}: {label[:60]}", source=source,
                                        kind=kind, config=dict(config)))
 
-    def load_settings(self, blocks: list[tuple[str, Any]]) -> None:
+    def load_settings(self, blocks: Sequence[tuple[str, object]]) -> None:
         for source, hooks in blocks:
             if not isinstance(hooks, dict):
                 self.errors.append(f"{source}: hooks 必須是物件")
                 continue
             for event, groups in hooks.items():
-                if settings_event(event) is None:
+                if not isinstance(event, str) or settings_event(event) is None:
                     self.errors.append(f"{source}: 不支援的 hook 事件 {event!r}（可用：{'、'.join(HOOK_EVENTS)}）")
                     continue
                 if not isinstance(groups, list):
@@ -465,7 +474,7 @@ class HookDispatcher:
                         try:
                             if not isinstance(h, dict):
                                 raise ValueError("hook 條目必須是物件")
-                            self.add_hook(event, h, matcher, source)
+                            self.add_hook(event, {str(k): v for k, v in h.items()}, matcher, source)
                         except (ValueError, TypeError) as e:
                             self.errors.append(f"{source}: {event} 有無法使用的 hook 條目 {h!r}（{e}）")
 
@@ -473,7 +482,7 @@ class HookDispatcher:
         return sum(1 for s in self.specs if event is None or s.event == event)
 
     async def before_tool(self, origin: HookOrigin, tool_name: str,
-                          tool_input: dict[str, Any]) -> tuple[ToolGate, list[ev.HookRan]]:
+                          tool_input: dict[str, object]) -> tuple[ToolGate, list[ev.HookRan]]:
         results, events = await self._run(origin, "before_tool", {"tool_name": tool_name, "tool_input": tool_input})
         decided = results.permission_decision
         verdict: Verdict | None = None
@@ -486,11 +495,11 @@ class HookDispatcher:
         return ToolGate(verdict=verdict, reason=why, blocked=results.blocked, updated_input=results.updated_input,
                         context=results.additional_context, stop_reason=results.stop_reason), events
 
-    async def after_call(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any], content: str,
+    async def after_call(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, object], content: str,
                          is_error: bool, edited: bool, turn: int) -> tuple[CallFeedback, list[ev.HookRan]]:
         response = {"content": content, "is_error": is_error}
-        base = {"tool_name": tool_name, "tool_input": tool_input, "turn": turn, "tool_response": response}
-        stages: list[tuple[HookEvent, dict[str, Any]]] = [("after_tool", base)]
+        base: dict[str, object] = {"tool_name": tool_name, "tool_input": tool_input, "turn": turn, "tool_response": response}
+        stages: list[tuple[HookEvent, dict[str, object]]] = [("after_tool", base)]
         if edited and not is_error:
             stages.append(("after_edit", base))
         if is_error:
@@ -510,7 +519,7 @@ class HookDispatcher:
                 replaced = results.updated_output
         return CallFeedback(feedback="\n".join(feedback), stop_reason=stop, updated_output=replaced), events
 
-    async def on_permission_denied(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, Any],
+    async def on_permission_denied(self, origin: HookOrigin, *, tool_name: str, tool_input: dict[str, object],
                                    reason: str) -> list[ev.HookRan]:
         _, events = await self._run(origin, "on_permission_denied",
                                     {"tool_name": tool_name, "tool_input": tool_input, "reason": reason})
@@ -583,7 +592,7 @@ class HookDispatcher:
         return events
 
     async def _run(self, origin: HookOrigin, event: HookEvent,
-                   payload: dict[str, Any]) -> tuple[HookResults, list[ev.HookRan]]:
+                   payload: dict[str, object]) -> tuple[HookResults, list[ev.HookRan]]:
         field_name = MATCH_FIELD.get(event)
         target = payload.get(field_name) if field_name else None
         target_str = None if target is None else str(target)
@@ -594,17 +603,17 @@ class HookDispatcher:
             specs = [s for s in self.specs if s.event == event and s.matches(target_str)]
         if not specs:
             return HookResults(), []
-        full = {"session_id": getattr(origin.session, "id", ""),
-                "transcript_path": str(getattr(origin.session, "path", "")),
-                "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
-                "depth": origin.depth, **payload}
+        full: dict[str, object] = {"session_id": getattr(origin.session, "id", ""),
+                                   "transcript_path": str(getattr(origin.session, "path", "")),
+                                   "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
+                                   "depth": origin.depth, **payload}
         trace_session = origin.session if isinstance(origin.session, _TraceHolder) else None
         with judge_scope(trace_session, origin.agent_name):
             runs = await bounded_gather(int_constant("IO_FANOUT"), [partial(self._run_one, s, full) for s in specs])
         results = HookResults(list(runs))
         return results, _ran_events(results, event, origin.agent_name)
 
-    async def _run_one(self, spec: HookSpec, payload: dict[str, Any]) -> HookRun:
+    async def _run_one(self, spec: HookSpec, payload: dict[str, object]) -> HookRun:
         t0 = time.monotonic()
         kind = "python" if spec.func is not None else spec.kind
         executor = EXECUTORS.get(kind)
@@ -617,11 +626,11 @@ class HookDispatcher:
             raise
         except asyncio.TimeoutError:
             outcome, code = HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - isolate hook execution failure into HookOutcome
             outcome, code = HookOutcome(error=scrub_error_text(f"{type(e).__name__}: {e}")), None
         return HookRun(spec, outcome, code, int((time.monotonic() - t0) * 1000))
 
-    async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+    async def _run_command(self, spec: HookSpec, payload: dict[str, object]) -> tuple[HookOutcome, int | None]:
         env = {**self.child_env.environ_without_secrets(), "PENNA_PROJECT_DIR": str(self.workdir)}
         try:
             proc, tree = await spawn_sandboxed_shell(spec.command or "", self.workdir, env=env,
@@ -639,14 +648,14 @@ class HookDispatcher:
         return parse_outcome(spec.event, res.returncode, decode(res.stdout), decode(res.stderr)), res.returncode
 
 
-Executor = Callable[[HookDispatcher, HookSpec, dict[str, Any]], Awaitable[tuple[HookOutcome, int | None]]]
+Executor = Callable[[HookDispatcher, HookSpec, dict[str, object]], Awaitable[tuple[HookOutcome, int | None]]]
 
 
 def _with_code(outcome: HookOutcome) -> tuple[HookOutcome, int | None]:
     return outcome, (None if outcome.error else 0)
 
 
-async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], object], payload: dict[str, Any],
+async def _call_in_daemon_thread(func: Callable[[dict[str, object]], object], payload: dict[str, object],
                                  timeout: float) -> object:
     """在 daemon 執行緒跑同步函式，最多等 timeout 秒。卡住的函式會被放棄：daemon 執行緒不會擋住行程結束
     （預設 executor 的執行緒會在 asyncio.run 結束時被 join）。"""
@@ -667,9 +676,9 @@ async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], object], paylo
         error: BaseException | None = None
         try:
             value = context.run(func, payload)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - marshal daemon thread exception to asyncio Future
             error = e
-        except BaseException as e:  # noqa: BLE001
+        except BaseException as e:  # noqa: BLE001 - marshal daemon thread BaseException to asyncio Future
             error = RuntimeError(f"{type(e).__name__}: {e}")
         try:
             loop.call_soon_threadsafe(settle, value, error)
@@ -681,7 +690,7 @@ async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], object], paylo
 
 
 async def _run_python(manager: HookDispatcher, spec: HookSpec,
-                      payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+                      payload: dict[str, object]) -> tuple[HookOutcome, int | None]:
     """Python hook 也有逾時：非同步函式用 wait_for；同步函式在 daemon 執行緒跑，
     因為卡在事件迴圈執行緒上的同步函式，wait_for 救不了。逾時由 _run_one 轉成錯誤。"""
     if spec.func is None:
@@ -695,7 +704,10 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
 
 
 async def ask_model(model: ModelClient, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
-    messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": PROMPT_HOOK_SYSTEM},
+        {"role": "user", "content": prompt},
+    ]
     stream = call_stream(
         traced_when_in_judge_scope(model, "hook_prompt"),
         messages,
@@ -710,7 +722,7 @@ _HOOK_ACTIVITY_IDS = itertools.count(1)
 
 
 async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
-                      payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
+                      payload: dict[str, object]) -> tuple[HookOutcome, int | None]:
     if manager.prompt_hooks_enabled is False:
         msg = "prompt hook 已停用（預設關閉；請在使用者設定 ~/.penna/settings.json 開啟 llm_judges_enabled）"
         if spec.event in _FAIL_CLOSED_PROMPT_EVENTS:
@@ -730,11 +742,11 @@ async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
         if callable(manager.prompt_model_name):
             try:
                 model_name = str(manager.prompt_model_name() or "")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - best-effort activity label lookup
                 model_name = ""
         cur_task = asyncio.current_task()
 
-        def _cancel_hook(t: asyncio.Task[Any] | None = cur_task) -> None:
+        def _cancel_hook(t: asyncio.Task[object] | None = cur_task) -> None:
             if t is not None and not t.done():
                 t.cancel()
 
@@ -745,16 +757,17 @@ async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
             summary=f"{spec.event} ({spec.name[:30]})",
             cancel_fn=_cancel_hook,
         )
+    done = False
     try:
         reply = await asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
-    except asyncio.CancelledError:
-        if act_reg is not None and act_id:
-            act_reg.finish_activity(act_id, status="stopped", summary="已取消")
-        raise
-    except Exception as exc:  # noqa: BLE001
-        if act_reg is not None and act_id:
-            act_reg.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
-        raise
+        done = True
+    finally:
+        if not done and act_reg is not None and act_id:
+            exc = sys.exc_info()[1]
+            if isinstance(exc, asyncio.CancelledError):
+                act_reg.finish_activity(act_id, status="stopped", summary="已取消")
+            elif exc is not None:
+                act_reg.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
     outcome = decision_outcome(spec.event, reply)
     if act_reg is not None and act_id:
         if outcome.error:
@@ -765,8 +778,9 @@ async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
 
 
 async def _run_http(manager: HookDispatcher, spec: HookSpec,
-                    payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
-    headers = {str(k): str(v) for k, v in (spec.config.get("headers") or {}).items()}
+                    payload: dict[str, object]) -> tuple[HookOutcome, int | None]:
+    raw_headers = spec.config.get("headers")
+    headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
     try:
         async with httpx.AsyncClient(timeout=spec.timeout, transport=manager.http_transport) as client:
             resp = await client.post(str(spec.config["url"]), json=payload, headers=headers)

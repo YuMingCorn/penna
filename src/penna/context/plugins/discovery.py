@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from penna.context.plugins.loader import load_plugin_pack, read_json_dict
 from penna.context.plugins.models import (
@@ -91,7 +90,7 @@ def _iter_claude_installed_candidates(
             ))
             continue
 
-        records: list[Any]
+        records: list[object]
         if isinstance(entry, list):
             records = entry
         elif isinstance(entry, dict):
@@ -185,13 +184,14 @@ def _iter_contained_project_plugin_dirs(
     workdir: Path,
     *,
     notices: list[PluginNotice] | None = None,
+    resolved_work: Path | None = None,
 ) -> list[Path]:
     """Return contained `<workdir>/.penna/plugins/<dir>` directories, rejecting symlink/junction escapes."""
     proj_dir = Path(workdir) / ".penna" / "plugins"
     if not os.path.lexists(proj_dir):
         return []
     try:
-        resolved_work = Path(workdir).resolve(strict=True)
+        resolved_wd = resolved_work if resolved_work is not None else Path(workdir).resolve(strict=True)
         resolved_proj_dir = proj_dir.resolve(strict=True)
     except (OSError, RuntimeError):
         if notices is not None and is_link(proj_dir):
@@ -202,7 +202,7 @@ def _iter_contained_project_plugin_dirs(
                 severity="error",
             ))
         return []
-    if not resolved_proj_dir.is_relative_to(resolved_work):
+    if not resolved_proj_dir.is_relative_to(resolved_wd):
         if notices is not None:
             notices.append(PluginNotice(
                 code="security:containment",
@@ -252,7 +252,7 @@ def discover_plugins(
     home: Path | None = None,
     plugin_paths: Sequence[str | Path] = (),
     disabled_plugins: Collection[str] = (),
-    rejected_scope_paths: Sequence[tuple[str, Any]] = (),
+    rejected_scope_paths: Sequence[tuple[str, object]] = (),
     workdir: Path | None = None,
     trusted: bool = False,
     approved_plugin_exec: Collection[str] = (),
@@ -284,12 +284,27 @@ def discover_plugins(
             if entry.is_dir():
                 raw_candidates.append((entry, "penna_plugins", entry.name, True, "user"))
 
+    workdir_norm: str | None = None
+    resolved_work: Path | None = None
+    if workdir is not None:
+        wd_path = Path(workdir)
+        try:
+            resolved_work = wd_path.resolve(strict=True)
+            workdir_norm = os.path.normcase(str(resolved_work)).casefold()
+        except (OSError, RuntimeError):
+            try:
+                workdir_norm = os.path.normcase(str(wd_path.resolve())).casefold()
+            except (OSError, RuntimeError):
+                workdir_norm = os.path.normcase(str(wd_path)).casefold()
+
     # 2. <workdir>/.penna/plugins/<dir>/ (workspace-trust gated + strict containment)
     if workdir is not None:
         proj_dir = Path(workdir) / ".penna" / "plugins"
         if os.path.lexists(proj_dir):
             if trusted:
-                for entry in _iter_contained_project_plugin_dirs(Path(workdir), notices=all_notices):
+                for entry in _iter_contained_project_plugin_dirs(
+                    Path(workdir), notices=all_notices, resolved_work=resolved_work
+                ):
                     raw_candidates.append((entry, "project_plugins", entry.name, True, "project"))
             elif proj_dir.is_dir() or is_link(proj_dir):
                 all_notices.append(PluginNotice(
@@ -318,13 +333,6 @@ def discover_plugins(
     skill_folds: dict[str, PluginSkillAsset] = {}
     agents: dict[str, PluginAgentAsset] = {}
     agent_folds: dict[str, PluginAgentAsset] = {}
-
-    workdir_norm: str | None = None
-    if workdir is not None:
-        try:
-            workdir_norm = os.path.normcase(str(Path(workdir).resolve())).casefold()
-        except OSError:
-            workdir_norm = os.path.normcase(str(workdir)).casefold()
 
     for root, source, plugin_id, removable, scope in raw_candidates:
         try:
@@ -536,24 +544,25 @@ _CLAUDE_HOOK_EVENT_MAP: dict[str, str] = {
 }
 
 
-def _normalize_plugin_hooks_dict(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_plugin_hooks_dict(raw: Mapping[str, object]) -> dict[str, object]:
     raw_inner = raw.get("hooks")
     inner_items = list(raw_inner.items()) if isinstance(raw_inner, dict) else list(raw.items())
-    normalized: dict[str, Any] = {}
+    normalized: dict[str, object] = {}
     for event_name, groups in inner_items:
         if not isinstance(event_name, str):
             continue
         mapped = _CLAUDE_HOOK_EVENT_MAP.get(event_name, event_name)
-        if mapped in normalized and isinstance(normalized[mapped], list) and isinstance(groups, list):
-            normalized[mapped] = [*normalized[mapped], *groups]
+        existing = normalized.get(mapped)
+        if isinstance(existing, list) and isinstance(groups, list):
+            normalized[mapped] = [*existing, *groups]
         else:
             normalized[mapped] = groups
     return normalized
 
 
-def approved_plugin_hooks(discovery: PluginDiscoveryResult) -> list[tuple[str, dict[str, Any]]]:
+def approved_plugin_hooks(discovery: PluginDiscoveryResult) -> list[tuple[str, dict[str, object]]]:
     """Return approved bundled hook configs as (source_label, hooks_dict) pairs."""
-    out: list[tuple[str, dict[str, Any]]] = []
+    out: list[tuple[str, dict[str, object]]] = []
     for p in discovery.packs:
         if p.enabled and p.hooks_approved and p.hooks_config:
             out.append((f"plugin:{p.prefix}", _normalize_plugin_hooks_dict(p.hooks_config)))
@@ -567,13 +576,15 @@ def _norm_mcp_segment(name: str) -> str:
     return _MCP_NAME_SAFE_RX.sub("_", name)
 
 
-def approved_plugin_mcp(discovery: PluginDiscoveryResult) -> dict[str, dict[str, Any]]:
+def approved_plugin_mcp(discovery: PluginDiscoveryResult) -> dict[str, dict[str, object]]:
     """Return approved bundled MCP server configs keyed by `plugin_<prefix>_<server_name>`."""
-    out: dict[str, dict[str, Any]] = {}
+    out: dict[str, dict[str, object]] = {}
     for p in discovery.packs:
         if p.enabled and p.mcp_approved and p.mcp_servers:
             prefix_norm = _norm_mcp_segment(p.prefix)
             for sname, cfg in p.mcp_servers.items():
                 if isinstance(cfg, dict):
-                    out[f"plugin_{prefix_norm}_{_norm_mcp_segment(sname)}"] = dict(cfg)
+                    key = f"plugin_{prefix_norm}_{_norm_mcp_segment(sname)}"
+                    if key not in out:
+                        out[key] = dict(cfg)
     return out

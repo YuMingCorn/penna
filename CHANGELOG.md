@@ -7,6 +7,37 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-31
+
+### Added
+
+- **Event-Sourced Session Inbox & Hub-and-Spoke Subagent Messaging (ADR 0015)**:
+  - Replaced ephemeral in-memory turn queues with durable, WAL-backed `SessionInbox` (`src/penna/context/session_inbox.py`, `src/penna/context/session_recovery.py`) featuring monotonic `seq_id` offsets, Claim-Check attachment externalization, separate `turn.lock` vs WAL `session.lock`, Lead Controller lease fencing (`src/penna/context/session_controller.py`), and durable idempotent `"recovery_dismissed"` crash-recovery state.
+  - Upgraded Background Subagents into a Hub-and-Spoke lifecycle with `idle` state, WAL-backed cold wake (`src/penna/runtime/subagent/cold_wake.py`, `spawn_prep.py`), bidirectional lead/subagent messaging (`send`/`ask_lead` in `src/penna/runtime/subagent/messaging.py`), non-blocking Join Barriers (`barrier`), Priority Mailbox dispatch, structured cancellation with irreversible tombstones, and preserved idle worktrees until explicit `MergeWorktree` or `Agent(action="stop")`.
+  - Converged TUI (`src/penna/cli/inbox_wiring.py`, `startup_ui.py`) and Web Studio (`src/penna/web/inbox_ops.py`, `rewind_ops.py`, `web/src/hooks/useSessionTurnActions.ts`, `web/src/components/chat/RecoveryBanner.tsx`) onto one strict head-of-line FIFO Turn Queue, Step-boundary Steering, cancellation draft restoration, and non-auto-executing crash recovery banner.
+- **KV-Cache Discipline, Endpoint Request Scheduler, Fail-Closed Shell AST & Memory WAL (ADR 0014, #67-#78)**:
+  - Added unified `EndpointScheduler` and `TurnLease` in `ModelPool` (`src/penna/model/scheduler.py`, `src/penna/runtime/core/turn_lease.py`) with `P0`-`P3` priorities, prefix affinity, aging, step-boundary soft yield, human-wait grace, queue-wait timeout exclusion, failover, and hot-reload isolation.
+  - Replaced the LLM permission classifier with a deterministic fail-closed Shell AST policy (`src/penna/permission/bash_ast.py`), routed LoopGuard Tier 3 to `loop_judge` (`src/penna/runtime/core/loop_judge.py`), and added bounded disk Memory WAL (`src/penna/context/memory/wal.py`).
+  - Added balanced Clear-at-Ingest, O(N) cost-aware Stage-1 clearing (`src/penna/context/compact_clearing.py`), Cache-Safe Fork compaction for 1-slot endpoints (`src/penna/runtime/core/compaction_fork.py`), effort-scaled thinking caps, and refill-thrash diagnostics.
+- Added permanent Hypothesis property and state-machine regression suites (`tests/test_inbox_and_runner_properties.py`, `tests/test_r9_forge_properties.py`) alongside unit suites for Session Inbox, Hub-and-Spoke subagents, and Forge optimizations.
+
+### Changed
+
+- **Repo-Wide Architecture Decomposition & Zero Actionable Type Debt**:
+  - Eliminated 100% of oversized Python modules (`3 -> 0`), oversized TypeScript files (`1 -> 0`), and high-fanout modules (`5 -> 0`, reducing `cli/app.py` fanout from `37 -> 3` while preserving `import_cli_app` startup budget) by extracting focused modules across `context/`, `runtime/`, `web/`, `cli/`, and `web/src/`.
+  - Tightened `scripts/arch_baseline.json` strictly downward across all actionable non-WIP modules (`any_usage` `1,264 -> 56`, `mypy_cli_errors` `281 -> 3` verified on both `win32` and `linux`, `noqa_unjustified` `59 -> 3`, `dynamic_attr_key` `56 -> 9`, `broad_except` `109 -> 64`, `deferred_imports` `95 -> 46`) and tightened CLI startup budgets.
+  - Updated `GLOSSARY.md` with `Background Subagent` idle/resume semantics, `Session Inbox`, `Priority Mailbox`, and `Join Barrier`.
+- **Benchmarked Speed & Memory Improvements (13/13 SHA-256 bit-identical)**:
+  - Accelerated rewind timeline construction (`253.2x` Web / `229.8x` CLI), inbox pending scans (`36.0x`, `11.2x` less peak RAM), workspace file tree listing (`16.2x`), file walk/grep (`9.14x` / `7.07x` / `2.36x`, `42.5%-77.0%` less peak RAM), session stats (`1.69x`, `-97.9%` peak RAM), and compaction clearing/JSON parsing (`1.33x-1.51x`, `31.5%-73.9%` less peak RAM).
+
+### Fixed
+
+- Fixed Windows Python 3.11 early `Ctrl+C` startup race in `ProactorEventLoop.__init__()` and teardown ordering (`src/penna/cli/launch.py`).
+- Fixed 12 Hypothesis state-machine counterexamples and 7 crash-idempotency edge cases across `Session`, `SessionInbox`, and `BackgroundTaskRunner`.
+- Fixed MCP `list_tools()` pagination cursor cycles, reconnect `_activated` slot leaks, and idempotent `start_one()`/`close_all()` teardown (`src/penna/tools/mcp/client.py`).
+- Fixed `_PromptHistoryAdapter` missing `record()` in ConPTY TUI history (`src/penna/cli/input_layer.py`), empty `MergeWorktree` approval prompt (`src/penna/permission/engine.py`), and undeclared `Config` attribute shadowing in `/config reload` (`src/penna/cli/commands/settings_cmd.py`).
+- Fixed Web Studio mobile CSS cascade inversion (`app.css` / `responsive.css`), `390x844` popover clipping, `RecoveryBanner` reload resurrection, and WCAG AA disabled-button contrast (`>= 5.9:1`).
+
 ## [0.14.2] - 2026-12-30
 
 ### Changed

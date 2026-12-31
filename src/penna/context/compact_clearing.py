@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
+from itertools import islice
 from pathlib import Path
 
 from penna.config.defaults import int_constant
 from penna.utils.attachments import ATTACHMENT_REF_TYPE
 from penna.utils.json_text import loads_untrusted
+from penna.utils.temp_files import sibling_temp
 
 CLEARED = "[Previous tool output cleared to save context; re-run the tool if needed]"
 _CLEARED_HEAD = "[Previous tool output cleared to save context"
@@ -137,6 +141,130 @@ def str_json_body_quarters(text: str) -> int:
 def estimate_text(text: str) -> int:
     """Estimate tokens: 1 per ASCII digit, 1 per 4 other ASCII chars, 1 per non-ASCII char."""
     return text_quarters(text) // 4
+
+
+_JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
+
+
+def _json_quarters_fallback(payload: object) -> int:
+    dumped = json.dumps(payload, ensure_ascii=False)
+    if "\\u00" in dumped:
+        dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
+    return text_quarters(dumped)
+
+
+def json_quarters(payload: object) -> int:
+    """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
+    t = type(payload)
+    if t is str and isinstance(payload, str):
+        known = KNOWN_STR_QUARTERS.get(payload)
+        return 2 + (known if known is not None else str_json_body_quarters(payload))
+    if t is dict and isinstance(payload, dict):
+        n = len(payload)
+        if n == 0:
+            return 2
+        total = 4 * n
+        for k, v in payload.items():
+            if type(k) is not str or not isinstance(k, str):
+                return _json_quarters_fallback(payload)
+            known = KNOWN_STR_QUARTERS.get(k)
+            total += 2 + (known if known is not None else str_json_body_quarters(k)) + json_quarters(v)
+        return total
+    if (t is list or t is tuple) and isinstance(payload, (list, tuple)):
+        n = len(payload)
+        if n == 0:
+            return 2
+        total = 2 * n
+        for item in payload:
+            total += json_quarters(item)
+        return total
+    if payload is None:
+        return 4
+    if t is bool and isinstance(payload, bool):
+        return 4 if payload else 5
+    if t is int and isinstance(payload, int):
+        s = str(payload)
+        return 4 * len(s) - 3 if payload < 0 else 4 * len(s)
+    return _json_quarters_fallback(payload)
+
+
+def estimate_json(payload: object) -> int:
+    """Estimate token count for a JSON-serializable object."""
+    return json_quarters(payload) // 4
+
+
+def estimate_message(message: Mapping[str, object]) -> int:
+    """Estimate token count for one chat message including multimodal image overhead."""
+    content = message.get("content")
+    n = image_count(content)
+    if n and isinstance(content, list):
+        rest = [p for p in content if not is_image_part(p)]
+        return estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
+    return estimate_json(message) + 4
+
+
+def estimate_tokens(messages: Sequence[Mapping[str, object]]) -> int:
+    """Estimate total token count across a sequence of chat messages."""
+    return sum(estimate_message(m) for m in messages)
+
+
+def msg_quarters_and_cost(message: Mapping[str, object]) -> tuple[int | None, int]:
+    """Return (exact_json_quarters_or_None, estimated_tokens) for incremental message cost updates."""
+    content = message.get("content")
+    n = image_count(content)
+    if n and isinstance(content, list):
+        rest = [p for p in content if not is_image_part(p)]
+        return None, estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
+    q = json_quarters(message)
+    if type(message) is dict and type(content) is str:
+        for k in message:
+            if type(k) is not str:
+                return None, q // 4 + 4
+        return q, q // 4 + 4
+    return None, q // 4 + 4
+
+
+def without_private_keys(message: Mapping[str, object]) -> dict[str, object]:
+    """Return a shallow copy of a message excluding internal '_'-prefixed metadata keys."""
+    return {k: v for k, v in message.items() if not k.startswith("_")}
+
+
+class MessageTokenMemo:
+    """Identity-and-content-keyed per-message token estimate cache."""
+
+    def __init__(self, *, model_view: bool = False) -> None:
+        self._model_view = model_view
+        self._entries: dict[int, tuple[Mapping[str, object], int, object, int]] = {}
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def estimate_one(self, message: Mapping[str, object]) -> int:
+        entries = self._entries
+        key = id(message)
+        entry = entries.get(key)
+        if entry is None or entry[0] is not message or entry[1] != len(message) or entry[2] is not message.get("content"):
+            entry = entries[key] = (message, len(message), message.get("content"), self._estimate(message))
+        return entry[3]
+
+    def total(self, messages: Sequence[Mapping[str, object]], start: int = 0) -> int:
+        entries = self._entries
+        total = 0
+        for m in islice(messages, start, None):
+            entry = entries.get(id(m))
+            if entry is None or entry[0] is not m or entry[1] != len(m) or entry[2] is not m.get("content"):
+                entry = entries[id(m)] = (m, len(m), m.get("content"), self._estimate(m))
+            total += entry[3]
+        if len(entries) > 2 * len(messages) + 64:
+            self._forget_all_but(messages)
+        return total
+
+    def _estimate(self, message: Mapping[str, object]) -> int:
+        return estimate_message(without_private_keys(message) if self._model_view else message)
+
+    def _forget_all_but(self, messages: Sequence[Mapping[str, object]]) -> None:
+        live = {id(m) for m in messages}
+        self._entries = {key: entry for key, entry in self._entries.items() if key in live}
 
 
 def is_image_part(part: object) -> bool:
@@ -352,6 +480,17 @@ def result_calls(
     return out
 
 
+def _utf8_byte_len(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8", errors="replace"))
+
+
+def _est_less_than(candidate: str, original: str) -> bool:
+    est_cand = estimate_text(candidate)
+    if est_cand < len(original) // 4:
+        return True
+    return est_cand < estimate_text(original)
+
+
 def read_cleared_placeholder(
     args: Mapping[str, object],
     content: str,
@@ -378,7 +517,7 @@ def read_cleared_placeholder(
         if room > 10 and first:
             digest += f": {first[:room]}"
     if file_path and file_path != "?":
-        byte_len = len(content.encode("utf-8", errors="replace"))
+        byte_len = _utf8_byte_len(content)
         return context_pointer(
             file_path,
             kind="file_read",
@@ -441,29 +580,95 @@ def is_dedup_stub_result(content: object) -> bool:
 def _pair_tool_calls(messages: Sequence[Mapping[str, object]]) -> dict[tuple[int, int], int]:
     """Map (assistant_msg_index, tool_call_index) -> matching tool_result_index sequentially."""
     pairs: dict[tuple[int, int], int] = {}
-    open_calls: dict[str, list[tuple[int, int]]] = {}
+    open_calls: dict[str, deque[tuple[int, int]]] = {}
     for i, m in enumerate(messages):
         role = m.get("role")
         if role == "assistant":
             for j, tc in enumerate(tool_call_list(m.get("tool_calls"))):
                 cid = str(tc.get("id") or "")
-                open_calls.setdefault(cid, []).append((i, j))
+                queue = open_calls.get(cid)
+                if queue is None:
+                    queue = deque()
+                    open_calls[cid] = queue
+                queue.append((i, j))
         elif role == "tool":
             cid = str(m.get("tool_call_id") or "")
             queue = open_calls.get(cid)
             if queue:
-                pairs[queue.pop(0)] = i
+                pairs[queue.popleft()] = i
     return pairs
 
 
-def _display_spill_path(path: Path, workdir: Path | None) -> str:
+def _display_spill_path(
+    path: Path,
+    workdir: Path | None,
+    *,
+    path_resolved: Path | None = None,
+    workdir_resolved: Path | None = None,
+) -> str:
     if workdir is not None:
         try:
-            rel = path.resolve().relative_to(workdir.resolve())
+            target_res = path_resolved if path_resolved is not None else path.resolve()
+            wd_res = workdir_resolved if workdir_resolved is not None else workdir.resolve()
+            rel = target_res.relative_to(wd_res)
             return rel.as_posix()
         except (OSError, ValueError):
             pass
     return path.as_posix()
+
+
+def _spill_tool_input_with_size(
+    raw_args: str,
+    *,
+    call_id: str,
+    tool_name: str,
+    spill_dir: Path | None,
+    workdir: Path | None,
+    spill_dir_resolved: Path | None = None,
+    workdir_resolved: Path | None = None,
+    dir_ready: bool = False,
+) -> tuple[str, int]:
+    if spill_dir is None:
+        return "", _utf8_byte_len(raw_args)
+    data = raw_args.encode("utf-8", errors="replace")
+    byte_len = len(data)
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    safe_tool = _SAFE_SPILL_NAME.sub("_", tool_name or "tool")[:32]
+    safe_id = _SAFE_SPILL_NAME.sub("_", call_id or "call")[:32]
+    filename = f"tool_input-{safe_tool}-{safe_id}-{digest}.txt"
+    target = spill_dir / filename
+    created = False
+    try:
+        if not dir_ready:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            tmp = sibling_temp(spill_dir, ".tmp")
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                os.replace(tmp, target)
+                created = True
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                if not target.exists():
+                    return "", byte_len
+    except OSError:
+        return "", byte_len
+    target_resolved = (
+        (spill_dir_resolved / filename)
+        if (spill_dir_resolved is not None and (created or not target.is_symlink()))
+        else None
+    )
+    return (
+        _display_spill_path(
+            target,
+            workdir,
+            path_resolved=target_resolved,
+            workdir_resolved=workdir_resolved,
+        ),
+        byte_len,
+    )
 
 
 def _spill_tool_input(
@@ -474,19 +679,14 @@ def _spill_tool_input(
     spill_dir: Path | None,
     workdir: Path | None,
 ) -> str:
-    if spill_dir is None:
-        return ""
-    digest = hashlib.sha256(raw_args.encode("utf-8", errors="replace")).hexdigest()[:12]
-    safe_tool = _SAFE_SPILL_NAME.sub("_", tool_name or "tool")[:32]
-    safe_id = _SAFE_SPILL_NAME.sub("_", call_id or "call")[:32]
-    target = spill_dir / f"tool_input-{safe_tool}-{safe_id}-{digest}.txt"
-    try:
-        spill_dir.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
-            target.write_text(raw_args, encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return _display_spill_path(target, workdir)
+    spilled, _ = _spill_tool_input_with_size(
+        raw_args,
+        call_id=call_id,
+        tool_name=tool_name,
+        spill_dir=spill_dir,
+        workdir=workdir,
+    )
+    return spilled
 
 
 def _build_externalized_input_stub(
@@ -496,14 +696,16 @@ def _build_externalized_input_stub(
     reason: str,
     spill_path: str,
     session_path: str,
+    parsed_args: Mapping[str, object] | None = None,
+    byte_len: int | None = None,
 ) -> str:
-    byte_len = len(raw_args.encode("utf-8", errors="replace"))
+    actual_bytes = byte_len if byte_len is not None else _utf8_byte_len(raw_args)
     preview = " ".join(raw_args[:240].split())[:200]
     ptr_path = spill_path or session_path
     ptr = context_pointer(
         ptr_path,
         kind="tool_input",
-        bytes_count=byte_len,
+        bytes_count=actual_bytes,
         preview=f"{tool_name} args preview: {preview}" if preview else f"{tool_name} oversized args",
     )
     stub: dict[str, object] = {
@@ -511,14 +713,55 @@ def _build_externalized_input_stub(
         "tool": tool_name,
         "reason": reason,
         "original_chars": len(raw_args),
-        "original_bytes": byte_len,
+        "original_bytes": actual_bytes,
         "context_pointer": ptr,
     }
-    parsed = tool_args(raw_args)
+    parsed = parsed_args if parsed_args is not None else tool_args(raw_args)
     target_file = str(parsed.get("file_path") or parsed.get("path") or "").strip()
     if target_file:
         stub["file_path"] = target_file
     return json.dumps(stub, ensure_ascii=False)
+
+
+def _has_oversized_tool_call_input(
+    messages: Sequence[Mapping[str, object]],
+    max_chars: int,
+) -> bool:
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        raw_calls = m.get("tool_calls")
+        if not isinstance(raw_calls, (list, tuple)):
+            continue
+        for tc in raw_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, Mapping):
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str) and len(raw_args) > max_chars:
+                    return True
+    return False
+
+
+def _parse_tool_call_args_obj(raw_args: str) -> tuple[bool, dict[str, object]]:
+    try:
+        parsed: object = loads_untrusted(raw_args)
+    except ValueError:
+        return False, {}
+    if isinstance(parsed, dict):
+        return True, parsed
+    if isinstance(parsed, Mapping):
+        return False, {str(k): v for k, v in parsed.items()}
+    return False, {}
+
+
+def _ensure_spill_dir(spill_dir: Path) -> tuple[bool, Path | None]:
+    try:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        return True, spill_dir.resolve()
+    except OSError:
+        return False, None
 
 
 def externalize_tool_call_inputs(
@@ -535,13 +778,21 @@ def externalize_tool_call_inputs(
     """Rewrite oversized failed/malformed or old Write/Edit/Bash assistant tool_calls arguments into valid JSON stubs
     with a <context-pointer>, preserving exact assistant.tool_calls <-> tool pairing."""
     out: list[dict[str, object]] = [m if isinstance(m, dict) else dict(m) for m in messages]
-    if not out:
+    if not out or not _has_oversized_tool_call_input(out, max_chars):
         return out, 0
     pairs = _pair_tool_calls(out)
     tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"]
     kept = max(keep_recent_tool_results, len(unread_results(out))) if keep_recent_tool_results > 0 else 0
     protected_tools = set(tool_idx[-kept:]) if kept > 0 else set()
     changed = 0
+    spill_dir_ready = False
+    spill_dir_resolved: Path | None = None
+    workdir_resolved: Path | None = None
+    if workdir is not None and spill_dir is not None:
+        try:
+            workdir_resolved = workdir.resolve()
+        except OSError:
+            workdir_resolved = None
 
     for i, msg in enumerate(out):
         if msg.get("role") != "assistant":
@@ -557,17 +808,7 @@ def externalize_tool_call_inputs(
                 if new_calls is not None:
                     new_calls.append(tc)
                 continue
-            try:
-                parsed: object = loads_untrusted(raw_args)
-                is_valid_obj = isinstance(parsed, dict)
-                existing: dict[str, object] = (
-                    parsed if isinstance(parsed, dict)
-                    else {str(k): v for k, v in parsed.items()} if isinstance(parsed, Mapping)
-                    else {}
-                )
-            except ValueError:
-                is_valid_obj = False
-                existing = {}
+            is_valid_obj, existing = _parse_tool_call_args_obj(raw_args)
             if existing.get("_externalized") is True:
                 if new_calls is not None:
                     new_calls.append(tc)
@@ -588,12 +829,17 @@ def externalize_tool_call_inputs(
                     new_calls.append(tc)
                 continue
             reason = "failed_oversized_input" if is_failed else "cleared_old_input"
-            spilled = _spill_tool_input(
+            if spill_dir is not None and not spill_dir_ready:
+                spill_dir_ready, spill_dir_resolved = _ensure_spill_dir(spill_dir)
+            spilled, byte_len = _spill_tool_input_with_size(
                 raw_args,
                 call_id=call_id,
                 tool_name=tool_name,
                 spill_dir=spill_dir,
                 workdir=workdir,
+                spill_dir_resolved=spill_dir_resolved,
+                workdir_resolved=workdir_resolved,
+                dir_ready=spill_dir_ready,
             )
             stub = _build_externalized_input_stub(
                 raw_args,
@@ -601,8 +847,10 @@ def externalize_tool_call_inputs(
                 reason=reason,
                 spill_path=spilled,
                 session_path=session_path,
+                parsed_args=existing,
+                byte_len=byte_len,
             )
-            if len(stub) < len(raw_args) and estimate_text(stub) < estimate_text(raw_args):
+            if len(stub) < len(raw_args) and _est_less_than(stub, raw_args):
                 if new_calls is None:
                     new_calls = list(raw_calls[:j])
                 new_calls.append({**tc, "function": {**fn, "arguments": stub}})
@@ -623,6 +871,8 @@ def _apply_externalized_inputs(
     session_path: str,
     cleared: list[str],
 ) -> None:
+    if not _has_oversized_tool_call_input(messages, OVERSIZED_TOOL_INPUT_CHARS):
+        return
     ext_msgs, ext_count = externalize_tool_call_inputs(
         messages,
         keep_recent_tool_results=keep,
@@ -683,18 +933,36 @@ def clear_old_tool_outputs(
     lazy_spill: Callable[[str, str, str], str] | None = None,
 ) -> list[str]:
     """Replace old tool outputs with compact context pointers and optionally externalize oversized inputs."""
-    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    occ_by_idx = tool_occurrences(messages)
-    kept = max(keep, len(unread_results(messages))) if keep > 0 else 0
+    tool_idx: list[int] = []
+    occ_counts: dict[str, int] = {}
+    occ_by_idx: dict[int, int] = {}
+    bound_raw: dict[str, tuple[str, object]] = {}
+    raw_calls_by_idx: dict[int, tuple[str, object]] = {}
+    last_assistant = len(messages)
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "assistant":
+            last_assistant = i
+            for tc in tool_call_list(m.get("tool_calls")):
+                fn = _tool_call_function(tc)
+                bound_raw[str(tc.get("id") or "")] = (str(fn.get("name") or ""), fn.get("arguments"))
+        elif role == "tool":
+            tool_idx.append(i)
+            cid = str(m.get("tool_call_id") or "")
+            occ = occ_counts.get(cid, 0)
+            occ_counts[cid] = occ + 1
+            occ_by_idx[i] = occ
+            raw_calls_by_idx[i] = bound_raw.get(cid, ("", None))
+    unread_count = sum(1 for i in tool_idx if i > last_assistant)
+    kept = max(keep, unread_count) if keep > 0 else 0
     old = tool_idx[:-kept] if kept > 0 else tool_idx
-    calls = result_calls(messages)
     min_chars = int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS")
     cleared: list[str] = []
     for i in old:
         content = messages[i].get("content") or ""
         call_id = str(messages[i].get("tool_call_id") or "")
         occ = occ_by_idx.get(i, 0)
-        name, args = calls.get(i, ("", {}))
+        name, raw_args = raw_calls_by_idx.get(i, ("", None))
         images = image_count(content)
         if images and isinstance(content, list):
             if name in protect:
@@ -702,7 +970,7 @@ def clear_old_tool_outputs(
             text = _list_text(content)
             if len(text) > min_chars:
                 if name == "Read":
-                    placeholder = read_cleared_placeholder(args, text, brief=True)
+                    placeholder = read_cleared_placeholder(tool_args(raw_args), text, brief=True)
                 else:
                     path = resolve_path(path_for, call_id, occ)
                     if not path and lazy_spill is not None:
@@ -716,10 +984,17 @@ def clear_old_tool_outputs(
             continue
         if name in protect:
             continue
+        est_content: int | None = None
+        content_min_est = len(content) // 4
         if name == "Read":
+            args = tool_args(raw_args)
             placeholder = read_cleared_placeholder(args, content)
-            if estimate_text(placeholder) >= estimate_text(content):
-                placeholder = read_cleared_placeholder(args, content, brief=True)
+            est_placeholder = estimate_text(placeholder)
+            if est_placeholder >= content_min_est:
+                est_content = estimate_text(content)
+                if est_placeholder >= est_content:
+                    placeholder = read_cleared_placeholder(args, content, brief=True)
+                    est_placeholder = estimate_text(placeholder)
         else:
             path = resolve_path(path_for, call_id, occ)
             if not path and lazy_spill is not None:
@@ -728,11 +1003,19 @@ def clear_old_tool_outputs(
             placeholder = cleared_placeholder(
                 path,
                 lines=f"1-{line_count}",
-                bytes_count=len(content.encode("utf-8", "replace")),
+                bytes_count=_utf8_byte_len(content),
             )
-        if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
-            messages[i] = {**messages[i], "content": placeholder}
-            cleared.append(call_id)
+            est_placeholder = estimate_text(placeholder)
+        if len(placeholder) < len(content):
+            if est_placeholder < content_min_est:
+                is_smaller = True
+            else:
+                if est_content is None:
+                    est_content = estimate_text(content)
+                is_smaller = est_placeholder < est_content
+            if is_smaller:
+                messages[i] = {**messages[i], "content": placeholder}
+                cleared.append(call_id)
     _clear_old_user_images(messages, tool_idx=tool_idx, kept=kept, cleared=cleared)
     if externalize_inputs:
         _apply_externalized_inputs(
@@ -756,19 +1039,25 @@ __all__ = [
     "POINTER_END",
     "POINTER_HEAD",
     "READ_CLEARED_NOTE",
+    "MessageTokenMemo",
     "OccurrencePathResolver",
     "bounded_digest",
     "clear_old_tool_outputs",
     "cleared_placeholder",
     "content_text",
     "context_pointer",
+    "estimate_json",
+    "estimate_message",
     "estimate_text",
+    "estimate_tokens",
     "externalize_tool_call_inputs",
     "image_count",
     "is_cleared",
     "is_dedup_stub_result",
     "is_image_part",
     "is_permission_denial_result",
+    "json_quarters",
+    "msg_quarters_and_cost",
     "read_cleared_placeholder",
     "read_row_bounds",
     "resolve_path",
@@ -781,4 +1070,5 @@ __all__ = [
     "tool_occurrences",
     "unread_results",
     "without_images",
+    "without_private_keys",
 ]

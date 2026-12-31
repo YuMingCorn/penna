@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, replace
-from typing import Any
+from dataclasses import dataclass, replace
 
 from penna.config.specs import SAMPLING_SPECS
 
@@ -67,24 +66,60 @@ class Sampling:
     repetition_penalty: float | None = None
     max_tokens: int | None = None
     seed: int | None = None
-    extra_body: Mapping[str, Any] | None = None
+    extra_body: Mapping[str, object] | None = None
     effort: str | None = None
 
     def over(self, base: "Sampling") -> "Sampling":
-        merged = {f.name: getattr(base, f.name) if getattr(self, f.name) is None else getattr(self, f.name)
-                  for f in fields(self)}
-        merged["extra_body"] = {**(base.extra_body or {}), **(self.extra_body or {})} or None
-        return Sampling(**merged)
+        merged_extra = {**(base.extra_body or {}), **(self.extra_body or {})} or None
+        return Sampling(
+            temperature=base.temperature if self.temperature is None else self.temperature,
+            top_p=base.top_p if self.top_p is None else self.top_p,
+            top_k=base.top_k if self.top_k is None else self.top_k,
+            min_p=base.min_p if self.min_p is None else self.min_p,
+            presence_penalty=base.presence_penalty if self.presence_penalty is None else self.presence_penalty,
+            repetition_penalty=base.repetition_penalty if self.repetition_penalty is None else self.repetition_penalty,
+            max_tokens=base.max_tokens if self.max_tokens is None else self.max_tokens,
+            seed=base.seed if self.seed is None else self.seed,
+            extra_body=merged_extra,
+            effort=base.effort if self.effort is None else self.effort,
+        )
 
-    def request_body(self) -> dict[str, Any]:
-        body = {k: getattr(self, k) for k in STANDARD_FIELDS + SERVER_FIELDS if getattr(self, k) is not None}
+    def request_body(self) -> dict[str, object]:
+        body: dict[str, object] = {}
+        for k, v in (
+            ("temperature", self.temperature),
+            ("top_p", self.top_p),
+            ("presence_penalty", self.presence_penalty),
+            ("max_tokens", self.max_tokens),
+            ("seed", self.seed),
+            ("top_k", self.top_k),
+            ("min_p", self.min_p),
+            ("repetition_penalty", self.repetition_penalty),
+        ):
+            if v is not None:
+                body[k] = v
         return {**body, **sanitize_extra_body(self.extra_body)}
 
-    def to_dict(self) -> dict[str, Any]:
-        return {f.name: getattr(self, f.name) for f in fields(self) if getattr(self, f.name) is not None}
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in (
+            ("temperature", self.temperature),
+            ("top_p", self.top_p),
+            ("top_k", self.top_k),
+            ("min_p", self.min_p),
+            ("presence_penalty", self.presence_penalty),
+            ("repetition_penalty", self.repetition_penalty),
+            ("max_tokens", self.max_tokens),
+            ("seed", self.seed),
+            ("extra_body", self.extra_body),
+            ("effort", self.effort),
+        ):
+            if v is not None:
+                out[k] = v
+        return out
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "Sampling":
+    def from_mapping(cls, data: Mapping[str, object]) -> "Sampling":
         """從節點或角色設定物件取出取樣欄位（其他鍵略過），用 /config 同一套規則驗證；不合法丟 ValueError。"""
         coerced = {k: SAMPLING_SPECS[k].coerce(data[k]) for k in SAMPLING_KEYS if k in data}
         return cls(
@@ -127,7 +162,7 @@ def _opt_str(v: object) -> str | None:
     return v if isinstance(v, str) else None
 
 
-def _opt_mapping(v: object) -> Mapping[str, Any] | None:
+def _opt_mapping(v: object) -> Mapping[str, object] | None:
     return v if isinstance(v, Mapping) else None
 
 

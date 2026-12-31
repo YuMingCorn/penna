@@ -169,6 +169,10 @@ class SessionWALStateMachine(RuleBasedStateMachine):
         cut = data.draw(st.integers(min_value=0, max_value=len(self.model_messages)))
         prev_epoch = self.model_rewind_epoch
         self.session.rewind(cut)
+        if cut == len(self.model_messages) and not _unanswered(self.model_messages):
+            assert self.session.rewind_epoch == prev_epoch
+            assert self.session.branch_cuts == tuple(self.model_branch_cuts)
+            return
         self.model_branch_cuts.append((prev_epoch, cut))
         self.model_rewind_epoch += 1
         kept = copy.deepcopy(self.model_messages[:cut])

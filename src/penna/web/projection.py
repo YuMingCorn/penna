@@ -7,6 +7,7 @@ import html
 import json
 import re
 import time
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ __all__ = [
     "MAX_LIVE_PAYLOAD_CHARS",
     "MEMORY_ACTIVITY_KINDS",
     "RASTER_IMAGE_MEDIA_TYPES",
+    "CheckpointMatcher",
     "active_regular_checkpoints",
     "attachment_url",
     "cap_payload_text",
@@ -86,8 +88,10 @@ _SYNTHETIC_USER_TAGS = (
     "session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
     "rehydrated-files|memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
     "stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
-    "repetition-warning|convergence-mode|task-reminder"
+    "repetition-warning|convergence-mode|task-reminder|user-shell-command|"
+    "subagent-question|barrier-resolved|subagent-escalation|lead-message"
 )
+_SYNTHETIC_OPEN_RE = re.compile(r"<[bclmrstu][a-z]{3,}-")
 _SYNTHETIC_USER_BLOCK_RE = re.compile(
     rf"<({_SYNTHETIC_USER_TAGS})\b[^>]*>.*?</\1>",
     re.DOTALL,
@@ -134,19 +138,22 @@ def _collapse_blank_lines(text: str) -> str:
 
 def _strip_synthetic_user_envelopes(text: str) -> str:
     if "<" not in text:
-        return _collapse_blank_lines(text).strip()
+        return _collapse_blank_lines(text).strip() if "\n\n\n" in text else text.strip()
     if "<conversation-summary>" in text and text.lstrip().startswith("<conversation-summary>"):
         _, found, rest = text.partition(_RECOVERY_HEADER_END)
         if not found:
             return ""
         text = rest
         if "<" not in text:
-            return _collapse_blank_lines(text).strip()
-    text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
-    if "<user-steering>" in text:
+            return _collapse_blank_lines(text).strip() if "\n\n\n" in text else text.strip()
+    if _SYNTHETIC_OPEN_RE.search(text) is not None:
+        text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
+        if "<user-steering>" in text:
+            text = _STEERING_BLOCK_RE.sub(r"\1", text)
+        if _UNCLOSED_SYNTHETIC_PREFIX_RE.match(text):
+            return ""
+    elif "<user-steering>" in text:
         text = _STEERING_BLOCK_RE.sub(r"\1", text)
-    if _UNCLOSED_SYNTHETIC_PREFIX_RE.match(text):
-        return ""
     return _collapse_blank_lines(text).strip()
 
 
@@ -178,6 +185,8 @@ def serialize_active_memory_activities(rows: Sequence[AgentRow]) -> list[dict[st
 
 
 def _extract_compaction_boundary(text: str) -> dict[str, object] | None:
+    if "<conversation-summary>" not in text:
+        return None
     stripped = text.lstrip()
     if not stripped.startswith("<conversation-summary>"):
         return None
@@ -661,6 +670,56 @@ def _project_user_content_and_store_images(
     return cleaned_text, attachments
 
 
+def _attach_tool_result_fields(item: dict[str, object], msg: Mapping[str, object]) -> None:
+    item["toolCallId"] = str(msg.get("tool_call_id") or "")
+    name = msg.get("name")
+    if name:
+        item["toolName"] = str(name)
+    raw_is_error = msg.get("_is_error") if "_is_error" in msg else msg.get("is_error")
+    if raw_is_error is True:
+        item["isError"] = True
+    raw_exit_code = msg.get("_exit_code") if "_exit_code" in msg else msg.get("exit_code")
+    if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
+        item["exitCode"] = raw_exit_code
+    raw_output_path = msg.get("_output_path") if "_output_path" in msg else msg.get("output_path")
+    if isinstance(raw_output_path, str) and raw_output_path:
+        item["outputPath"] = raw_output_path
+
+
+def _process_user_markup(
+    raw_text: str,
+) -> tuple[str, dict[str, object] | None, list[dict[str, object]], list[dict[str, object]]]:
+    compaction_boundary: dict[str, object] | None = None
+    memory_events: list[dict[str, object]] = []
+    if "<conversation-summary>" in raw_text:
+        compaction_boundary = _extract_compaction_boundary(raw_text)
+    if "<memory-extracted" in raw_text or "<selected-memories" in raw_text:
+        memory_events = _extract_memory_events(raw_text)
+    if _SYNTHETIC_OPEN_RE.search(raw_text) is not None:
+        raw_text = _strip_synthetic_user_envelopes(raw_text)
+    else:
+        raw_text = _collapse_blank_lines(raw_text).strip() if "\n\n\n" in raw_text else raw_text.strip()
+    if "<skill " in raw_text:
+        raw_text, loaded_skills = extract_loaded_skills_from_user_text(raw_text)
+        raw_text = raw_text.strip()
+    else:
+        loaded_skills = []
+    return raw_text, compaction_boundary, memory_events, loaded_skills
+
+
+def _attach_assistant_thinking(item: dict[str, object], msg: Mapping[str, object]) -> None:
+    raw_rc = msg.get("reasoning_content")
+    reasoning_text = _extract_thinking_text(raw_rc) if raw_rc else ""
+    if not reasoning_text:
+        raw_th = msg.get("_thinking")
+        if raw_th:
+            reasoning_text = _extract_thinking_text(raw_th)
+    if reasoning_text:
+        r_text, r_trunc = cap_payload_text(reasoning_text, limit=24_000)
+        item["thinking"] = r_text
+        item["thinkingTruncated"] = r_trunc
+
+
 def project_messages_for_web(
     session_id: str,
     messages: Sequence[Mapping[str, object]],
@@ -681,34 +740,41 @@ def project_messages_for_web(
         compaction_boundary: dict[str, object] | None = None
         memory_events: list[dict[str, object]] = []
         event_kind: str | None = None
+        attachments: list[dict[str, object]] = []
+        loaded_skills: list[dict[str, object]] = []
         if role == "user":
-            raw_text, attachments = _project_user_content_and_store_images(
-                session_id,
-                msg.get("content"),
-                project_id=project_id,
-                attachment_store=attachment_store,
-                fallback_attachment_store=fallback_attachment_store,
-            )
-            compaction_boundary = _extract_compaction_boundary(raw_text)
-            memory_events = _extract_memory_events(raw_text)
-            raw_text = _strip_synthetic_user_envelopes(raw_text)
-            raw_text, loaded_skills = extract_loaded_skills_from_user_text(raw_text)
-            raw_text = raw_text.strip()
+            raw_content = msg.get("content")
+            if type(raw_content) is str and "<attached-file" not in raw_content:
+                raw_text = raw_content
+            else:
+                raw_text, attachments = _project_user_content_and_store_images(
+                    session_id,
+                    raw_content,
+                    project_id=project_id,
+                    attachment_store=attachment_store,
+                    fallback_attachment_store=fallback_attachment_store,
+                )
+            if "<" in raw_text:
+                raw_text, compaction_boundary, memory_events, loaded_skills = _process_user_markup(raw_text)
+            else:
+                raw_text = _collapse_blank_lines(raw_text).strip() if "\n\n\n" in raw_text else raw_text.strip()
             if not raw_text and not attachments and not loaded_skills:
                 if compaction_boundary is None and not memory_events:
                     continue
                 role = "system"
                 event_kind = "compaction" if compaction_boundary is not None else "memory"
         else:
-            raw_text = _extract_text_content(msg.get("content"))
-            attachments = []
-            loaded_skills = []
+            raw_content = msg.get("content")
+            raw_text = raw_content if type(raw_content) is str else _extract_text_content(raw_content)
             if role == "assistant" and not msg.get("tool_calls"):
                 matched_notice = _ASSISTANT_STATUS_NOTES.get(raw_text.strip())
                 if matched_notice is not None:
                     status_notice = matched_notice
                     raw_text = ""
-        text, truncated = cap_payload_text(raw_text)
+        if len(raw_text) <= MAX_LIVE_PAYLOAD_CHARS:
+            text, truncated = raw_text, False
+        else:
+            text, truncated = cap_payload_text(raw_text)
         item: dict[str, object] = {
             "slotId": f"{session_id}:{idx}",
             "index": idx,
@@ -731,31 +797,15 @@ def project_messages_for_web(
             item["skills"] = loaded_skills
         if optimistic_map and idx in optimistic_map:
             item["optimisticId"] = optimistic_map[idx]
-        reasoning_text = _extract_thinking_text(msg.get("reasoning_content")) or _extract_thinking_text(
-            msg.get("_thinking")
-        )
-        if reasoning_text:
-            r_text, r_trunc = cap_payload_text(reasoning_text, limit=24_000)
-            item["thinking"] = r_text
-            item["thinkingTruncated"] = r_trunc
+        if role == "assistant":
+            _attach_assistant_thinking(item, msg)
         raw_tool_calls = msg.get("tool_calls")
         if raw_tool_calls:
             tool_calls = _serialize_tool_calls(raw_tool_calls)
             if tool_calls:
                 item["toolCalls"] = tool_calls
         if role == "tool":
-            item["toolCallId"] = str(msg.get("tool_call_id") or "")
-            if msg.get("name"):
-                item["toolName"] = str(msg.get("name"))
-            raw_is_error = msg.get("_is_error") if "_is_error" in msg else msg.get("is_error")
-            if raw_is_error is True:
-                item["isError"] = True
-            raw_exit_code = msg.get("_exit_code") if "_exit_code" in msg else msg.get("exit_code")
-            if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
-                item["exitCode"] = raw_exit_code
-            raw_output_path = msg.get("_output_path") if "_output_path" in msg else msg.get("output_path")
-            if isinstance(raw_output_path, str) and raw_output_path:
-                item["outputPath"] = raw_output_path
+            _attach_tool_result_fields(item, msg)
         projected.append(item)
     return projected
 
@@ -845,7 +895,34 @@ def serialize_agent_row(row: AgentRow) -> dict[str, object]:
         "longLived": row.long_lived,
         "blockedReason": row.blocked_reason,
         "error": row.error,
+        "idleReason": row.idle_reason,
+        "wakeCount": row.wake_count,
+        "hopCount": row.hop_count,
+        "worktreeId": row.worktree_id,
+        "tombstoned": row.tombstoned,
     }
+
+
+def _compile_branch_cuts(branch_cuts: Sequence[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    if not branch_cuts:
+        return [], []
+    if len(branch_cuts) == 1:
+        ep, at = branch_cuts[0]
+        return [ep], [at]
+    ordered = sorted(branch_cuts)
+    eps: list[int] = []
+    ats: list[int] = []
+    for ep, at in ordered:
+        if eps and eps[-1] == ep:
+            if at < ats[-1]:
+                ats[-1] = at
+        else:
+            eps.append(ep)
+            ats.append(at)
+    for i in range(len(ats) - 2, -1, -1):
+        if ats[i + 1] < ats[i]:
+            ats[i] = ats[i + 1]
+    return eps, ats
 
 
 def active_regular_checkpoints(
@@ -853,24 +930,69 @@ def active_regular_checkpoints(
     branch_cuts: Sequence[tuple[int, int]],
 ) -> list[Checkpoint]:
     """Filter checkpoints to active non-undo records respecting session branch cuts."""
-    regular: list[Checkpoint] = []
-    for cp in checkpoints:
-        if cp.undo:
-            continue
-        pos = cp.msg_index if cp.msg_index is not None else cp.turn
-        if any(cp.epoch <= cut_ep and pos >= cut_at for cut_ep, cut_at in branch_cuts):
-            continue
-        regular.append(cp)
+    cut_eps, cut_ats = _compile_branch_cuts(branch_cuts)
+    max_cut_ep = cut_eps[-1] if cut_eps else -1
     kept_rev: list[Checkpoint] = []
     min_idx: int | None = None
-    for cp in reversed(regular):
-        if cp.msg_index is not None:
-            if min_idx is not None and min_idx <= cp.msg_index:
+    for cp in reversed(checkpoints):
+        if cp.undo:
+            continue
+        idx = cp.msg_index
+        pos = idx if idx is not None else cp.turn
+        if cut_eps and cp.epoch <= max_cut_ep and pos >= cut_ats[bisect_left(cut_eps, cp.epoch)]:
+            continue
+        if idx is not None:
+            if min_idx is not None and min_idx <= idx:
                 continue
-            min_idx = cp.msg_index
+            min_idx = idx
         kept_rev.append(cp)
     kept_rev.reverse()
     return kept_rev
+
+
+class CheckpointMatcher:
+    """Pre-indexed O(log C) matcher mapping user turn indices to active Git checkpoints."""
+
+    __slots__ = ("_indexed_cps", "_indexed_pos", "_legacy_cps", "_legacy_turns")
+
+    def __init__(
+        self,
+        checkpoints: Sequence[Checkpoint],
+        branch_cuts: Sequence[tuple[int, int]] = (),
+    ) -> None:
+        regular = active_regular_checkpoints(checkpoints, branch_cuts)
+        indexed_pos: list[int] = []
+        indexed_cps: list[Checkpoint] = []
+        legacy_best: dict[int, Checkpoint] = {}
+        for cp in regular:
+            if cp.msg_index is not None:
+                indexed_pos.append(cp.msg_index)
+                indexed_cps.append(cp)
+            else:
+                prev = legacy_best.get(cp.turn)
+                if prev is None or cp.id > prev.id:
+                    legacy_best[cp.turn] = cp
+        self._indexed_pos = indexed_pos
+        self._indexed_cps = indexed_cps
+        if legacy_best:
+            ordered_turns = sorted(legacy_best)
+            self._legacy_turns = ordered_turns
+            self._legacy_cps = [legacy_best[t] for t in ordered_turns]
+        else:
+            self._legacy_turns = []
+            self._legacy_cps = []
+
+    def match(self, msg_index: int) -> Checkpoint | None:
+        """Return the closest active Git checkpoint for ``msg_index``."""
+        if self._indexed_pos:
+            idx = bisect_left(self._indexed_pos, msg_index)
+            if idx < len(self._indexed_pos):
+                return self._indexed_cps[idx]
+        if self._legacy_turns:
+            idx = bisect_left(self._legacy_turns, msg_index)
+            if idx < len(self._legacy_turns):
+                return self._legacy_cps[idx]
+        return None
 
 
 def match_checkpoint_for_turn(
@@ -879,19 +1001,32 @@ def match_checkpoint_for_turn(
     branch_cuts: Sequence[tuple[int, int]],
 ) -> Checkpoint | None:
     """Match the closest active Git checkpoint corresponding to a user turn index."""
-    regular = active_regular_checkpoints(checkpoints, branch_cuts)
-    if not regular:
-        return None
-    exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
-    if exact is not None:
-        return exact
-    indexed_after = [cp for cp in regular if cp.msg_index is not None and cp.msg_index > msg_index]
-    if indexed_after:
-        return min(indexed_after, key=lambda cp: (cp.msg_index if cp.msg_index is not None else 0, -cp.id))
-    legacy_after = [cp for cp in regular if cp.msg_index is None and cp.turn >= msg_index]
-    if legacy_after:
-        return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
-    return None
+    cut_eps, cut_ats = _compile_branch_cuts(branch_cuts)
+    max_cut_ep = cut_eps[-1] if cut_eps else -1
+    min_idx: int | None = None
+    best_indexed: Checkpoint | None = None
+    best_legacy: Checkpoint | None = None
+    for cp in reversed(checkpoints):
+        if cp.undo:
+            continue
+        idx = cp.msg_index
+        pos = idx if idx is not None else cp.turn
+        if cut_eps and cp.epoch <= max_cut_ep and pos >= cut_ats[bisect_left(cut_eps, cp.epoch)]:
+            continue
+        if idx is not None:
+            if min_idx is not None and min_idx <= idx:
+                continue
+            min_idx = idx
+            if idx == msg_index:
+                return cp
+            if idx > msg_index:
+                best_indexed = cp
+            elif best_indexed is not None:
+                return best_indexed
+        elif best_indexed is None and cp.turn >= msg_index:
+            if best_legacy is None or (cp.turn, -cp.id) <= (best_legacy.turn, -best_legacy.id):
+                best_legacy = cp
+    return best_indexed if best_indexed is not None else best_legacy
 
 
 def session_artifact_store(session: Session) -> ArtifactStore:

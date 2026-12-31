@@ -9,10 +9,9 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import httpx
@@ -82,7 +81,7 @@ class OAuthTokenSet:
     def authorization_header(self) -> str:
         return f"{self.token_type} {self.access_token}"
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "access_token": self.access_token,
             "token_type": self.token_type,
@@ -94,7 +93,7 @@ class OAuthTokenSet:
     @classmethod
     def from_token_response(
         cls,
-        data: dict[str, Any],
+        data: Mapping[str, object],
         *,
         fallback_refresh_token: str | None = None,
         now: float | None = None,
@@ -104,12 +103,13 @@ class OAuthTokenSet:
             raise MCPOAuthError("OAuth token response missing access_token")
         token_type = str(data.get("token_type") or "Bearer").strip() or "Bearer"
         expires_in = data.get("expires_in")
+        raw_expires_at = data.get("expires_at")
         expires_at: float | None = None
         if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool):
             ref = time.time() if now is None else now
             expires_at = ref + float(expires_in)
-        elif isinstance(data.get("expires_at"), (int, float)) and not isinstance(data.get("expires_at"), bool):
-            expires_at = float(data["expires_at"])
+        elif isinstance(raw_expires_at, (int, float)) and not isinstance(raw_expires_at, bool):
+            expires_at = float(raw_expires_at)
         refresh = data.get("refresh_token")
         refresh_token = str(refresh) if isinstance(refresh, str) and refresh else fallback_refresh_token
         raw_scope = data.get("scope")

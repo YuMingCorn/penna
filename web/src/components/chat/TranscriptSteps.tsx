@@ -657,6 +657,7 @@ export const TranscriptHistory: React.FC<{
                     />
                   )}
                 </div>
+                {msg.steering && <span className="user-band-meta">steering</span>}
                 {msg.pending && <span className="user-band-meta">sending…</span>}
               </div>
               {postUserMem.length > 0 && (

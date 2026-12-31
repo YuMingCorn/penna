@@ -27,7 +27,6 @@ import os
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from penna.config.defaults import CONSTANTS, without_overrides
 from penna.config.primitives import mask_url_password
@@ -62,10 +61,10 @@ _IN_BLOCK_ALIASES: Mapping[str, tuple[str, ...]] = {
 _BLOCK_ORDER = ("model", "config", "constants", "models", "permissions", "hooks", "mcpServers", "postEditChecks",
                 "skillPaths", "autoMemoryDirectory")
 # placeholders for what stays project-level: written empty, never tracked
-_PLACEHOLDERS: Mapping[str, Any] = {"hooks": {}, "mcpServers": {}, "postEditChecks": [], "skillPaths": [],
-                                    "autoMemoryDirectory": ""}
+_PLACEHOLDERS: Mapping[str, object] = {"hooks": {}, "mcpServers": {}, "postEditChecks": [], "skillPaths": [],
+                                       "autoMemoryDirectory": ""}
 _EMPTY_ROUTING: Mapping[str, str] = {"lead": "", "subagent": "", "compact": "", "memory": ""}
-_MODELS_PARTS: Mapping[str, Any] = {"nodes": {}, "routing": _EMPTY_ROUTING, "sampling": {}, "fallback_order": []}
+_MODELS_PARTS: Mapping[str, object] = {"nodes": {}, "routing": _EMPTY_ROUTING, "sampling": {}, "fallback_order": []}
 _PERMISSION_PARTS = ("allow", "ask", "deny")
 
 
@@ -90,14 +89,16 @@ def _build_slots() -> tuple[Slot, ...]:
 
 SLOTS: tuple[Slot, ...] = _build_slots()
 _BY_ID: dict[str, Slot] = {s.id: s for s in SLOTS}
+_BY_SETTING: dict[str, Slot] = {s.setting: s for s in SLOTS if s.block != "constants"}
+_BLOCK_SLOT_NAMES: dict[str, tuple[str, ...]] = {
+    block: tuple(s.name for s in SLOTS if s.block == block)
+    for block in ("model", "config", "constants")
+}
 
 
 def slot_for_setting(key: str) -> Slot | None:
     """The slot a /config key is generated into, or None for a key the User file does not list."""
-    for slot in SLOTS:
-        if slot.block != "constants" and slot.setting == key:
-            return slot
-    return None
+    return _BY_SETTING.get(key)
 
 
 def setting_keys(slot_ids: Iterable[str]) -> frozenset[str]:
@@ -109,11 +110,11 @@ def constant_names(slot_ids: Iterable[str]) -> frozenset[str]:
     return frozenset(s.setting for i in slot_ids if (s := _BY_ID.get(i)) is not None and s.block == "constants")
 
 
-def builtin_defaults() -> dict[str, Any]:
+def builtin_defaults() -> dict[str, object]:
     """Slot id -> its built-in default now, with constant overrides switched off (a Generated Default never
     contains a value a settings file changed)."""
     with without_overrides():
-        out: dict[str, Any] = {}
+        out: dict[str, object] = {}
         for slot in SLOTS:
             if slot.block == "constants":
                 out[slot.id] = CONSTANTS[slot.setting].default
@@ -136,8 +137,8 @@ def same(a: object, b: object) -> bool:
 
 @dataclass
 class Baseline:
-    generated: dict[str, Any] = field(default_factory=dict)     # slot id -> value Penna wrote
-    explicit: set[str] = field(default_factory=set)             # slot ids the user chose
+    generated: dict[str, object] = field(default_factory=dict)     # slot id -> value Penna wrote
+    explicit: set[str] = field(default_factory=set)                # slot ids the user chose
     present: bool = True            # False: there was no readable baseline file, so the User file predates it (or it was lost)
 
     def to_text(self) -> str:
@@ -146,7 +147,7 @@ class Baseline:
         return json.dumps({"schema": SCHEMA, "generated": ordered, "explicit": sorted(self.explicit)},
                           ensure_ascii=False, indent=2) + "\n"
 
-    def copy(self) -> "Baseline":
+    def copy(self) -> Baseline:
         return Baseline(dict(self.generated), set(self.explicit), self.present)
 
     def __eq__(self, other: object) -> bool:
@@ -207,7 +208,7 @@ def record_explicit(folder: Path, slot_ids: Iterable[str]) -> None:
     update_baseline(folder, mutate)
 
 
-def record_generated(folder: Path, values: Mapping[str, Any]) -> None:
+def record_generated(folder: Path, values: Mapping[str, object]) -> None:
     def mutate(b: Baseline) -> None:
         for i, v in values.items():
             b.explicit.discard(i)
@@ -217,7 +218,7 @@ def record_generated(folder: Path, values: Mapping[str, Any]) -> None:
 
 # ---- reading a slot out of a file ----------------------------------------------------------------------------------
 
-def _model_slot_hidden(data: Mapping[str, Any], slot: Slot) -> bool:
+def _model_slot_hidden(data: Mapping[str, object], slot: Slot) -> bool:
     """settings.py reads other spellings of a model-block key too, and they win; a generated slot must not sit
     beside one (it would be read as a default and hide the value the user wrote there)."""
     if slot.block != "model":
@@ -233,7 +234,7 @@ def _model_slot_hidden(data: Mapping[str, Any], slot: Slot) -> bool:
     return any(data.get(alias) not in (None, "") for alias in _LEGACY_TOP_LEVEL.get(slot.setting, ()))
 
 
-def slot_value(data: Mapping[str, Any], slot: Slot) -> tuple[bool, Any]:
+def slot_value(data: Mapping[str, object], slot: Slot) -> tuple[bool, object]:
     """(present, value) of one slot in a parsed User file. A slot hidden by another spelling counts as absent."""
     block = data.get(slot.block)
     if not isinstance(block, dict) or slot.name not in block or _model_slot_hidden(data, slot):
@@ -255,13 +256,18 @@ def classify(slot_id: str, value: object, baseline: Baseline, default: object) -
 _MISSING = object()
 
 
-def generated_slots(data: Mapping[str, Any], baseline: Baseline) -> frozenset[str]:
+def generated_slots(
+    data: Mapping[str, object],
+    baseline: Baseline,
+    *,
+    defaults: Mapping[str, object] | None = None,
+) -> frozenset[str]:
     """Slot ids in a parsed User file whose value is a Generated Default."""
-    defaults = builtin_defaults()
-    found = set()
+    eff_defaults = defaults if defaults is not None else builtin_defaults()
+    found: set[str] = set()
     for slot in SLOTS:
         present, value = slot_value(data, slot)
-        if present and classify(slot.id, value, baseline, defaults[slot.id]) == "generated":
+        if present and classify(slot.id, value, baseline, eff_defaults[slot.id]) == "generated":
             found.add(slot.id)
     return frozenset(found)
 
@@ -272,8 +278,8 @@ def generated_slots(data: Mapping[str, Any], baseline: Baseline) -> frozenset[st
 class SyncReport:
     path: str = ""
     created: bool = False
-    added: list[str] = field(default_factory=list)                          # slot ids
-    updated: list[tuple[str, Any, Any]] = field(default_factory=list)      # (slot id, old, new)
+    added: list[str] = field(default_factory=list)                             # slot ids
+    updated: list[tuple[str, object, object]] = field(default_factory=list)    # (slot id, old, new)
     retired: list[str] = field(default_factory=list)
     migrated: list[str] = field(default_factory=list)                       # slot ids copied from ~/.penna/.env
     errors: list[str] = field(default_factory=list)
@@ -313,33 +319,38 @@ def _show(value: object) -> str:
     return json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
 
 
-def _ordered_block(block: dict[str, Any], block_name: str) -> dict[str, Any]:
-    names = [s.name for s in SLOTS if s.block == block_name]
-    out = {n: block[n] for n in names if n in block}
+def _ordered_block(block: Mapping[str, object], block_name: str) -> dict[str, object]:
+    names = _BLOCK_SLOT_NAMES.get(block_name, ())
+    out: dict[str, object] = {n: block[n] for n in names if n in block}
     out.update({k: v for k, v in block.items() if k not in out})
     return out
 
 
-def merge(existing: Mapping[str, Any] | None, baseline: Baseline, defaults: Mapping[str, Any],
-          carried: Mapping[str, Any] | None = None, blocked: Collection[str] = ()) -> tuple[dict[str, Any], Baseline, SyncReport]:
+def merge(
+    existing: Mapping[str, object] | None,
+    baseline: Baseline,
+    defaults: Mapping[str, object],
+    carried: Mapping[str, object] | None = None,
+    blocked: Collection[str] = (),
+) -> tuple[dict[str, object], Baseline, SyncReport]:
     """Bring a User file up to date. `existing` is the parsed file (None = there is none yet), `defaults` the built-in
     default of every slot, `carried` the non-default values ~/.penna/.env supplies per slot (copied in as Explicit),
     `blocked` the slots whose .env value cannot be copied (a generated value would hide it, so none is written)."""
     carried = carried or {}
     report = SyncReport(created=existing is None)
-    out: dict[str, Any] = copy.deepcopy(dict(existing)) if existing is not None else {}
+    out: dict[str, object] = copy.deepcopy(dict(existing)) if existing is not None else {}
     new = baseline.copy()
     new.present = True
-    blocks: dict[str, dict[str, Any] | None] = {}
+    blocks: dict[str, dict[str, object] | None] = {}
     for name in ("model", "config", "constants"):
         raw = out.get(name)
         if isinstance(raw, dict):
-            blocks[name] = dict(raw)
+            blocks[name] = {str(k): v for k, v in raw.items()}
         elif raw is None or (name == "model" and raw == ""):
             blocks[name] = {}
         else:
             blocks[name] = None             # not an object: the loader reports it; this file is left as it is
-    work = {**out, **{n: b for n, b in blocks.items() if b is not None}}
+    work: dict[str, object] = {**out, **{n: b for n, b in blocks.items() if b is not None}}
     for slot in SLOTS:
         block = blocks[slot.block]
         if block is None:
@@ -387,7 +398,7 @@ def merge(existing: Mapping[str, Any] | None, baseline: Baseline, defaults: Mapp
     return (ordered if report.changed else copy.deepcopy(dict(existing or {}))), new, report
 
 
-def _add_containers(out: dict[str, Any]) -> None:
+def _add_containers(out: dict[str, object]) -> None:
     """The blocks that belong to the project stay empty placeholders; `models` and `permissions` get their parts."""
     models = out.get("models")
     if models is None:
@@ -415,13 +426,16 @@ def _looks_secret(value: object) -> bool:
     return mask_url_password(text) != text or redact(text) != text
 
 
-def carried_from_env(user_env: DotenvFile | None, packaged_env: DotenvFile | None = None) -> tuple[dict[str, Any], set[str]]:
+def carried_from_env(
+    user_env: DotenvFile | None,
+    packaged_env: DotenvFile | None = None,
+) -> tuple[dict[str, object], set[str]]:
     """(values, blocked): per slot id, what ~/.penna/.env sets that differs from the built-in default and can be copied
     into JSON; and the slots whose .env value cannot be copied (a URL with a password or key in it, a value the setting
     does not accept). Only non-secret settings have a slot, so a key is never copied."""
     if user_env is None:
         return {}, set()
-    carried: dict[str, Any] = {}
+    carried: dict[str, object] = {}
     blocked: set[str] = set()
     with without_overrides():
         resolved = resolve_config_settings(SourceInputs(dotenv=tuple(f for f in (packaged_env, user_env) if f is not None)))
@@ -457,15 +471,17 @@ def _write_text(path: Path, text: str) -> None:
         write_atomic(path, data)
         return
     tmp = sibling_temp(path.parent)
+    replaced = False
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+        replaced = True
+    finally:
+        if not replaced:
+            tmp.unlink(missing_ok=True)
 
 
-def _dump(data: Mapping[str, Any]) -> str:
+def _dump(data: Mapping[str, object]) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -479,7 +495,7 @@ def sync_user_file(folder: Path, user_env: DotenvFile | None = None, packaged_en
         carried, blocked = carried_from_env(user_env, packaged_env)
         folder.mkdir(parents=True, exist_ok=True)
         with file_lock(folder / f"{USER_FILE_NAME}.lock", LOCK_SECONDS):
-            existing: dict[str, Any] | None = None
+            existing: dict[str, object] | None = None
             if path.is_file():
                 try:
                     parsed = read_json(path)

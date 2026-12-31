@@ -11,13 +11,12 @@ import re
 import socket
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
 
 from penna.utils.file_lock import file_lock
 from penna.utils.project_paths import user_project_dir
@@ -139,7 +138,7 @@ def check_transition(task_id: str, old: str, new: str) -> None:
         raise TaskError(f"任務 #{task_id} 無法從 {old} 轉成 {new}；{old} 只能轉成 {options}")
 
 
-def merge_metadata(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+def merge_metadata(current: Mapping[str, object], patch: Mapping[str, object]) -> dict[str, object]:
     """Claude Code 的 metadata 合併規則：patch 的鍵覆蓋舊值，值為 None 的鍵從結果刪除。回傳新的 dict。"""
     merged = dict(current)
     for key, value in patch.items():
@@ -150,12 +149,12 @@ def merge_metadata(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, 
     return merged
 
 
-def _metadata_arg(metadata: object) -> dict[str, Any]:
+def _metadata_arg(metadata: object) -> dict[str, object]:
     if metadata is None:
         return {}
-    if not isinstance(metadata, dict):
+    if not isinstance(metadata, Mapping):
         raise TaskError(f"metadata 必須是 JSON 物件，收到 {type(metadata).__name__}")
-    return metadata
+    return dict(metadata)
 
 
 @dataclass(slots=True)
@@ -177,7 +176,7 @@ class Task:
     verification_evidence: str = ""
     created_at: str = field(default_factory=_utc_now_iso)
     updated_at: str = field(default_factory=_utc_now_iso)
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, object] = field(default_factory=dict)
 
     def line(self, store: "TaskStore | None" = None, statuses: dict[str, str] | None = None) -> str:
         blocked = ""
@@ -363,7 +362,7 @@ class TaskStore:
     def create(self, subject: str, description: str = "", blocked_by: list[str] | None = None,
                isolation: str = "none", active_form: str = "",
                verification_criteria: str = "", verification_evidence: str = "",
-               metadata: dict[str, Any] | None = None, owner: str = "") -> Task:
+               metadata: Mapping[str, object] | None = None, owner: str = "") -> Task:
         if not subject.strip():
             raise TaskError("subject 不能是空的")
         if isolation not in ISOLATIONS:
@@ -506,7 +505,7 @@ class TaskStore:
                result: str | None = None, verification_criteria: str | None = None,
                verification_evidence: str | None = None, add_blocked_by: list[str] | None = None,
                remove_blocked_by: list[str] | None = None, add_blocks: list[str] | None = None,
-               metadata: dict[str, Any] | None = None) -> tuple[Task, str]:
+               metadata: Mapping[str, object] | None = None) -> tuple[Task, str]:
         """回傳 (更新後的任務, 舊狀態)。metadata 依 merge_metadata 合併（值為 None 的鍵刪除）。"""
         task_id = _check_task_id(str(task_id).lstrip("#"))
         patch = _metadata_arg(metadata)
@@ -530,12 +529,18 @@ class TaskStore:
             if status is not None:
                 self._apply_status_transition(t, tasks, old=old, status=status, agent=agent, owner=owner)
             self._update_claim_identity(t, old_owner=old_owner, status=status)
-            for attr, val in (("subject", subject), ("description", description),
-                              ("activeForm", active_form), ("result", result),
-                              ("verification_criteria", verification_criteria),
-                              ("verification_evidence", verification_evidence)):
-                if val is not None:
-                    setattr(t, attr, val)
+            if subject is not None:
+                t.subject = subject
+            if description is not None:
+                t.description = description
+            if active_form is not None:
+                t.activeForm = active_form
+            if result is not None:
+                t.result = result
+            if verification_criteria is not None:
+                t.verification_criteria = verification_criteria
+            if verification_evidence is not None:
+                t.verification_evidence = verification_evidence
             if patch:
                 t.metadata = merge_metadata(t.metadata, patch)
             block_targets = self._apply_add_blocks(task_id, tasks, add_blocks)

@@ -20,11 +20,13 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
-from typing import Any, ClassVar
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import ClassVar, TypedDict
 
 import httpx
 
+from penna.config.primitives import FALLBACK_MODEL
 from penna.model.client import (
     ModelHTTPError,
     RetryCallback,
@@ -32,6 +34,7 @@ from penna.model.client import (
     emit_retry_status,
     iter_response_lines,
 )
+from penna.model.dialect import AUTO
 from penna.model.json_repair import repair_tool_json
 from penna.model.providers.base import (
     ProviderModel,
@@ -41,6 +44,7 @@ from penna.model.providers.base import (
     parse_data_url,
     system_text,
 )
+from penna.model.repetition import RepetitionConfig
 from penna.model.sampling import Sampling, sanitize_extra_body
 from penna.model.structured import OutputSchema
 from penna.utils.events import (
@@ -139,17 +143,41 @@ class _Ids:
         return self.allocate(raw)
 
 
-def _block_key(block: dict[str, Any]) -> str:
+class _AnthropicMessage(TypedDict):
+    role: str
+    content: list[dict[str, object]]
+
+
+@dataclass(slots=True)
+class _BlockState:
+    type: str
+    thinking: list[str] = field(default_factory=list)
+    signature: str = ""
+    data: str = ""
+    tool: int = 0
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        return int(value) if value else default
+    return default
+
+
+def _block_key(block: Mapping[str, object]) -> str:
     return str(block.get("signature") or block.get("data") or "")
 
 
 # --- 訊息轉換 ----------------------------------------------------------------------------
 
-def _text_block(text: str) -> dict[str, Any] | None:
+def _text_block(text: str) -> dict[str, object] | None:
     return {"type": "text", "text": text} if text.strip() else None   # 空白文字區塊會被 API 拒絕
 
 
-def _image_block(url: str) -> dict[str, Any] | None:
+def _image_block(url: str) -> dict[str, object] | None:
     parsed = parse_data_url(url)
     if parsed is not None:
         media, data = parsed
@@ -161,14 +189,14 @@ def _image_block(url: str) -> dict[str, Any] | None:
     return None
 
 
-def _parts(content: object) -> list[dict[str, Any]]:
+def _parts(content: object) -> list[dict[str, object]]:
     """OpenAI 的 content（字串或 parts 清單）→ Anthropic 的文字／圖片區塊（全是新的 dict，不和輸入共用）。"""
     if content is None:
         return []
-    items: list[Any] = content if isinstance(content, list) else [content]
-    out: list[dict[str, Any]] = []
+    items: list[object] = content if isinstance(content, list) else [content]
+    out: list[dict[str, object]] = []
     for item in items:
-        block: dict[str, Any] | None = None
+        block: dict[str, object] | None = None
         if isinstance(item, str):
             block = _text_block(item)
         elif isinstance(item, dict):
@@ -182,7 +210,7 @@ def _parts(content: object) -> list[dict[str, Any]]:
     return out
 
 
-def _tool_input(arguments: object) -> dict[str, Any]:
+def _tool_input(arguments: object) -> dict[str, object]:
     if isinstance(arguments, dict):
         return dict(arguments)
     try:
@@ -191,7 +219,7 @@ def _tool_input(arguments: object) -> dict[str, Any]:
         return {}
 
 
-def _echo_thinking(block: object, stale: set[str]) -> dict[str, Any] | None:
+def _echo_thinking(block: object, stale: set[str]) -> dict[str, object] | None:
     """把先前抓到的思考區塊原樣還原（thinking 文字為空也要送，簽章才驗得過）；簽章遺失或已失效的就略過。"""
     if not isinstance(block, dict):
         return None
@@ -207,17 +235,18 @@ def _echo_thinking(block: object, stale: set[str]) -> dict[str, Any] | None:
     return None
 
 
-def _before_blocks(call: dict[str, Any]) -> list[Any]:
+def _before_blocks(call: Mapping[str, object]) -> list[object]:
     extra = call.get("extra_content")
     mine = extra.get("anthropic") if isinstance(extra, dict) else None
     before = mine.get("before") if isinstance(mine, dict) else None
     return before if isinstance(before, list) else []
 
 
-def _assistant_blocks(m: dict[str, Any], stale: set[str], ids: _Ids) -> list[dict[str, Any]]:
+def _assistant_blocks(m: Mapping[str, object], stale: set[str], ids: _Ids) -> list[dict[str, object]]:
     text = content_text(m.get("content"))
-    calls = [c for c in (m.get("tool_calls") or []) if isinstance(c, dict)]
-    blocks: list[dict[str, Any]] = []
+    raw_calls = m.get("tool_calls")
+    calls = [c for c in raw_calls if isinstance(c, dict)] if isinstance(raw_calls, list) else []
+    blocks: list[dict[str, object]] = []
     text_pending = bool(text.strip())
     for call in calls:
         for b in _before_blocks(call):
@@ -230,7 +259,8 @@ def _assistant_blocks(m: dict[str, Any], stale: set[str], ids: _Ids) -> list[dic
         if text_pending:                                              # 沒有位置記錄：文字放在第一個 tool_use 前面
             blocks.append({"type": "text", "text": text})
             text_pending = False
-        fn = call.get("function") or {}
+        raw_fn = call.get("function")
+        fn: dict[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
         blocks.append({"type": "tool_use", "id": ids.allocate(call.get("id")), "name": str(fn.get("name") or ""),
                        "input": _tool_input(fn.get("arguments"))})
     if text_pending:
@@ -238,20 +268,20 @@ def _assistant_blocks(m: dict[str, Any], stale: set[str], ids: _Ids) -> list[dic
     return blocks
 
 
-def _tool_result_block(m: dict[str, Any], ids: _Ids) -> dict[str, Any]:
-    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": ids.resolve(m.get("tool_call_id"))}
+def _tool_result_block(m: Mapping[str, object], ids: _Ids) -> dict[str, object]:
+    block: dict[str, object] = {"type": "tool_result", "tool_use_id": ids.resolve(m.get("tool_call_id"))}
     parts = _parts(m.get("content"))
     if parts:      # 沒有內容就省略 content 欄位（API 允許空的工具結果）
-        block["content"] = "".join(p["text"] for p in parts) if all(p["type"] == "text" for p in parts) else parts
+        block["content"] = "".join(str(p["text"]) for p in parts) if all(p["type"] == "text" for p in parts) else parts
     if m.get("is_error"):
         block["is_error"] = True
     return block
 
 
-def _repair_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _repair_tool_pairs(messages: list[dict[str, object]]) -> list[dict[str, object]]:
     """Anthropic 要求每個 tool_use 在下一則 user 訊息裡都有 tool_result，且不能有找不到 tool_use 的 tool_result；
     被中斷或壓縮過的歷史可能不滿足，這裡補上缺的結果、丟掉孤兒。"""
-    out: list[dict[str, Any]] = []
+    out: list[dict[str, object]] = []
     pending: list[str] = []
     answered: set[str] = set()
 
@@ -271,12 +301,14 @@ def _repair_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         flush()
         out.append(m)
         if m.get("role") == "assistant":
-            pending.extend(str(c.get("id") or "") for c in (m.get("tool_calls") or []) if isinstance(c, dict))
+            raw_calls = m.get("tool_calls")
+            if isinstance(raw_calls, list):
+                pending.extend(str(c.get("id") or "") for c in raw_calls if isinstance(c, dict))
     flush()
     return out
 
 
-def _system_blocks(system: str) -> list[dict[str, Any]]:
+def _system_blocks(system: str) -> list[dict[str, object]]:
     """system 文字 → 區塊。結尾是權限模式區塊（context/prompt.py 的 mode_blocks，以「Permission mode: 」開頭）時
     切成兩塊：靜態前綴一塊、模式區塊一塊，兩塊都放斷點，/mode 切換後靜態前綴的快取還能命中。"""
     if not system.strip():
@@ -288,14 +320,14 @@ def _system_blocks(system: str) -> list[dict[str, Any]]:
     return [{"type": "text", "text": system[:cut]}, {"type": "text", "text": system[cut:]}]
 
 
-def _convert(messages: list[dict[str, Any]], stale: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _convert(messages: list[dict[str, object]], stale: set[str]) -> tuple[list[dict[str, object]], list[_AnthropicMessage]]:
     """OpenAI 格式訊息 → （system 區塊, Anthropic messages）。輸出全是新建的 dict，之後在上面放 cache_control 不會汙染輸入。"""
     system, rest = system_text(messages)
     system_blocks = _system_blocks(system)
-    out: list[dict[str, Any]] = []
+    out: list[_AnthropicMessage] = []
     ids = _Ids()
 
-    def push(role: str, blocks: list[dict[str, Any]]) -> None:
+    def push(role: str, blocks: list[dict[str, object]]) -> None:
         if not blocks:
             return
         if out and out[-1]["role"] == role:
@@ -321,7 +353,7 @@ def _convert(messages: list[dict[str, Any]], stale: set[str]) -> tuple[list[dict
     return system_blocks, out
 
 
-def _mark_last_cacheable(blocks: list[dict[str, Any]]) -> None:
+def _mark_last_cacheable(blocks: list[dict[str, object]]) -> None:
     """在最後一個能放斷點的區塊放 cache_control。precompute 策略的三個摘要請求共用同一段前綴，分片指示是各自的最後一則：
     共用前綴的最後一塊放一個斷點，三個請求才讀得到同一筆快取（滾動斷點只會停在各自的分片指示上）。"""
     for block in reversed(blocks):
@@ -330,7 +362,7 @@ def _mark_last_cacheable(blocks: list[dict[str, Any]]) -> None:
             return
 
 
-def _mark_cache(system_blocks: list[dict[str, Any]], convo: list[dict[str, Any]]) -> None:
+def _mark_cache(system_blocks: list[dict[str, object]], convo: list[_AnthropicMessage]) -> None:
     """每個 system 區塊各一個斷點（最多兩塊：靜態前綴與權限模式，連 tools 一起快取），
     以及最後一則訊息最後一個能放斷點的區塊（每回合往後滾）。共最多 3 個，API 上限 4 個。"""
     for block in system_blocks:
@@ -342,15 +374,15 @@ def _mark_cache(system_blocks: list[dict[str, Any]], convo: list[dict[str, Any]]
                 break
 
 
-def _manual_thinking(body: dict[str, Any]) -> bool:
+def _manual_thinking(body: Mapping[str, object]) -> bool:
     thinking = body.get("thinking")
     return isinstance(thinking, dict) and thinking.get("type") == "enabled"
 
 
-def _turn_in_progress_lacks_thinking(convo: list[dict[str, Any]]) -> bool:
+def _turn_in_progress_lacks_thinking(convo: list[_AnthropicMessage]) -> bool:
     """進行中的 assistant 回合 = 最後一則「不只是工具結果」的 user 訊息之後的整段工具迴圈；
     它的第一則 assistant 訊息要是不以思考區塊開頭，手動思考模式會回 400。"""
-    first: dict[str, Any] | None = None
+    first: _AnthropicMessage | None = None
     for msg in reversed(convo):
         if msg["role"] == "assistant":
             first = msg
@@ -359,18 +391,18 @@ def _turn_in_progress_lacks_thinking(convo: list[dict[str, Any]]) -> bool:
     return first is not None and first["content"][0]["type"] not in _THINKING_KINDS
 
 
-def _tool_defs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+def _tool_defs(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
     for t in tools:
         inner = t.get("function")
-        fn: dict[str, Any] = inner if isinstance(inner, dict) else t
+        fn: dict[str, object] = inner if isinstance(inner, dict) else t
         name = str(fn.get("name") or "")
         if not name:
             continue
         params = fn.get("parameters")
-        schema: dict[str, Any] = dict(params) if isinstance(params, dict) else {}
+        schema: dict[str, object] = dict(params) if isinstance(params, dict) else {}
         schema.setdefault("type", "object")
-        definition: dict[str, Any] = {"name": name, "input_schema": schema}
+        definition: dict[str, object] = {"name": name, "input_schema": schema}
         if fn.get("description"):
             definition["description"] = str(fn["description"])
         out.append(definition)
@@ -391,8 +423,8 @@ class _Reader:
 
     def __init__(self, scrub: Callable[[str], str]) -> None:
         self.scrub = scrub
-        self.blocks: dict[int, dict[str, Any]] = {}
-        self.before: list[dict[str, Any]] = []     # 上一個 tool_use 之後收到的思考區塊（與文字位置記號），依序
+        self.blocks: dict[int, _BlockState] = {}
+        self.before: list[_BlockState] = []     # 上一個 tool_use 之後收到的思考區塊（與文字位置記號），依序
         self.tool_count = 0
         self.seen_tool = False
         self.usage: dict[str, int] = {}
@@ -400,7 +432,7 @@ class _Reader:
         self.stop_details: object = None
         self.stopped = False
 
-    def feed(self, evt: dict[str, Any]) -> list[Event]:
+    def feed(self, evt: Mapping[str, object]) -> list[Event]:
         kind = evt.get("type")
         out: list[Event] = []
         if kind == "message_start":
@@ -412,7 +444,7 @@ class _Reader:
             self._delta(evt, out)
         elif kind == "message_delta":
             top = evt.get("delta")
-            delta: dict[str, Any] = top if isinstance(top, dict) else {}
+            delta: dict[str, object] = top if isinstance(top, dict) else {}
             if delta.get("stop_reason"):
                 self.stop_reason = str(delta["stop_reason"])
                 self.stop_details = delta.get("stop_details")
@@ -421,76 +453,81 @@ class _Reader:
             self.stopped = True
         elif kind == "error":
             raw_err = evt.get("error")
-            err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {"message": raw_err}
+            err: dict[str, object] = raw_err if isinstance(raw_err, dict) else {"message": raw_err}
             etype = str(err.get("type") or "")
             message = str(err.get("message") or err or "unknown error")
             raise ModelHTTPError(_ERROR_STATUS.get(etype, 0), self.scrub(f"{message} ({etype})" if etype else message))
         return out                                    # ping 與不認得的事件：略過（API 說會新增事件型別）
 
-    def _start(self, evt: dict[str, Any], out: list[Event]) -> None:
-        index = int(evt.get("index") or 0)
-        block = evt.get("content_block")
-        block = block if isinstance(block, dict) else {}
+    def _start(self, evt: Mapping[str, object], out: list[Event]) -> None:
+        index = _as_int(evt.get("index"))
+        raw_block = evt.get("content_block")
+        block: dict[str, object] = raw_block if isinstance(raw_block, dict) else {}
         kind = str(block.get("type") or "")
         if kind == "text":
-            self.blocks[index] = {"type": "text"}
+            self.blocks[index] = _BlockState(type="text")
             if not self.seen_tool:
-                self.before.append({"type": "text"})
+                self.before.append(_BlockState(type="text"))
             if block.get("text"):
                 out.append(TextDelta(text=str(block["text"])))
         elif kind == "thinking":
             initial = str(block.get("thinking") or "")
-            held: dict[str, Any] = {"type": "thinking", "thinking": [initial] if initial else [],
-                                    "signature": str(block.get("signature") or "")}
+            held = _BlockState(
+                type="thinking",
+                thinking=[initial] if initial else [],
+                signature=str(block.get("signature") or ""),
+            )
             self.blocks[index] = held
-            self.before.append(held)               # 同一個 dict：之後的 thinking_delta／signature_delta 直接補在上面
+            self.before.append(held)               # 同一個物件：之後的 thinking_delta／signature_delta 直接補在上面
             if initial:
                 out.append(ThinkingDelta(text=initial))
             else:
                 out.append(ThinkingDelta(text="", omitted=True))
         elif kind == "redacted_thinking":
-            self.blocks[index] = {"type": kind}
-            self.before.append({"type": kind, "data": str(block.get("data") or "")})
+            self.blocks[index] = _BlockState(type=kind)
+            self.before.append(_BlockState(type=kind, data=str(block.get("data") or "")))
             out.append(ThinkingDelta(text="", omitted=True))
         elif kind == "tool_use":
             n = self.tool_count
             self.tool_count += 1
-            self.blocks[index] = {"type": kind, "tool": n}
+            self.blocks[index] = _BlockState(type=kind, tool=n)
             out.append(ToolCallStart(index=n, id=str(block.get("id") or f"toolu_{uuid.uuid4().hex[:20]}"),
                                      name=str(block.get("name") or ""), extra_content=self._take_before()))
         else:
-            self.blocks[index] = {"type": kind}
+            self.blocks[index] = _BlockState(type=kind)
 
-    def _take_before(self) -> dict[str, Any] | None:
+    def _take_before(self) -> dict[str, object] | None:
         items, self.before = self.before, []
         self.seen_tool = True
-        if not any(b["type"] in _THINKING_KINDS for b in items):
+        if not any(b.type in _THINKING_KINDS for b in items):
             return None                            # 沒有思考區塊就不需要記位置
-        before: list[dict[str, Any]] = []
+        before: list[dict[str, object]] = []
         for b in items:
-            if b["type"] == "thinking" and isinstance(b.get("thinking"), list):
-                before.append({**b, "thinking": "".join(b["thinking"])})
+            if b.type == "thinking":
+                before.append({"type": "thinking", "thinking": "".join(b.thinking), "signature": b.signature})
+            elif b.type == "redacted_thinking":
+                before.append({"type": "redacted_thinking", "data": b.data})
             else:
-                before.append(dict(b))
+                before.append({"type": b.type})
         return {"anthropic": {"before": before}}
 
-    def _delta(self, evt: dict[str, Any], out: list[Event]) -> None:
-        held = self.blocks.get(int(evt.get("index") or 0))
+    def _delta(self, evt: Mapping[str, object], out: list[Event]) -> None:
+        held = self.blocks.get(_as_int(evt.get("index")))
         delta = evt.get("delta")
         if held is None or not isinstance(delta, dict):
             return
         kind = delta.get("type")
         if kind == "text_delta" and delta.get("text"):
             out.append(TextDelta(text=str(delta["text"])))
-        elif kind == "thinking_delta" and held["type"] == "thinking":
+        elif kind == "thinking_delta" and held.type == "thinking":
             text = str(delta.get("thinking") or "")
             if text:                               # display 為 omitted 時文字是空的：只有簽章，不送空事件
-                held["thinking"].append(text)
+                held.thinking.append(text)
                 out.append(ThinkingDelta(text=text))
-        elif kind == "signature_delta" and held["type"] == "thinking":
-            held["signature"] += str(delta.get("signature") or "")
-        elif kind == "input_json_delta" and held["type"] == "tool_use" and delta.get("partial_json"):
-            out.append(ToolCallArgsDelta(index=held["tool"], text=str(delta["partial_json"])))
+        elif kind == "signature_delta" and held.type == "thinking":
+            held.signature += str(delta.get("signature") or "")
+        elif kind == "input_json_delta" and held.type == "tool_use" and delta.get("partial_json"):
+            out.append(ToolCallArgsDelta(index=held.tool, text=str(delta["partial_json"])))
 
     def finish(self) -> list[Event]:
         if not self.stopped:
@@ -528,8 +565,38 @@ class AnthropicModel(ProviderModel):
     aliases = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
                "fable": "claude-fable-5-2", "best": "claude-opus-5-5"}   # 和 Claude Code 的 /model 別名一致
 
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        model: str = "",
+        temperature: float = 0.0,
+        max_concurrency: int | None = None,
+        fallback_model: str = FALLBACK_MODEL,
+        engine: str = AUTO,
+        repetition_config: RepetitionConfig | None = None,
+        sampling: Sampling | None = None,
+        inline_tool_calls: bool = False,
+        timeout_s: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        on_retry: RetryCallback | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            temperature=temperature,
+            max_concurrency=max_concurrency,
+            fallback_model=fallback_model,
+            engine=engine,
+            repetition_config=repetition_config,
+            sampling=sampling,
+            inline_tool_calls=inline_tool_calls,
+            timeout_s=timeout_s,
+            transport=transport,
+            on_retry=on_retry,
+        )
         self._stale_blocks: set[str] = set()   # 已經對不上對話的思考區塊（簽章或 data）；之後不再送出
 
     def auth_headers(self) -> dict[str, str]:
@@ -548,10 +615,10 @@ class AnthropicModel(ProviderModel):
     def supports_structured_outputs(self) -> bool:
         return False
 
-    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+    def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         self._inject_fallback_instruction(body, output_schema.prompt_instruction())
 
-    def _inject_fallback_instruction(self, body: dict[str, Any], instruction: str) -> None:
+    def _inject_fallback_instruction(self, body: dict[str, object], instruction: str) -> None:
         if not instruction:
             return
         system = body.get("system")
@@ -566,12 +633,12 @@ class AnthropicModel(ProviderModel):
         found = _limits(model)
         return min(_DEFAULT_MAX_OUTPUT, found[1]) if found else _DEFAULT_MAX_OUTPUT
 
-    def _sampling_params(self, sampling: Sampling) -> dict[str, Any]:
+    def _sampling_params(self, sampling: Sampling) -> dict[str, object]:
         if not _has_prefix(_model_key(self.name), _SAMPLING_PREFIXES):
             return {}
         thinking = (sampling.extra_body or {}).get("thinking")
         thinking_on = isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive")
-        out: dict[str, Any] = {}
+        out: dict[str, object] = {}
         if sampling.temperature is not None and not thinking_on:      # 思考開著時 temperature、top_k 不能用
             out["temperature"] = sampling.temperature
         if sampling.top_k is not None and not thinking_on:
@@ -582,12 +649,12 @@ class AnthropicModel(ProviderModel):
             out["top_p"] = sampling.top_p
         return out
 
-    def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                   sampling: Sampling) -> dict[str, Any]:
+    def build_body(self, messages: list[dict[str, object]], tools: list[dict[str, object]],
+                   sampling: Sampling) -> dict[str, object]:
         system_blocks, convo = _convert(messages, self._stale_blocks)
         _mark_cache(system_blocks, convo)
-        body: dict[str, Any] = {"model": self.name, "max_tokens": sampling.max_tokens or self.default_max_tokens(self.name),
-                                "stream": True, "messages": convo}
+        body: dict[str, object] = {"model": self.name, "max_tokens": sampling.max_tokens or self.default_max_tokens(self.name),
+                                   "stream": True, "messages": convo}
         if system_blocks:
             body["system"] = system_blocks
         if tools:
@@ -596,8 +663,9 @@ class AnthropicModel(ProviderModel):
         if sampling.effort and sampling.effort in self.effort_levels():
             body["output_config"] = {"effort": sampling.effort}
         for key, value in sanitize_extra_body(sampling.extra_body).items():
-            if key == "output_config" and isinstance(value, dict) and isinstance(body.get("output_config"), dict):
-                body["output_config"] = merge_dict(body["output_config"], value)
+            existing_output_config = body.get("output_config")
+            if key == "output_config" and isinstance(value, dict) and isinstance(existing_output_config, dict):
+                body["output_config"] = merge_dict(existing_output_config, value)
             else:
                 body[key] = value
         if _manual_thinking(body) and _turn_in_progress_lacks_thinking(convo):
@@ -619,27 +687,29 @@ class AnthropicModel(ProviderModel):
         for event in reader.finish():
             yield event
 
-    def _strip_stale_thinking(self, body: dict[str, Any]) -> int:
+    def _strip_stale_thinking(self, body: dict[str, object]) -> int:
         """從請求本體拿掉所有思考區塊，並記下它們：之後的請求不再送這些區塊（新產生的區塊不受影響）。"""
         removed = 0
-        for msg in body.get("messages") or []:
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if not isinstance(content, list):
-                continue
-            kept = []
-            for block in content:
-                if isinstance(block, dict) and block.get("type") in _THINKING_KINDS:
-                    self._stale_blocks.add(_block_key(block))
-                    removed += 1
-                else:
-                    kept.append(block)
-            if len(kept) != len(content):
-                msg["content"] = kept
+        raw_messages = body.get("messages")
+        if isinstance(raw_messages, list):
+            for msg in raw_messages:
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if not isinstance(content, list):
+                    continue
+                kept = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") in _THINKING_KINDS:
+                        self._stale_blocks.add(_block_key(block))
+                        removed += 1
+                    else:
+                        kept.append(block)
+                if len(kept) != len(content):
+                    msg["content"] = kept
         if removed and _manual_thinking(body):
             del body["thinking"]    # 手動思考模式不能讓進行中的回合少了開頭的思考區塊，這一次改成不開思考
         return removed
 
-    async def _open_stream(self, body: dict[str, Any], path: str = "messages", *,
+    async def _open_stream(self, body: dict[str, object], path: str = "messages", *,
                            on_retry: RetryCallback | None = None,
                            fallback_instruction: str = "") -> httpx.Response:
         overloaded = 0

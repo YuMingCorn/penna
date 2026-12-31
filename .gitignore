@@ -26,26 +26,10 @@ eval*.local.json
 .agent/
 .claude/settings.local.json
 
-# 本機暫存（分析報告與 skill 留檔，其餘不進版控）
-temp/notes.txt
-temp/.agent/
-temp/.penna/
-
-# 測試覆蓋率與本機暫存（smoke venv、wheel、記分卡輸出）
+# 測試覆蓋率
 .coverage
-temp/
 
-# internal reports, design notes and bench data (not published)
-internal/
-
-# study 原始上游快照與中繼切塊（保留 manifest.json 與腳本進版控）
-study/raw/*.jsonl
-study/raw/chunks/
-study/ledgers/checkpoints/
-
-# 本機匯出的 dogfooding trace 與暫存檢視產物
-export_trace/
-/trace/
+# 本機暫存工作台（執行期草稿與可重產驗證產物，不進版控）
 .scratch/
 
 # Benchmark 外部下載題庫、隔離工具、本機模型參數設定與執行結果（不進版控）
@@ -54,11 +38,10 @@ benchmarks/.tools/
 benchmarks/bench.local.json
 benchmarks/results/
 
-# Internal ADRs, internal docs subdirectories, and agent-workflow meta kept local only
+# Local-only generated maps, internal docs subdirectories (adr/, agents/, codemap/, learning/, research/), and agent-workflow meta
 CODEMAP.md
 docs/*/
 !docs/guides/
-docs/TUI_DESIGN_SYSTEM.md
 .agents/
 AGENTS.md
 

@@ -24,6 +24,7 @@ from penna.utils.file_lock import file_lock
 
 BUNDLE_WAL_NAME = "session.jsonl"
 BUNDLE_LOCK_NAME = "session.lock"
+BUNDLE_TURN_LOCK_NAME = "turn.lock"
 CONTROLLER_LEASE_FILENAME = "controller.json"
 SUBAGENTS_DIR_NAME = "subagents"
 SPILLS_DIR_NAME = "spills"
@@ -97,6 +98,7 @@ class SessionLayout:
     bundle_dir: Path | None
     wal_path: Path
     lock_path: Path
+    turn_lock_path: Path
     subagents_dir: Path
     spills_dir: Path
     attachments_dir: Path
@@ -123,6 +125,7 @@ class SessionLayout:
             bundle_dir=bundle_dir,
             wal_path=bundle_dir / BUNDLE_WAL_NAME,
             lock_path=bundle_dir / BUNDLE_LOCK_NAME,
+            turn_lock_path=bundle_dir / BUNDLE_TURN_LOCK_NAME,
             subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
             spills_dir=bundle_dir / SPILLS_DIR_NAME,
             attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
@@ -154,6 +157,7 @@ class SessionLayout:
             bundle_dir=bundle_dir,
             wal_path=subagents_dir / f"{name}.jsonl",
             lock_path=subagents_dir / f"{name}.lock",
+            turn_lock_path=subagents_dir / f"{name}.turn.lock",
             subagents_dir=subagents_dir,
             spills_dir=bundle_dir / SPILLS_DIR_NAME,
             attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
@@ -176,6 +180,7 @@ class SessionLayout:
                 bundle_dir=bundle_dir,
                 wal_path=wal_path,
                 lock_path=wal_path.with_name(f"{wal_path.stem}.lock"),
+                turn_lock_path=wal_path.with_name(f"{wal_path.stem}.turn.lock"),
                 subagents_dir=wal_path.parent,
                 spills_dir=bundle_dir / SPILLS_DIR_NAME,
                 attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
@@ -194,6 +199,7 @@ class SessionLayout:
                 bundle_dir=bundle_dir,
                 wal_path=wal_path,
                 lock_path=bundle_dir / BUNDLE_LOCK_NAME,
+                turn_lock_path=bundle_dir / BUNDLE_TURN_LOCK_NAME,
                 subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
                 spills_dir=bundle_dir / SPILLS_DIR_NAME,
                 attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
@@ -212,6 +218,7 @@ class SessionLayout:
                 bundle_dir=None,
                 wal_path=wal_path,
                 lock_path=wal_path.with_name(f"{wal_path.stem}.lock"),
+                turn_lock_path=wal_path.with_name(f"{wal_path.stem}.turn.lock"),
                 subagents_dir=sessions_root,
                 spills_dir=sessions_root / f"{parent_sid}.spills",
                 attachments_dir=penna_home() / "attachments" / parent_sid,
@@ -228,6 +235,7 @@ class SessionLayout:
             bundle_dir=None,
             wal_path=wal_path,
             lock_path=wal_path.with_name(f"{sid}.lock"),
+            turn_lock_path=wal_path.with_name(f"{sid}.turn.lock"),
             subagents_dir=sessions_root,
             spills_dir=sessions_root / f"{sid}.spills",
             attachments_dir=penna_home() / "attachments" / sid,
@@ -300,6 +308,7 @@ def list_session_layouts(
                     bundle_dir=bundle_dir,
                     wal_path=Path(wal_str),
                     lock_path=bundle_dir / BUNDLE_LOCK_NAME,
+                    turn_lock_path=bundle_dir / BUNDLE_TURN_LOCK_NAME,
                     subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
                     spills_dir=bundle_dir / SPILLS_DIR_NAME,
                     attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
@@ -334,6 +343,7 @@ def list_session_layouts(
                     bundle_dir=None,
                     wal_path=wal_path,
                     lock_path=sessions_root / f"{stem}.lock",
+                    turn_lock_path=sessions_root / f"{stem}.turn.lock",
                     subagents_dir=sessions_root,
                     spills_dir=sessions_root / f"{stem}.spills",
                     attachments_dir=legacy_attachments_root / stem,
@@ -424,6 +434,7 @@ def _delete_legacy_session_files(
     sid: str,
     legacy_wal: Path,
     legacy_lock: Path,
+    legacy_turn_lock: Path,
     legacy_controller: Path,
     legacy_spills: Path,
     legacy_attachments: Path,
@@ -436,6 +447,7 @@ def _delete_legacy_session_files(
     if layout is None and flush_hook is not None and legacy_wal.is_file():
         flush_hook(legacy_wal)
     _probe_lock_if_present(legacy_lock)
+    _probe_lock_if_present(legacy_turn_lock)
     for entry in sibling_files:
         if entry.suffix == ".lock":
             _probe_lock_if_present(entry)
@@ -456,6 +468,9 @@ def _delete_legacy_session_files(
         existed = True
     if legacy_lock.is_file():
         _unlink_with_retry(legacy_lock)
+        existed = True
+    if legacy_turn_lock.is_file():
+        _unlink_with_retry(legacy_turn_lock)
         existed = True
     if legacy_spills.is_dir():
         _rename_before_delete_dir(legacy_spills, sessions_root, f"{sid}-spills")
@@ -487,6 +502,7 @@ def delete_session_data(
     bundle_dir = sessions_root / sid
     legacy_wal = sessions_root / f"{sid}.jsonl"
     legacy_lock = sessions_root / f"{sid}.lock"
+    legacy_turn_lock = sessions_root / f"{sid}.turn.lock"
     legacy_controller = sessions_root / f"{sid}.{CONTROLLER_LEASE_FILENAME}"
     legacy_spills = sessions_root / f"{sid}.spills"
     legacy_attachments = penna_home() / "attachments" / sid
@@ -512,6 +528,7 @@ def delete_session_data(
         if layout is None and flush_hook is not None:
             flush_hook(bundle_dir / BUNDLE_WAL_NAME)
         _probe_lock_if_present(bundle_dir / BUNDLE_LOCK_NAME)
+        _probe_lock_if_present(bundle_dir / BUNDLE_TURN_LOCK_NAME)
         sub_dir = bundle_dir / SUBAGENTS_DIR_NAME
         if sub_dir.is_dir():
             for lock_file in sub_dir.glob("*.lock"):
@@ -528,6 +545,7 @@ def delete_session_data(
     has_legacy = (
         (legacy_wal.resolve().is_relative_to(root_resolved) and legacy_wal.is_file())
         or (legacy_lock.resolve().is_relative_to(root_resolved) and legacy_lock.is_file())
+        or (legacy_turn_lock.resolve().is_relative_to(root_resolved) and legacy_turn_lock.is_file())
         or (legacy_controller.resolve().is_relative_to(root_resolved) and legacy_controller.is_file())
         or bool(sibling_files)
         or (legacy_spills.resolve().is_relative_to(root_resolved) and legacy_spills.is_dir())
@@ -541,6 +559,7 @@ def delete_session_data(
                 sid,
                 legacy_wal,
                 legacy_lock,
+                legacy_turn_lock,
                 legacy_controller,
                 legacy_spills,
                 legacy_attachments,
@@ -573,6 +592,7 @@ __all__ = [
     "ARTIFACTS_DIR_NAME",
     "ATTACHMENTS_DIR_NAME",
     "BUNDLE_LOCK_NAME",
+    "BUNDLE_TURN_LOCK_NAME",
     "BUNDLE_WAL_NAME",
     "CONTROLLER_LEASE_FILENAME",
     "DELETING_PREFIX",

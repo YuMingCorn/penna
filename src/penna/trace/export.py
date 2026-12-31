@@ -19,7 +19,7 @@ import json
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from penna.trace._redaction import (
     env_known_secrets,
@@ -53,9 +53,9 @@ def _subdir_ready(
     return ready
 
 
-def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tuple[dict[str, object], list[dict[str, object]]]:
     root_resolved = root if _root_resolved else root.resolve()
-    manifest: dict[str, Any] = {}
+    manifest: dict[str, object] = {}
     if (root_resolved / "manifest.json").is_file():
         try:
             loaded_manifest = load_trace_json(root_resolved, "manifest.json", _root_resolved=True)
@@ -67,7 +67,7 @@ def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tu
         raw_events = safe_trace_path(root_resolved, "events.jsonl", _root_resolved=True).read_bytes()
     except (OSError, ValueError):
         return manifest, []
-    rows: list[dict[str, Any]] = []
+    rows: list[dict[str, object]] = []
     for line in raw_events.split(b"\n"):
         if not line.strip():
             continue
@@ -94,8 +94,8 @@ def _parse_tool_arguments(raw: object) -> object:
     return raw
 
 
-def _extract_tito(row: dict[str, Any]) -> dict[str, Any]:
-    tito: dict[str, Any] = {}
+def _extract_tito(row: dict[str, object]) -> dict[str, object]:
+    tito: dict[str, object] = {}
     nested = row.get("tito")
     if isinstance(nested, dict):
         for k in _TITO_KEYS:
@@ -107,14 +107,15 @@ def _extract_tito(row: dict[str, Any]) -> dict[str, Any]:
     return tito
 
 
-def _format_tool_calls(raw_calls: object) -> list[dict[str, Any]]:
+def _format_tool_calls(raw_calls: object) -> list[dict[str, object]]:
     if not isinstance(raw_calls, list):
         return []
-    out: list[dict[str, Any]] = []
+    out: list[dict[str, object]] = []
     for tc in raw_calls:
         if not isinstance(tc, dict):
             continue
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        raw_fn = tc.get("function")
+        fn: dict[str, object] = raw_fn if isinstance(raw_fn, dict) else {}
         name = fn.get("name") if fn else tc.get("name", "")
         raw_args = fn.get("arguments") if fn else tc.get("arguments", "")
         out.append({
@@ -142,7 +143,7 @@ def samples(
     include_errors: bool = False,
     redact: bool = True,
     known_secrets: Iterable[str] | None = None,
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[dict[str, object]]:
     """一個 run 目錄裡的 SFT 訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
     root_resolved = root.resolve()
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
@@ -173,7 +174,7 @@ def samples(
             system = safe_trace_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=True).read_text(
                 encoding="utf-8", errors="surrogatepass"
             )
-            messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+            messages: list[dict[str, object]] = [{"role": "system", "content": system}] if system else []
             for sha in valid_msg_shas:
                 msg = load_trace_json(root_resolved, f"messages/{sha}.json", _root_resolved=True)
                 if not isinstance(msg, dict):
@@ -186,7 +187,7 @@ def samples(
             tools = load_trace_json(root_resolved, f"tools/{tools_sha}.json", _root_resolved=True)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
-        meta = {
+        meta: dict[str, object] = {
             "run_id": str(manifest.get("run_id") or root.name),
             "seq": row.get("seq"),
             "agent": row.get("agent"),
@@ -199,11 +200,12 @@ def samples(
             "sampling": row.get("sampling") or {},
             "harness_version": manifest.get("harness_version", ""),
         }
-        yield redact_value({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
+        sample: dict[str, object] = {"messages": messages, "tools": tools, "meta": meta}
+        yield redact_value(sample, redact=redact, known_secrets=secrets)
 
 
-def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: object) -> dict[str, Any]:
-    boundary: dict[str, Any] = {
+def _compaction_boundary_step(row: dict[str, object], rtype: str, ts: object) -> dict[str, object]:
+    boundary: dict[str, object] = {
         "kind": row.get("kind") or rtype,
         "seq": row.get("seq"),
     }
@@ -218,8 +220,8 @@ def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: object) -> di
     }
 
 
-def _rewind_boundary_step(row: dict[str, Any], ts: object) -> dict[str, Any]:
-    rewind: dict[str, Any] = {
+def _rewind_boundary_step(row: dict[str, object], ts: object) -> dict[str, object]:
+    rewind: dict[str, object] = {
         "checkpoint_id": row.get("checkpoint_id"),
         "label": row.get("label", ""),
         "tree_sha": row.get("tree_sha", ""),
@@ -235,14 +237,14 @@ def _rewind_boundary_step(row: dict[str, Any], ts: object) -> dict[str, Any]:
 
 
 def _append_tool_result(
-    row: dict[str, Any],
+    row: dict[str, object],
     ts: object,
-    steps: list[dict[str, Any]],
-    call_id_to_step: dict[str, dict[str, Any]],
-    last_agent_step: dict[str, Any] | None,
+    steps: list[dict[str, object]],
+    call_id_to_step: dict[str, dict[str, object]],
+    last_agent_step: dict[str, object] | None,
 ) -> None:
     tc_id = str(row.get("tool_call_id") or "")
-    obs_entry: dict[str, Any] = {
+    obs_entry: dict[str, object] = {
         "tool_call_id": tc_id,
         "name": str(row.get("name") or ""),
         "content": row.get("content", ""),
@@ -255,7 +257,21 @@ def _append_tool_result(
         obs_entry["output_path"] = row.get("output_path")
     target = call_id_to_step.get(tc_id) or last_agent_step
     if target is not None:
-        target.setdefault("observation", {"results": []})["results"].append(obs_entry)
+        raw_obs = target.get("observation")
+        obs: dict[str, object]
+        if isinstance(raw_obs, dict):
+            obs = raw_obs
+        else:
+            obs = {"results": []}
+            target["observation"] = obs
+        raw_results = obs.get("results")
+        results: list[object]
+        if isinstance(raw_results, list):
+            results = raw_results
+        else:
+            results = []
+            obs["results"] = results
+        results.append(obs_entry)
     else:
         steps.append({
             "timestamp": ts,
@@ -272,7 +288,7 @@ def _load_system_prompt_step(
     *,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     if not isinstance(raw_prompt_sha, str):
         return None
     if not _subdir_ready(root_resolved, "prompts", subdir_cache, _root_resolved=_root_resolved):
@@ -316,7 +332,7 @@ def _append_new_user_steps(
     raw_msg_shas: object,
     prev_msg_shas: list[str],
     ts: object,
-    steps: list[dict[str, Any]],
+    steps: list[dict[str, object]],
     *,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
@@ -360,7 +376,7 @@ def _load_response_message(
     failed: bool,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     if isinstance(raw_resp_sha, str):
         try:
             resp_sha = valid_sha(raw_resp_sha)
@@ -381,16 +397,16 @@ def _load_response_message(
 
 
 def _build_agent_step(
-    row: dict[str, Any],
-    resp_msg: dict[str, Any],
+    row: dict[str, object],
+    resp_msg: dict[str, object],
     ts: object,
     *,
     failed: bool,
-    call_id_to_step: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
+    call_id_to_step: dict[str, dict[str, object]],
+) -> dict[str, object]:
     raw_usage = row.get("usage")
-    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    metrics: dict[str, Any] = {
+    usage: dict[str, object] = raw_usage if isinstance(raw_usage, dict) else {}
+    metrics: dict[str, object] = {
         "prompt_tokens": safe_int(usage.get("prompt_tokens")),
         "completion_tokens": safe_int(usage.get("completion_tokens")),
         "cached_tokens": safe_int(usage.get("cached_tokens")),
@@ -402,7 +418,7 @@ def _build_agent_step(
         metrics.update(tito)
 
     resp_content = resp_msg.get("content")
-    step: dict[str, Any] = {
+    step: dict[str, object] = {
         "timestamp": ts,
         "source": "agent",
         "message": "" if resp_content is None else resp_content,
@@ -415,8 +431,9 @@ def _build_agent_step(
     if formatted_calls:
         step["tool_calls"] = formatted_calls
         for fc in formatted_calls:
-            if fc["id"]:
-                call_id_to_step[fc["id"]] = step
+            fc_id = fc.get("id")
+            if isinstance(fc_id, str) and fc_id:
+                call_id_to_step[fc_id] = step
     if row.get("restarts"):
         step["restarts"] = row["restarts"]
     if failed:
@@ -426,20 +443,20 @@ def _build_agent_step(
 
 def _build_agent_trajectory(
     root_resolved: Path,
-    manifest: dict[str, Any],
+    manifest: dict[str, object],
     run_id: str,
     agent_name: str,
-    rows: list[dict[str, Any]],
+    rows: list[dict[str, object]],
     *,
     spawn_parent: tuple[str, str] | None,
-    verifier_signal: dict[str, Any] | None,
+    verifier_signal: dict[str, object] | None,
     include_errors: bool,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
-) -> dict[str, Any] | None:
-    steps: list[dict[str, Any]] = []
-    call_id_to_step: dict[str, dict[str, Any]] = {}
-    last_agent_step: dict[str, Any] | None = None
+) -> dict[str, object] | None:
+    steps: list[dict[str, object]] = []
+    call_id_to_step: dict[str, dict[str, object]] = {}
+    last_agent_step: dict[str, object] | None = None
     prev_msg_shas: list[str] = []
     emitted_system_prompt = False
     primary_model = ""
@@ -514,7 +531,7 @@ def _build_agent_trajectory(
     for idx, step in enumerate(steps, 1):
         step["step_id"] = idx
 
-    traj: dict[str, Any] = {
+    traj: dict[str, object] = {
         "schema_version": "ATIF-v2.0",
         "session_id": run_id,
         "trajectory_id": f"{run_id}:{agent_name}",
@@ -541,7 +558,7 @@ def trajectories(
     include_errors: bool = True,
     redact: bool = True,
     known_secrets: Iterable[str] | None = None,
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[dict[str, object]]:
     """一個 run 目錄裡的 Harbor ATIF v2.0 trajectories。預設保留失敗步驟與重試（include_errors=True）。"""
     root_resolved = root.resolve()
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
@@ -551,11 +568,11 @@ def trajectories(
     subdir_cache: dict[str, bool] = {}
 
     run_id = str(manifest.get("run_id") or root.name)
-    by_agent: dict[str, list[dict[str, Any]]] = {}
+    by_agent: dict[str, list[dict[str, object]]] = {}
     agent_order: list[str] = []
     spawn_links: dict[str, tuple[str, str]] = {}
-    global_verifier: dict[str, Any] | None = None
-    agent_verifiers: dict[str, dict[str, Any]] = {}
+    global_verifier: dict[str, object] | None = None
+    agent_verifiers: dict[str, dict[str, object]] = {}
 
     for row in rows:
         rtype = row.get("type")

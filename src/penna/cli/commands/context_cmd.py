@@ -508,7 +508,7 @@ def cmd_context(app: App, args: str) -> Result | None:
     if sub:
         parts.append(section(c, "對話訊息依角色", data_table(["角色", "tokens"], sub)))
 
-    think_chars = sum(len(m.get("_thinking") or "") for m in msgs)
+    think_chars = sum(len(t) for m in msgs if isinstance((t := m.get("_thinking")), str))
     notes: list[str] = []
     if think_chars:
         notes.append(f"思考內容 {fmt_n(think_chars)} 字只存進對話存檔，不會送回模型")

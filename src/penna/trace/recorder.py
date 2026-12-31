@@ -95,12 +95,12 @@ logger = logging.getLogger(__name__)
 import time
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 from penna import __version__ as PENNA_VERSION
 from penna.config.primitives import mask_url_password
@@ -209,7 +209,7 @@ def _sha(text: str) -> str:
 
 class EventsRead(NamedTuple):
     seq: int
-    rows: list[dict[str, Any]]
+    rows: list[dict[str, object]]
     size: int
 
 
@@ -297,7 +297,7 @@ def _read_from(
     row_types: frozenset[str] | None = None,
 ) -> EventsRead:
     top = base
-    rows: list[dict[str, Any]] = []
+    rows: list[dict[str, object]] = []
     type_needles = (
         tuple(f'"{t}"'.encode() for t in row_types)
         if row_types is not None
@@ -383,9 +383,9 @@ def _harness_version() -> str:
     if PENNA_VERSION:
         return str(PENNA_VERSION)
     try:
-        from importlib.metadata import version
+        from importlib.metadata import PackageNotFoundError, version
         return version("penna")
-    except Exception:  # noqa: BLE001
+    except PackageNotFoundError:
         return ""
 
 
@@ -403,7 +403,7 @@ class Trace:
         self.root = Path(root)
         self._events_path = self.root / "events.jsonl"
         self._lock_path = self.root / "events.lock"
-        self._last_schemas: tuple[list[Any], str] | None = None
+        self._last_schemas: tuple[list[dict[str, object]], str] | None = None
         self.failed = ""
         self._failure_already_reported = ""
         self._seq = 0
@@ -519,21 +519,37 @@ class Trace:
         if t is not None and t is not threading.current_thread():
             t.join(timeout=min(1.0, max(0.0, timeout)))
 
-    def _obs_sink(self, record: dict[str, Any]) -> None:
+    def _obs_sink(self, record: dict[str, object]) -> None:
         self.record(OBS_TYPE, **record)
 
-    def lifecycle(self, stage: str, **fields: Any) -> None:
-        self.obs.lifecycle(stage, **fields)
+    def lifecycle(
+        self,
+        stage: str,
+        *,
+        phase: str = "",
+        status: str = "ok",
+        elapsed_ms: float | None = None,
+        exit_code: int | None = None,
+        detail: str = "",
+    ) -> None:
+        self.obs.lifecycle(
+            stage,
+            phase=phase,
+            status=status,
+            elapsed_ms=elapsed_ms,
+            exit_code=exit_code,
+            detail=detail,
+        )
 
-    def sample_resources(self, active_children: int = 0, active_tasks: int = 0, **fields: Any) -> dict[str, Any]:
+    def sample_resources(self, active_children: int = 0, active_tasks: int = 0, **fields: object) -> dict[str, object]:
         return self.resources.record(self.obs, sample_resources(active_children, active_tasks), **fields)
 
     def record_error(self, exc: BaseException, *, component: str, operation: str,
-                     state: dict[str, Any] | None = None, fatal: bool = False) -> dict[str, Any]:
-        state = dict(state or {})
+                     state: Mapping[str, object] | None = None, fatal: bool = False) -> dict[str, object]:
+        merged_state: dict[str, object] = dict(state or {})
         if self.write_errors:
-            state.setdefault("trace_write_errors", list(self.write_errors))
-        return self.obs.error(exc, component=component, operation=operation, state=state, fatal=fatal)
+            merged_state.setdefault("trace_write_errors", list(self.write_errors))
+        return self.obs.error(exc, component=component, operation=operation, state=merged_state, fatal=fatal)
 
     @classmethod
     def for_session(cls, session: TraceableSession) -> "Trace | None":
@@ -567,11 +583,19 @@ class Trace:
                     )
                     self._disk_seq = self._seq
                 for r in rows:
-                    if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
-                        self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
+                    agent = r.get("agent")
+                    rel_file = r.get("file")
+                    if (
+                        r.get("type") == "tool_output"
+                        and isinstance(agent, str)
+                        and agent
+                        and isinstance(rel_file, str)
+                        and rel_file
+                    ):
+                        self._remember(agent, str(r.get("tool_call_id") or ""), str(self.root / rel_file))
             manifest = self.root / "manifest.json"
             if not manifest.is_file():
-                manifest_payload: dict[str, Any] = {
+                manifest_payload: dict[str, object] = {
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "workdir": str(getattr(session, "workspace_key", None) or session.workdir or ""),
                     "session_file": str(session.path), "harness_version": version,
@@ -589,7 +613,7 @@ class Trace:
                 ignore.write_text("# PENNA 執行紀錄（完整工具輸出），不進版本控制\n*\n", encoding="utf-8")
         except OSError as e:
             self._fail(e)
-        start_fields: dict[str, Any] = {
+        start_fields: dict[str, object] = {
             "pid": os.getpid(),
             "session_file": str(session.path),
             "harness_version": version,
@@ -670,7 +694,7 @@ class Trace:
         self,
         type_: str,
         file_template: str,
-        fields: dict[str, Any],
+        fields: dict[str, object],
         *,
         seq: int | None = None,
         ts: float | None = None,
@@ -688,10 +712,38 @@ class Trace:
                 if lock is not None:
                     lock.__exit__(None, None, None)
 
-    def record(self, type_: str, file_template: str = "", **fields: Any) -> int:
+    def _emit_model_call_dataflow(self, fields: Mapping[str, object], seq: int) -> None:
+        raw_usage = fields.get("usage")
+        usage = raw_usage if isinstance(raw_usage, Mapping) else {}
+        raw_prompt = usage.get("prompt_tokens")
+        raw_completion = usage.get("completion_tokens")
+        size_before = raw_prompt if isinstance(raw_prompt, int) and not isinstance(raw_prompt, bool) else None
+        size_after = (
+            raw_completion if isinstance(raw_completion, int) and not isinstance(raw_completion, bool) else None
+        )
+        self.obs.dataflow(
+            "model",
+            "session",
+            "model_response",
+            size_before=size_before,
+            size_after=size_after,
+            agent=fields.get("agent", ""),
+            role=fields.get("role", ""),
+            model_seq=seq,
+        )
+
+    @overload
+    def record(self, type_: str, /, *, file_template: str, **fields: object) -> int: ...
+    @overload
+    def record(self, type_: str, file_template: str = "", /, **fields: object) -> int: ...
+    def record(self, type_: str, file_template: str = "", /, **fields: object) -> int:
         """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
         file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
         兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
+        if not file_template and "file_template" in fields:
+            raw_tpl = fields.pop("file_template")
+            if isinstance(raw_tpl, str):
+                file_template = raw_tpl
         if has_running_loop():
             with self._pending_cond:
                 if not self._closed:
@@ -708,25 +760,19 @@ class Trace:
                     seq = -1
             if seq >= 0:
                 if type_ == "model_call":
-                    usage = fields.get("usage") or {}
-                    self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
-                                      size_after=usage.get("completion_tokens"), agent=fields.get("agent", ""),
-                                      role=fields.get("role", ""), model_seq=seq)
+                    self._emit_model_call_dataflow(fields, seq)
                 return seq
         self.flush(timeout=5.0)
         seq = self._write_locked(type_, file_template, fields)
         if type_ == "model_call":
-            usage = fields.get("usage") or {}
-            self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
-                              size_after=usage.get("completion_tokens"), agent=fields.get("agent", ""),
-                              role=fields.get("role", ""), model_seq=seq)
+            self._emit_model_call_dataflow(fields, seq)
         return seq
 
     def _append(
         self,
         type_: str,
         file_template: str,
-        fields: dict[str, Any],
+        fields: dict[str, object],
         *,
         seq: int | None = None,
         ts: float | None = None,
@@ -775,10 +821,10 @@ class Trace:
         agent: str,
         parent_agent: str = "",
         parent_tool_call_id: str = "",
-        **fields: Any,
+        **fields: object,
     ) -> int:
         """Record a `request` event; emit parent linkage keys only when non-empty."""
-        payload: dict[str, Any] = {"agent": agent, **fields}
+        payload: dict[str, object] = {"agent": agent, **fields}
         if parent_agent:
             payload["parent_agent"] = parent_agent
         if parent_tool_call_id:
@@ -792,11 +838,11 @@ class Trace:
         role: str,
         parent_agent: str = "",
         parent_tool_call_id: str = "",
-        tito: dict[str, Any] | None = None,
-        **fields: Any,
+        tito: Mapping[str, object] | None = None,
+        **fields: object,
     ) -> int:
         """Record a `model_call` event; emit parent linkage and `tito` only when present."""
-        payload: dict[str, Any] = {"agent": agent, "role": role, **fields}
+        payload: dict[str, object] = {"agent": agent, "role": role, **fields}
         if parent_agent:
             payload["parent_agent"] = parent_agent
         if parent_tool_call_id:
@@ -816,10 +862,10 @@ class Trace:
         passed: bool | None,
         score: float | None = None,
         source: str = "",
-        details: dict[str, Any] | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         """Record a verifier / reward signal event to `events.jsonl`."""
-        payload: dict[str, Any] = {"passed": passed}
+        payload: dict[str, object] = {"passed": passed}
         if score is not None:
             payload["score"] = score
         if source:
@@ -961,7 +1007,7 @@ class Trace:
         self._put_once(f"prompts/{sha}.txt", text)
         return sha
 
-    def schemas(self, schemas: list[dict[str, Any]]) -> str:
+    def schemas(self, schemas: list[dict[str, object]]) -> str:
         # 工具清單每一輪幾乎都一樣：與上次相同時不再序列化、不再算雜湊
         last = self._last_schemas
         if last is not None and last[0] == schemas:
@@ -976,7 +1022,7 @@ class Trace:
             self._last_schemas = (json.loads(text), sha)
         return sha
 
-    def messages(self, messages: list[dict[str, Any]], owner: str = "") -> list[str]:
+    def messages(self, messages: list[dict[str, object]], owner: str = "") -> list[str]:
         previous, previous_shas = self._last_messages.get(owner, ([], []))
         shared = 0
         limit = min(len(previous), len(messages))
@@ -1002,38 +1048,40 @@ class Trace:
         self._last_messages[owner] = (previous[:shared] + new_digests, list(shas))
         return shas
 
-    def response(self, message: dict[str, Any]) -> str:
+    def response(self, message: dict[str, object]) -> str:
         text = dumps_utf8_safe(message, default=str)
         sha = _sha(text)
         self._put_once(f"messages/{sha}.json", text)
         return sha
 
-    def request_file(self, role: str, payload: dict[str, Any]) -> str:
+    def request_file(self, role: str, payload: dict[str, object]) -> str:
         name = _SAFE.sub("_", role)[:40]
         seq = self.record("request_file", "requests/{seq:06d}-" + name + ".json", role=role)
         rel = f"requests/{seq:06d}-{name}.json"
         return rel if self._put(rel, dumps_utf8_safe(payload, default=str)) else ""
 
 
-def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]]) -> dict[str, Any]:
+def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, object]]) -> dict[str, object]:
     """模型這次回了什麼，寫成 OpenAI 格式的 assistant 訊息；推理放 reasoning_content（vLLM、DeepSeek 的欄位名稱）。"""
-    msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+    msg: dict[str, object] = {"role": "assistant", "content": text or None}
     if reasoning:
         msg["reasoning_content"] = reasoning
     for c in calls.values():                     # 與 loop.py 寫進對話的 assistant 訊息一致
-        c["function"]["arguments"] = c["function"]["arguments"] or "{}"
+        fn = c.get("function")
+        if isinstance(fn, dict):
+            fn["arguments"] = fn.get("arguments") or "{}"
     if calls:
         msg["tool_calls"] = [calls[k] for k in sorted(calls)]
     return msg
 
 
-def repetition_label(model: object) -> dict[str, Any]:
+def repetition_label(model: object) -> dict[str, object]:
     """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
     cfg = getattr(model, "repetition_config", None) or getattr(_unwrap_model(model), "repetition_config", None)
     return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
 
 
-def engine_label(model: object) -> dict[str, Any]:
+def engine_label(model: object) -> dict[str, object]:
     dialect = getattr(model, "dialect", None)
     if dialect is None:
         return {}
@@ -1047,25 +1095,62 @@ def _unwrap_model(model: object) -> object:
     return model if base is None else base
 
 
-def model_label(model: object) -> dict[str, Any]:
+def model_label(model: object) -> dict[str, object]:
     base_url = str(getattr(model, "base_url", "") or "")
     if base_url:
         base_url = mask_url_password(base_url)
-    label: dict[str, Any] = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""),
-                             "base_url": base_url}
+    label: dict[str, object] = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""),
+                                "base_url": base_url}
     sampling = getattr(model, "sampling", None)
     if sampling is not None and hasattr(sampling, "request_body"):
         label["sampling"] = sampling.request_body()
     return label
 
 
+def _record_tool_call_start(
+    e: ev.ToolCallStart,
+    calls: dict[int, dict[str, object]],
+    arg_parts: dict[int, list[str]],
+) -> int:
+    prev_call = calls.get(e.index)
+    if prev_call is not None and prev_call.get("id") == e.id:
+        if e.name:
+            prev_fn = prev_call.get("function")
+            if isinstance(prev_fn, dict):
+                cur_name = str(prev_fn.get("name") or "")
+                prev_fn["name"] = (cur_name + e.name) if cur_name and e.name != cur_name else e.name
+        if e.extra_content and "extra_content" not in prev_call:
+            prev_call["extra_content"] = e.extra_content
+        return 0
+    calls[e.index] = {
+        "id": e.id,
+        "type": "function",
+        "function": {"name": e.name, "arguments": ""},
+        **({"extra_content": e.extra_content} if e.extra_content else {}),
+    }
+    arg_parts[e.index] = []
+    return 1
+
+
+def _finalize_call_arguments(
+    calls: dict[int, dict[str, object]],
+    arg_parts: dict[int, list[str]],
+) -> None:
+    for idx, call in calls.items():
+        parts = arg_parts.get(idx)
+        if parts:
+            call_fn = call.get("function")
+            if isinstance(call_fn, dict):
+                call_fn["arguments"] = "".join(parts)
+
+
 async def trace_stream(trace: Trace, stream: AsyncIterator[ev.Event], *, agent: str, role: str, model: object,
-                       messages: list[dict[str, Any]], tools: list[dict[str, Any]], full_request: bool,
-                       served: dict[str, Any] | None = None,
+                       messages: list[dict[str, object]], tools: list[dict[str, object]], full_request: bool,
+                       served: dict[str, object] | None = None,
                        parent_agent: str = "",
                        parent_tool_call_id: str = "",
-                       tito: dict[str, Any] | None = None) -> AsyncIterator[ev.Event]:
-    sent: dict[str, Any] = {}
+                       tito: Mapping[str, object] | None = None) -> AsyncIterator[ev.Event]:
+    sent: dict[str, object] = {}
     if not full_request:
         system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
         sent = {"prompt_sha": trace.prompt(str(system or "")), "tools_sha": trace.schemas(tools),
@@ -1073,12 +1158,13 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[ev.Event], *, agent: 
     started = time.perf_counter()
     text: list[str] = []
     reasoning: list[str] = []
-    calls: dict[int, dict[str, Any]] = {}
+    calls: dict[int, dict[str, object]] = {}
     arg_parts: dict[int, list[str]] = {}
     usage: dict[str, int] = {}
     error = finish = ""
     non_cancel_error = False
     tool_calls = restarts = 0
+    completed = False
     try:
         async for e in stream:
             if isinstance(e, ev.TextDelta):
@@ -1099,33 +1185,22 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[ev.Event], *, agent: 
             elif isinstance(e, ev.StreamDone):
                 finish = e.finish_reason
             elif isinstance(e, ev.ToolCallStart):
-                prev_call = calls.get(e.index)
-                if prev_call is not None and prev_call.get("id") == e.id:
-                    if e.name:
-                        cur_name = str(prev_call["function"].get("name") or "")
-                        prev_call["function"]["name"] = (
-                            (cur_name + e.name) if cur_name and e.name != cur_name else e.name
-                        )
-                    if e.extra_content and "extra_content" not in prev_call:
-                        prev_call["extra_content"] = e.extra_content
-                else:
-                    tool_calls += 1
-                    calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""},
-                                      **({"extra_content": e.extra_content} if e.extra_content else {})}
-                    arg_parts[e.index] = []
+                tool_calls += _record_tool_call_start(e, calls, arg_parts)
             yield e
-    except BaseException as e:
-        import asyncio
-
-        error = scrub_error_text(f"{type(e).__name__}: {e}")
-        non_cancel_error = not isinstance(e, asyncio.CancelledError)
-        raise
+        completed = True
     finally:
+        if not completed:
+            exc = sys.exc_info()[1]
+            if exc is not None:
+                import asyncio
+
+                error = scrub_error_text(f"{type(exc).__name__}: {exc}")
+                non_cancel_error = not isinstance(exc, asyncio.CancelledError)
         duration = round(time.perf_counter() - started, 3)
         answered = served.get("model", model) if served else model
-        fields: dict[str, Any] = {"agent": agent, "role": role, **model_label(answered), "n_messages": len(messages),
-                                  "usage": usage, "finish": finish, "tool_calls": tool_calls,
-                                  "duration_s": duration, "error": error}
+        fields: dict[str, object] = {"agent": agent, "role": role, **model_label(answered), "n_messages": len(messages),
+                                     "usage": usage, "finish": finish, "tool_calls": tool_calls,
+                                     "duration_s": duration, "error": error}
         if served and "node" in served:
             fields["node"] = served["node"]
         if restarts:
@@ -1139,12 +1214,10 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[ev.Event], *, agent: 
                 "response": "".join(text), "usage": usage, "error": error, "duration_s": duration})
         fields.update(sent)
         if not full_request:
-            for idx, call in calls.items():
-                parts = arg_parts.get(idx)
-                if parts:
-                    call["function"]["arguments"] = "".join(parts)
+            _finalize_call_arguments(calls, arg_parts)
             fields["response_sha"] = trace.response(_response_message("".join(text), "".join(reasoning), calls))
-        effective_tito = tito if tito is not None else (served.get("tito") if served else None)
+        raw_tito = tito if tito is not None else (served.get("tito") if served else None)
+        effective_tito = raw_tito if isinstance(raw_tito, Mapping) else None
         call_agent = str(fields.pop("agent", agent))
         call_role = str(fields.pop("role", role))
         trace.model_call(
@@ -1166,7 +1239,7 @@ class TracedAuxModel:
     def __getattr__(self, name: str) -> object:
         return getattr(self._model, name)
 
-    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+    def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
                output_schema: OutputSchema | None = None,
                sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
         raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema, sampling=sampling)
@@ -1197,6 +1270,6 @@ def traced_when_in_judge_scope(model: StreamableModel, role: str) -> StreamableM
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 
 
-from penna.trace.observability import register_trace_factory  # noqa: E402
+from penna.trace.observability import register_trace_factory  # noqa: E402 - break circular import with observability
 
 register_trace_factory(Trace.for_session)

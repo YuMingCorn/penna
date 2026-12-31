@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal
 
 from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
@@ -65,7 +65,7 @@ class ToolItem:
     call_id: str
     name: str
     agent: str
-    args: dict[str, Any]
+    args: dict[str, object]
     state: ToolState
     content: str
     is_error: bool

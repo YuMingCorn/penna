@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol, TypedDict
 
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
@@ -34,11 +34,29 @@ from penna.cli.tui_state import Focus
 
 if TYPE_CHECKING:
     from prompt_toolkit.completion import Completion
+    from prompt_toolkit.filters import Filter
     from prompt_toolkit.key_binding import KeyPressEvent
 
     from penna.cli.screen.controls import PanelLike
     from penna.cli.screen.fullscreen import FullScreen
     from penna.cli.tui_state import Choice
+
+    class _ScreenFilters(TypedDict):
+        confirming_exit: Filter
+        shutting_down: Filter
+        picking: Filter
+        asking: Filter
+        paneling: Filter
+        composing: Filter
+        in_footer: Filter
+        formless: Filter
+        editing: Filter
+        empty_box: Filter
+        questioning: Filter
+        free_typing: Filter
+
+    class _FinishExit(Protocol):
+        def __call__(self, *, forced: bool) -> None: ...
 
 
 def build_key_bindings(screen: FullScreen) -> KeyBindings:
@@ -60,7 +78,7 @@ def build_key_bindings(screen: FullScreen) -> KeyBindings:
     questioning = Condition(lambda: screen.question is not None)
     free_typing = Condition(lambda: screen.question is not None and bool(screen.question.choices)
                             and screen.question.free_mode)
-    filters = {
+    filters: _ScreenFilters = {
         "confirming_exit": confirming_exit, "shutting_down": shutting_down,
         "picking": picking, "asking": asking, "paneling": paneling,
         "composing": composing, "in_footer": in_footer, "formless": formless,
@@ -75,7 +93,7 @@ def build_key_bindings(screen: FullScreen) -> KeyBindings:
     return kb
 
 
-def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any]) -> Callable[..., None]:
+def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: _ScreenFilters) -> _FinishExit:
     confirming_exit = filters["confirming_exit"]
     shutting_down = filters["shutting_down"]
     picking = filters["picking"]
@@ -87,7 +105,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
     editing = filters["editing"]
 
     @kb.add("enter", filter=editing)
-    def _enter(event):
+    def _enter(event: KeyPressEvent) -> None:
         buf = screen.input_area.buffer
         state = buf.complete_state
         if state is not None and state.completions and screen.question is None:
@@ -121,14 +139,14 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         screen.dismiss_btw()
 
     @kb.add("c-i", filter=editing & Condition(lambda: screen.question is None and menu_open(screen.input_area.buffer)))
-    def _tab_complete(event):
+    def _tab_complete(event: KeyPressEvent) -> None:
         buf = screen.input_area.buffer
         state = buf.complete_state
         if state is not None and state.completions:
             chosen = state.current_completion or state.completions[0]
             screen._commit_completion(chosen, submit_if_command=False)
 
-    def _cycle(event):
+    def _cycle(event: KeyPressEvent) -> None:
         if screen.on_cycle_mode is not None:
             screen.notice = screen.on_cycle_mode()
             screen._status_cache = (-1e9, -1, 0, [])
@@ -137,28 +155,32 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
     add_ignore_alt_chords(kb, filter=composing)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
 
     @kb.add("escape", "a", filter=composing)
-    def _open_deferred_approval(event):
+    def _open_deferred_approval(event: KeyPressEvent) -> None:
         if not screen.open_deferred_approval():
             screen.notice = "目前沒有待核准的背景權限請求"
             screen.app.invalidate()
 
     @kb.add("pageup")
-    def _page_up(event):
+    def _page_up(event: KeyPressEvent) -> None:
         screen.scroll(screen.transcript.height - 1)
 
     @kb.add("pagedown")
-    def _page_down(event):
+    def _page_down(event: KeyPressEvent) -> None:
         screen.scroll(-(screen.transcript.height - 1))
 
     @kb.add("c-o", filter=~paneling)
-    def _toggle_expand(event):
-        if screen.on_toggle_expand is not None:
-            screen.transcript.hold_top(screen.on_toggle_expand)
+    def _toggle_expand(event: KeyPressEvent) -> None:
+        toggle = screen.on_toggle_expand
+        if toggle is not None:
+            def _run_toggle() -> None:
+                toggle()
+
+            screen.transcript.hold_top(_run_toggle)
             screen._clear_unseen()
             screen.app.invalidate()
 
     @kb.add(Keys.BracketedPaste, filter=composing)
-    def _paste(event):
+    def _paste(event: KeyPressEvent) -> None:
         text = event.data.replace("\r\n", "\n").replace("\r", "\n")
         if screen.try_attach_dropped_paths(text):
             return
@@ -191,29 +213,29 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         _paste_from_clipboard(explicit_alt_v=True)
 
     @kb.add(Keys.BracketedPaste, filter=asking & ~picking & formless)
-    def _paste_answer(event):
+    def _paste_answer(event: KeyPressEvent) -> None:
         # 文字提問與自由輸入：貼上取代選取的文字（prompt_toolkit 預設的貼上只會插入）
         buf = screen.input_area.buffer
         delete_selection(buf)
         buf.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
     @kb.add("c-l")
-    def _redraw(event):
+    def _redraw(event: KeyPressEvent) -> None:
         event.app.renderer.clear()      # 終端機被別的程式寫亂時，整個畫面重畫一次
         event.app.invalidate()
 
     @kb.add("?", filter=composing & ~in_footer & Condition(lambda: not screen.input_area.text))
-    def _shortcuts(event):
+    def _shortcuts(event: KeyPressEvent) -> None:
         screen.show_shortcuts = not screen.show_shortcuts
 
     scrolling = ~Condition(screen._editing_field)
 
     @kb.add("c-home", filter=scrolling)
-    def _to_top(event):
+    def _to_top(event: KeyPressEvent) -> None:
         screen.scroll_to_top()
 
     @kb.add("c-end", filter=scrolling)
-    def _to_bottom(event):
+    def _to_bottom(event: KeyPressEvent) -> None:
         screen.scroll_to_bottom()
 
     def armed(key: str) -> bool:
@@ -274,11 +296,11 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             screen.notice = "再按一次 Esc 進入回溯"
 
     @kb.add("escape", filter=composing & ~in_footer)
-    def _escape_composer(event):
+    def _escape_composer(event: KeyPressEvent) -> None:
         _handle_escape(double=False)
 
     @kb.add("escape", "escape", filter=composing & ~in_footer)
-    def _double_escape_composer(event):
+    def _double_escape_composer(event: KeyPressEvent) -> None:
         _handle_escape(double=True)
 
     def _finish_exit(*, forced: bool) -> None:
@@ -301,11 +323,11 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         _finish_exit(forced=forced)
 
     @kb.add("c-c", filter=shutting_down, eager=True)
-    def _ctrl_c_shutdown(event):
+    def _ctrl_c_shutdown(event: KeyPressEvent) -> None:
         screen._trigger_forced_exit()
 
     @kb.add("c-c", filter=is_searching & ~shutting_down, eager=True)
-    def _ctrl_c_search(event):
+    def _ctrl_c_search(event: KeyPressEvent) -> None:
         from prompt_toolkit import search as pt_search
 
         pt_search.stop_search()
@@ -314,7 +336,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         screen.app.invalidate()
 
     @kb.add("c-c", filter=~is_searching & ~confirming_exit & ~shutting_down)
-    def _ctrl_c(event):
+    def _ctrl_c(event: KeyPressEvent) -> None:
         buf = screen.input_area.buffer
         if not screen._request_running:
             screen.reset_cancel_state()
@@ -349,7 +371,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             screen.notice = "再按一次 Ctrl+C 離開"
 
     @kb.add("c-d", filter=~confirming_exit & ~shutting_down)
-    def _ctrl_d(event):
+    def _ctrl_d(event: KeyPressEvent) -> None:
         buf = screen.input_area.buffer
         if screen.question is not None:
             screen._fail_question()
@@ -357,7 +379,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             buf.delete(1)
 
     @kb.add("up", filter=composing & ~in_footer & Condition(lambda: not screen.input_area.text))
-    def _pull_back(event):
+    def _pull_back(event: KeyPressEvent) -> None:
         buf = screen.input_area.buffer
         line = screen.take_back()
         if line is None:
@@ -369,7 +391,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
     return _finish_exit
 
 
-def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any]) -> None:
+def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: _ScreenFilters) -> None:
     paneling = filters["paneling"]
     composing = filters["composing"]
     in_footer = filters["in_footer"]
@@ -403,26 +425,26 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
             screen._select_footer(ids[pos])
 
     @kb.add("down", filter=composing & empty_box & ~in_footer & Condition(lambda: bool(screen._footer_selectable())))
-    def _enter_footer(event):
+    def _enter_footer(event: KeyPressEvent) -> None:
         _footer_jump(0)
 
     @kb.add("up", filter=in_footer)
-    def _footer_up(event):
+    def _footer_up(event: KeyPressEvent) -> None:
         _footer_step(-1)
 
     @kb.add("down", filter=in_footer)
-    def _footer_down(event):
+    def _footer_down(event: KeyPressEvent) -> None:
         _footer_step(1)
 
     @kb.add("enter", filter=in_footer)
-    def _footer_open_detail(event):
+    def _footer_open_detail(event: KeyPressEvent) -> None:
         sel = screen._resolve_footer_sel()
         if sel is None:
             return
         screen.open_activity_viewer(initial_id=sel, initial_subview="detail", single_item=True)
 
     @kb.add("escape", filter=in_footer, eager=True)
-    def _footer_exit(event):
+    def _footer_exit(event: KeyPressEvent) -> None:
         screen._select_footer(None)
 
     for _ignored in (
@@ -440,42 +462,52 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         "insert",
     ):
         @kb.add(_ignored, filter=in_footer)
-        def _footer_ignore(event):
+        def _footer_ignore(event: KeyPressEvent) -> None:
             pass
 
     @kb.add("<any>", filter=in_footer)
-    def _footer_any(event):
+    def _footer_any(event: KeyPressEvent) -> None:
         pass
+
+    def _toggle_select(event: KeyPressEvent) -> None:
+        screen.toggle_select_mode()
+
+    def _copy_last(event: KeyPressEvent) -> None:
+        screen.copy_last_response()
 
     add_screen_action_bindings(
         kb,
-        on_toggle_select_mode=lambda event: screen.toggle_select_mode(),
-        on_copy_last=lambda event: screen.copy_last_response(),
+        on_toggle_select_mode=_toggle_select,
+        on_copy_last=_copy_last,
         filter=~paneling,
     )
 
     @kb.add("c-t", filter=composing)
-    def _toggle_tasks(event):
+    def _toggle_tasks(event: KeyPressEvent) -> None:
         screen.show_tasks = not screen.show_tasks
         screen.mark_dirty("tasks")
         screen.app.invalidate()
 
 
-def bind_picker_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any]) -> None:
+def bind_picker_keys(screen: FullScreen, kb: KeyBindings, filters: _ScreenFilters) -> None:
     picking = filters["picking"]
     asking = filters["asking"]
     questioning = filters["questioning"]
     free_typing = filters["free_typing"]
 
     @kb.add("up", filter=picking)
-    def _up(event):
+    def _up(event: KeyPressEvent) -> None:
         q = screen.question
+        if q is None or not q.choices:
+            return
         q.index = (q.index - 1) % len(q.choices)
         q.highlight()
 
     @kb.add("down", filter=picking)
-    def _down(event):
+    def _down(event: KeyPressEvent) -> None:
         q = screen.question
+        if q is None or not q.choices:
+            return
         if q.allow_free_text and q.index == len(q.choices) - 1:
             q.free_mode = True              # 最後一個選項往下：自由輸入列
         else:
@@ -483,25 +515,31 @@ def bind_picker_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
             q.highlight()
 
     @kb.add("up", filter=free_typing)
-    def _back_to_choices(event):
+    def _back_to_choices(event: KeyPressEvent) -> None:
         q = screen.question
+        if q is None or not q.choices:
+            return
         q.free_mode = False
         q.index = len(q.choices) - 1
         q.highlight()
 
     @kb.add("enter", filter=picking)
-    def _pick_enter(event):
-        if screen._settled():
-            screen._pick(screen.question.index)
+    def _pick_enter(event: KeyPressEvent) -> None:
+        q = screen.question
+        if q is not None and screen._settled():
+            screen._pick(q.index)
 
-    @kb.add("c-i", filter=picking & Condition(lambda: screen.question.allow_free_text))
-    def _free_text(event):
-        if screen._settled():
-            screen.question.free_mode = True
+    @kb.add("c-i", filter=picking & Condition(lambda: screen.question is not None and screen.question.allow_free_text))
+    def _free_text(event: KeyPressEvent) -> None:
+        q = screen.question
+        if q is not None and screen._settled():
+            q.free_mode = True
 
     @kb.add("escape", filter=asking & questioning)
-    def _escape(event):
+    def _escape(event: KeyPressEvent) -> None:
         q = screen.question
+        if q is None:
+            return
         if q.free_mode:
             q.free_mode = False
             screen.input_area.buffer.reset()
@@ -509,10 +547,10 @@ def bind_picker_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
             screen._fail_question()
 
     @kb.add("<any>", filter=picking)
-    def _hotkey(event):
+    def _hotkey(event: KeyPressEvent) -> None:
         ch = event.data
         q = screen.question
-        if not ch or len(ch) != 1 or ord(ch) < 32 or not screen._settled():
+        if q is None or not ch or len(ch) != 1 or ord(ch) < 32 or not screen._settled():
             return
         if q.allow_free_text and ch == ":":
             q.free_mode = True              # 和 Tab 一樣只是跳過去，: 不算進文字
@@ -540,8 +578,8 @@ def bind_picker_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
 def bind_exit_confirm_keys(
     screen: FullScreen,
     kb: KeyBindings,
-    filters: dict[str, Any],
-    finish_exit: Callable[..., None],
+    filters: _ScreenFilters,
+    finish_exit: _FinishExit,
 ) -> None:
     confirming_exit = filters["confirming_exit"]
     shutting_down = filters["shutting_down"]
@@ -554,24 +592,22 @@ def bind_exit_confirm_keys(
 
     @kb.add("y", filter=confirming_exit & ~shutting_down, eager=True)
     @kb.add("Y", filter=confirming_exit & ~shutting_down, eager=True)
-    def _confirm_exit_yes(event):
+    def _confirm_exit_yes(event: KeyPressEvent) -> None:
         finish_exit(forced=screen._confirm_exit_forced)
 
     @kb.add("c-c", filter=confirming_exit & ~shutting_down, eager=True)
-    def _confirm_exit_ctrl_c(event):
+    def _confirm_exit_ctrl_c(event: KeyPressEvent) -> None:
         finish_exit(forced=True)
 
     for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
                        "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
                        "backspace", "delete", "c-o", "c-t", "c-l", "f2", "f3"):
-        keys = cancel_key if isinstance(cancel_key, tuple) else (cancel_key,)
-
-        @kb.add(*keys, filter=confirming_exit & ~shutting_down, eager=True)
-        def _confirm_exit_cancel(event):
+        @kb.add(cancel_key, filter=confirming_exit & ~shutting_down, eager=True)
+        def _confirm_exit_cancel(event: KeyPressEvent) -> None:
             _cancel_exit()
 
     @kb.add("<any>", filter=confirming_exit & ~shutting_down)
-    def _confirm_exit_other(event):
+    def _confirm_exit_other(event: KeyPressEvent) -> None:
         data = event.data or ""
         if len(data) == 1 and data.lower() == "y":
             _confirm_exit_yes(event)

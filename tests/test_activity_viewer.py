@@ -1602,7 +1602,8 @@ async def test_execute_bg_job_uncaught_exception_records_error_in_registry(tmp_p
     ctx = SimpleNamespace(
         name="sub_crash",
         registry=reg,
-        child=SimpleNamespace(scope=SimpleNamespace(model=SimpleNamespace(name="m1"), usage=UsageTracker(), task_owner="sub_crash", name="sub_crash", session=SimpleNamespace(messages=[], path=tmp_path / "s.jsonl")), config=None),
+        handle=None,
+        child=SimpleNamespace(scope=SimpleNamespace(model=SimpleNamespace(name="m1"), usage=UsageTracker(), task_owner="sub_crash", name="sub_crash", session=SimpleNamespace(messages=[], path=tmp_path / "s.jsonl", close=lambda: None)), config=None),
         child_model=SimpleNamespace(name="m1"),
         model_name="m1",
         started=time.perf_counter(),

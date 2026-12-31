@@ -11,10 +11,10 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Protocol
 
 from penna.config.primitives import env_raw, env_setdefault, env_str
 
@@ -100,7 +100,7 @@ def current_shell() -> Shell:
     return _SHELL
 
 
-def group_kwargs() -> dict[str, Any]:
+def group_kwargs() -> dict[str, int | bool]:
     if sys.platform == "win32":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
@@ -110,13 +110,15 @@ async def spawn(command: str, cwd: str | os.PathLike[str], *, env: dict[str, str
                 separate_stderr: bool = False,
                 shell: Shell | None = None) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
     shell = shell or current_shell()
-    common: dict[str, Any] = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
-                                  stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
-                                  stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
-                                  env=env)
+    stderr = asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT
+    stdin = asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL
     if IS_WINDOWS and shell.kind == "cmd":
-        return await spawn_cmd_tree(shell, command, **common)
-    return await spawn_tree(*shell.argv(command), **common)
+        return await spawn_cmd_tree(
+            shell, command, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=stderr, stdin=stdin, env=env,
+        )
+    return await spawn_tree(
+        *shell.argv(command), cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=stderr, stdin=stdin, env=env,
+    )
 
 
 PIPE_CLOSE_GRACE_S = 1.0
@@ -480,26 +482,57 @@ def _adopt(proc: asyncio.subprocess.Process) -> tuple[asyncio.subprocess.Process
         raise
 
 
-async def spawn_tree(*argv: str, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessTree]:
-    group = group_kwargs()
+async def spawn_tree(
+    *argv: str,
+    stdin: int | IO[bytes] | None = None,
+    stdout: int | IO[bytes] | None = None,
+    stderr: int | IO[bytes] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    limit: int = 64 * 1024,
+) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+    program = anchored_program(argv[0], cwd)
     if sys.platform == "win32":
-        group["creationflags"] |= _CREATE_SUSPENDED
-    proc = await asyncio.create_subprocess_exec(
-        anchored_program(argv[0], kwargs.get("cwd")), *argv[1:], **group, **kwargs
-    )
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
+        proc = await asyncio.create_subprocess_exec(
+            program, *argv[1:], limit=limit, stdin=stdin, stdout=stdout, stderr=stderr,
+            cwd=cwd, env=env, creationflags=flags,
+        )
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            program, *argv[1:], limit=limit, stdin=stdin, stdout=stdout, stderr=stderr,
+            cwd=cwd, env=env, start_new_session=True,
+        )
     return _adopt(proc)
 
 
-async def spawn_cmd_tree(shell: Shell, command: str, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+async def spawn_cmd_tree(
+    shell: Shell,
+    command: str,
+    *,
+    stdin: int | IO[bytes] | None = None,
+    stdout: int | IO[bytes] | None = None,
+    stderr: int | IO[bytes] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    limit: int = 64 * 1024,
+) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     """Windows 的 cmd.exe 專用。exec 形式的參數會經過 list2cmdline，指令裡的引號被寫成反斜線加引號，
     cmd 不認得這種跳脫，所以 type "<有空白的路徑>" 這類指令會壞掉（拿掉 /s 也一樣）。
     這裡改用 Python 的 shell=True：命令列是 `<cmd> /c "<指令>"`，cmd 去掉最外層一對引號後就是原來的指令。
     代價是不能加 /d，所以登錄檔裡設定的 AutoRun 會先執行。"""
-    group = group_kwargs()
-    if sys.platform == "win32":
-        group["creationflags"] |= _CREATE_SUSPENDED
     executable = shell.exe if os.path.isabs(shell.exe) else None
-    proc = await asyncio.create_subprocess_shell(command, executable=executable, **group, **kwargs)
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
+        proc = await asyncio.create_subprocess_shell(
+            command, limit=limit, stdin=stdin, stdout=stdout, stderr=stderr,
+            executable=executable, cwd=cwd, env=env, creationflags=flags,
+        )
+    else:
+        proc = await asyncio.create_subprocess_shell(
+            command, limit=limit, stdin=stdin, stdout=stdout, stderr=stderr,
+            executable=executable, cwd=cwd, env=env, start_new_session=True,
+        )
     return _adopt(proc)
 
 

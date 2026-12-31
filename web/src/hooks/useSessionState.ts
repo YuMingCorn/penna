@@ -3,27 +3,21 @@
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type PennaWsClient } from "../api/client";
+import type { ChatViewHandle } from "../components/ChatView";
 import {
-  BUILTIN_SLASH_COMMANDS,
-  type ChatViewHandle,
-  type DraftOverride,
-} from "../components/ChatView";
-import {
-  createEmptyEntry,
   draftStore,
   getSessionFence,
-  giveBackAttachments,
   isSnapshotStale,
   nextFenceTimestamp,
   reconcileSessionSnapshot,
   recordSessionFence,
   removeLedgerArtifact,
-  toOptimisticWebAttachment,
   upsertLedgerArtifact,
   type PendingAttachment,
   type SessionLedgerEntry,
 } from "../state/ledger";
 import { useSessionAttachments } from "./useSessionAttachments";
+import { useSessionTurnActions } from "./useSessionTurnActions";
 import type {
   ArtifactSummary,
   PendingApproval,
@@ -33,7 +27,6 @@ import type {
   SlashCatalogPayload,
   SlashResultCardData,
   ViewTab,
-  WebMessage,
 } from "../types";
 import { runSlashCommand } from "./slashCommands";
 
@@ -79,7 +72,6 @@ export function useSessionState({
   const [stoppingSessions, setStoppingSessions] = useState<Set<string>>(new Set());
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [questions, setQuestions] = useState<PendingQuestion[]>([]);
-  const [draftOverride, setDraftOverride] = useState<DraftOverride | null>(null);
   const [slashResultBySession, setSlashResultBySession] = useState<
     Record<string, SlashResultCardData | null>
   >({});
@@ -99,7 +91,6 @@ export function useSessionState({
   const activeSessionRef = useRef(activeSessionId);
   const activeTabRef = useRef(activeTab);
   const prevTabRef = useRef<ViewTab>(activeTab);
-  const draftRevRef = useRef(0);
   const ledgerRef = useRef(ledger);
   const projectsRef = useRef(projects);
   activeProjectRef.current = activeProjectId;
@@ -427,203 +418,29 @@ export function useSessionState({
     [chatViewRef, handleChangeMode, handleChangeModel, handleCreateSession, loadSessionDetail, notify, setActiveTab]
   );
 
-  const handleSend = useCallback(
-    async (rawText: string) => {
-      const text = rawText.trim();
-      const sid = activeSessionRef.current;
-      const pid = activeProjectRef.current;
-      if (!pid || !sid) return;
-      const curAtts = pendingAttachmentsBySession[sid] ?? [];
-      if (curAtts.some((a) => a.uploading)) return;
-      if (!text && curAtts.length === 0) return;
-
-      const slashParts = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text);
-      if (slashParts && BUILTIN_SLASH_COMMANDS.has(slashParts[1].toLowerCase())) {
-        await handleRunSlashCommand(slashParts[1], slashParts[2] ?? "");
-        return;
-      }
-
-      const attachmentIds = curAtts
-        .map((a) => a.attachmentId)
-        .filter((x): x is string => Boolean(x));
-      const workspacePaths = curAtts
-        .map((a) => a.workspacePath)
-        .filter((x): x is string => Boolean(x));
-      const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
-      const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const now = nextFenceTimestamp();
-      recordSessionFence(sessionFencesRef.current, sid, now);
-
-      draftStore.clear(sid);
-      setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
-      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
-
-      const optimisticMsg: WebMessage = {
-        slotId: `optimistic:${optimisticId}`,
-        role: "user",
-        content: text,
-        attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
-        optimisticId,
-        pending: true,
-      };
-
-      setLedger((prev) => {
-        const cur = prev[sid] ?? createEmptyEntry(pid, sid);
-        return {
-          ...prev,
-          [sid]: {
-            ...cur,
-            messages: [...cur.messages, optimisticMsg],
-            entryFence: Math.max(cur.entryFence, now),
-            lastError: "",
-          },
-        };
-      });
-
-      try {
-        const res = await api.sendMessage(pid, sid, {
-          text,
-          optimisticId,
-          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
-          workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
-        });
-        if (res.status === "queued") {
-          setLedger((prev) => {
-            const cur = prev[sid];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [sid]: {
-                ...cur,
-                messages: cur.messages.filter((m) => m.optimisticId !== optimisticId),
-                queuedTurns: res.queuedTurns ?? cur.queuedTurns,
-              },
-            };
-          });
-          return;
-        }
-        if (
-          (res.skills && res.skills.length > 0) ||
-          typeof res.displayContent === "string"
-        ) {
-          setLedger((prev) => {
-            const cur = prev[sid];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [sid]: {
-                ...cur,
-                messages: cur.messages.map((m) =>
-                  m.optimisticId === optimisticId
-                    ? {
-                        ...m,
-                        ...(res.skills && res.skills.length > 0 ? { skills: res.skills } : {}),
-                        ...(typeof res.displayContent === "string"
-                          ? { content: res.displayContent }
-                          : {}),
-                      }
-                    : m
-                ),
-              },
-            };
-          });
-        }
-      } catch (err) {
-        setLedger((prev) => {
-          const cur = prev[sid];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [sid]: {
-              ...cur,
-              messages: cur.messages.filter((m) => m.optimisticId !== optimisticId),
-              lastError: err instanceof Error ? err.message : "送出訊息失敗",
-            },
-          };
-        });
-        if (text) {
-          if (activeSessionRef.current === sid && activeTabRef.current === "chat") {
-            draftRevRef.current += 1;
-            setDraftOverride({
-              sessionId: sid,
-              text,
-              rev: draftRevRef.current,
-              prepend: true,
-            });
-          } else {
-            draftStore.giveBack(sid, text);
-          }
-        }
-        if (curAtts.length > 0) {
-          setPendingAttachmentsBySession((prev) => ({
-            ...prev,
-            [sid]: giveBackAttachments(prev[sid] ?? [], curAtts),
-          }));
-        }
-        notify(err instanceof Error ? err.message : "送出訊息失敗", true);
-      }
-    },
-    [handleRunSlashCommand, notify, pendingAttachmentsBySession]
-  );
-
-  const handleRemoveQueuedTurn = useCallback(
-    async (turnId: string) => {
-      const pid = activeProjectRef.current;
-      const sid = activeSessionRef.current;
-      if (!pid || !sid || !turnId) return;
-      try {
-        const res = await api.removeQueuedTurn(pid, sid, turnId);
-        setLedger((prev) => {
-          const cur = prev[sid];
-          if (!cur) return prev;
-          return { ...prev, [sid]: { ...cur, queuedTurns: res.queuedTurns } };
-        });
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "取消排隊訊息失敗", true);
-      }
-    },
-    [notify]
-  );
-
-  const handleClearQueue = useCallback(async () => {
-    const pid = activeProjectRef.current;
-    const sid = activeSessionRef.current;
-    if (!pid || !sid) return;
-    try {
-      const res = await api.clearQueue(pid, sid);
-      setLedger((prev) => {
-        const cur = prev[sid];
-        if (!cur) return prev;
-        return { ...prev, [sid]: { ...cur, queuedTurns: res.queuedTurns } };
-      });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "清空排隊佇列失敗", true);
-    }
-  }, [notify]);
-
-  const handleStop = useCallback(async () => {
-    const pid = activeProjectRef.current;
-    const sid = activeSessionRef.current;
-    if (!pid || !sid) return;
-    setStoppingSessions((prev) => {
-      if (prev.has(sid)) return prev;
-      const copy = new Set(prev);
-      copy.add(sid);
-      return copy;
-    });
-    wsRef.current?.sendImmediate({ type: "stop", projectId: pid, sessionId: sid });
-    try {
-      await api.stopSession(pid, sid);
-    } catch (err) {
-      setStoppingSessions((prev) => {
-        if (!prev.has(sid)) return prev;
-        const copy = new Set(prev);
-        copy.delete(sid);
-        return copy;
-      });
-      notify(err instanceof Error ? err.message : "停止執行失敗", true);
-    }
-  }, [notify]);
+  const {
+    draftOverride,
+    handleSend,
+    handleRemoveQueuedTurn,
+    handleClearQueue,
+    handleStop,
+    handleDismissRecovery,
+    handleRestoreRecoveredInbox,
+    restoreRewoundDraft,
+  } = useSessionTurnActions({
+    activeProjectRef,
+    activeSessionRef,
+    activeTabRef,
+    ledgerRef,
+    sessionFencesRef,
+    pendingAttachmentsBySession,
+    setPendingAttachmentsBySession,
+    setAttachmentErrorBySession,
+    setLedger,
+    setStoppingSessions,
+    handleRunSlashCommand,
+    notify,
+  });
 
   const handleDecideApproval = useCallback(
     async (
@@ -677,16 +494,6 @@ export function useSessionState({
     [patchActiveEntry]
   );
 
-  const restoreRewoundDraft = useCallback((sessionId: string, restoredPrompt: string) => {
-    draftStore.set(sessionId, restoredPrompt);
-    draftRevRef.current += 1;
-    setDraftOverride({
-      sessionId,
-      text: restoredPrompt,
-      rev: draftRevRef.current,
-    });
-  }, []);
-
   const bumpSlashCatalogVersion = useCallback(() => {
     setSlashCatalogVersion((v) => v + 1);
   }, []);
@@ -727,73 +534,24 @@ export function useSessionState({
   }, [questions, activeSessionId]);
 
   return {
-    projects,
-    setProjects,
-    activeProjectId,
-    setActiveProjectId: setActiveProject,
-    activeSessionId,
-    setActiveSessionId: setActiveSession,
-    trustModalProjectId,
-    setTrustModalProjectId,
-    trustModalProject,
-    activeProject,
-    activeEntry,
-    runningSessions,
-    setRunningSessions,
-    stoppingSessions,
-    setStoppingSessions,
-    setLedger,
-    setApprovals,
-    setQuestions,
-    draftOverride,
-    activePendingAttachments,
-    activeAttachmentError,
-    activeSlashResult,
-    slashCatalogVersion,
-    setSlashCatalogVersion,
-    bumpSlashCatalogVersion,
-    liveSlashCatalogs,
-    setLiveSlashCatalogs,
-    toasts,
-    pendingBySession,
-    totalPending,
-    sessionApprovals,
-    sessionQuestions,
-    tombstonesRef,
-    sessionFencesRef,
-    runningSessionsRef,
-    activeProjectRef,
-    activeSessionRef,
-    wsRef,
-    clearSessionDeltaBufRef,
-    notify,
-    refreshProjects,
-    maybePromptTrustForProject,
-    loadSessionDetail,
-    handleSelectProject,
-    handleSelectSession,
-    handleCreateSession,
-    handleDeleteSession,
-    handleAddProject,
-    handleDecideTrust,
-    handleRemoveProject,
-    handleAddFiles,
-    handleAddWorkspaceFile,
-    handleRemoveAttachment,
-    handleClearAttachmentError,
-    handleChangeMode,
-    handleChangeModel,
-    handleDismissSlashResult,
-    handleRunSlashCommand,
-    handleSend,
-    handleRemoveQueuedTurn,
-    handleClearQueue,
-    handleStop,
-    handleDecideApproval,
-    handleAnswerQuestion,
-    handleArtifactChanged,
-    handleArtifactDeleted,
-    handleArtifactsSynced,
+    projects, setProjects, activeProjectId, setActiveProjectId: setActiveProject,
+    activeSessionId, setActiveSessionId: setActiveSession, trustModalProjectId,
+    setTrustModalProjectId, trustModalProject, activeProject, activeEntry,
+    runningSessions, setRunningSessions, stoppingSessions, setStoppingSessions,
+    setLedger, setApprovals, setQuestions, draftOverride, activePendingAttachments,
+    activeAttachmentError, activeSlashResult, slashCatalogVersion, setSlashCatalogVersion,
+    bumpSlashCatalogVersion, liveSlashCatalogs, setLiveSlashCatalogs, toasts,
+    pendingBySession, totalPending, sessionApprovals, sessionQuestions,
+    tombstonesRef, sessionFencesRef, runningSessionsRef, activeProjectRef,
+    activeSessionRef, wsRef, clearSessionDeltaBufRef, notify, refreshProjects,
+    maybePromptTrustForProject, loadSessionDetail, handleSelectProject,
+    handleSelectSession, handleCreateSession, handleDeleteSession, handleAddProject,
+    handleDecideTrust, handleRemoveProject, handleAddFiles, handleAddWorkspaceFile,
+    handleRemoveAttachment, handleClearAttachmentError, handleChangeMode,
+    handleChangeModel, handleDismissSlashResult, handleRunSlashCommand, handleSend,
+    handleRemoveQueuedTurn, handleClearQueue, handleStop, handleDismissRecovery,
+    handleRestoreRecoveredInbox, handleDecideApproval, handleAnswerQuestion,
+    handleArtifactChanged, handleArtifactDeleted, handleArtifactsSynced,
     restoreRewoundDraft,
   };
 }

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Literal
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Literal
 
 from penna.task.store import STATUSES, Task, TaskError, TaskStore
 from penna.task.worktree import WorktreeError, WorktreeManager
@@ -71,7 +71,7 @@ def _text(v: object) -> str | None:
     return s or None
 
 
-def _first(args: dict[str, Any], *keys: str) -> str | None:
+def _first(args: Mapping[str, object], *keys: str) -> str | None:
     for k in keys:
         v = _text(args.get(k))
         if v is not None:
@@ -79,38 +79,56 @@ def _first(args: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _pick_raw(args: dict[str, Any], *keys: str) -> object:
+def _lowered_map(args: Mapping[str, object]) -> dict[str, object]:
+    return {str(k).lower(): v for k, v in args.items()}
+
+
+def _pick_raw(
+    args: Mapping[str, object],
+    *keys: str,
+    lowered: Mapping[str, object] | None = None,
+) -> object:
     for k in keys:
         if k in args and args[k] is not None:
             return args[k]
-    lowered = {str(k).lower(): v for k, v in args.items()}
+    low = lowered if lowered is not None else _lowered_map(args)
     for k in keys:
-        val = lowered.get(k.lower())
+        val = low.get(k.lower())
         if val is not None:
             return val
     return None
 
 
-def _pick_text(args: dict[str, Any], *keys: str) -> str | None:
+def _pick_text(
+    args: Mapping[str, object],
+    *keys: str,
+    lowered: Mapping[str, object] | None = None,
+) -> str | None:
     for k in keys:
         if k in args:
             v = _text(args[k])
             if v is not None:
                 return v
-    lowered = {str(k).lower(): v for k, v in args.items()}
+    low = lowered if lowered is not None else _lowered_map(args)
     for k in keys:
-        v = _text(lowered.get(k.lower()))
+        v = _text(low.get(k.lower()))
         if v is not None:
             return v
     return None
 
 
-def _copy_text_field(args: dict[str, Any], out: dict[str, Any], target: str, *aliases: str) -> None:
-    text = _pick_text(args, target, *aliases)
+def _copy_text_field(
+    args: Mapping[str, object],
+    out: dict[str, object],
+    target: str,
+    *aliases: str,
+    lowered: Mapping[str, object] | None = None,
+) -> None:
+    text = _pick_text(args, target, *aliases, lowered=lowered)
     if text is not None:
         out[target] = text
         return
-    raw = _pick_raw(args, target, *aliases)
+    raw = _pick_raw(args, target, *aliases, lowered=lowered)
     if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (str, int, float))):
         out[target] = raw
 
@@ -122,7 +140,7 @@ def _normalize_id(val: object) -> str | None:
     return s or None
 
 
-def _task_id(args: dict[str, Any]) -> str | None:
+def _task_id(args: Mapping[str, object]) -> str | None:
     v = _first(args, "taskId", "id", "task_id")
     return v.lstrip("#").strip() or None if v is not None else None
 
@@ -143,8 +161,10 @@ def _status(v: object) -> str | None:
     return STATUS_ALIASES.get(s, s)
 
 
-def _args(args: object) -> dict[str, Any]:
-    return args if isinstance(args, dict) else {}
+def _args(args: object) -> dict[str, object]:
+    if not isinstance(args, dict):
+        return {}
+    return {str(k): v for k, v in args.items()}
 
 
 _LIST_ALL = ("all", "*")
@@ -158,9 +178,12 @@ def _list_status_filter(raw: object) -> str | list[object] | None:
     不認得的字串照樣保留（交給 list_ 回報錯誤）；陣列裡有非字串的項目就原樣傳下去，同樣由 list_ 拒絕。
     最外層的非字串純量（true、0）一律當成沒給，跟以前一樣列出全部。"""
     if isinstance(raw, (list, tuple)):
-        if any(not isinstance(item, str) for item in raw):
-            return list(raw)
-        tokens = [part for item in raw for part in item.split(",")]
+        str_items: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                return list(raw)
+            str_items.append(item)
+        tokens = [part for item in str_items for part in item.split(",")]
     elif isinstance(raw, str):
         tokens = raw.split(",")
     else:
@@ -176,14 +199,15 @@ def _list_status_filter(raw: object) -> str | list[object] | None:
     return ",".join(dict.fromkeys(parts)) or None
 
 
-def _normalize_task_list_args(args: dict[str, Any]) -> dict[str, Any]:
+def _normalize_task_list_args(args: dict[str, object]) -> dict[str, object]:
     if not isinstance(args, dict):
         return {}
-    out: dict[str, Any] = {}
-    status = _list_status_filter(_pick_raw(args, "status", "statuses", "state", "filter"))
+    lowered = _lowered_map(args)
+    out: dict[str, object] = {}
+    status = _list_status_filter(_pick_raw(args, "status", "statuses", "state", "filter", lowered=lowered))
     if status is not None:
         out["status"] = status
-    raw_owner = _pick_raw(args, "owner", "assignee", "agent")
+    raw_owner = _pick_raw(args, "owner", "assignee", "agent", lowered=lowered)
     if isinstance(raw_owner, str):
         owner = raw_owner.strip()
         if owner and owner.lower() not in _LIST_ALL:
@@ -191,7 +215,7 @@ def _normalize_task_list_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _metadata_value(raw: object) -> tuple[dict[str, Any] | None, str | None]:
+def _metadata_value(raw: object) -> tuple[dict[str, object] | None, str | None]:
     """回傳 (metadata, 錯誤訊息)。接受 dict 或內容是 JSON 物件的字串；None 表示沒給。"""
     if raw is None:
         return None, None
@@ -205,35 +229,41 @@ def _metadata_value(raw: object) -> tuple[dict[str, Any] | None, str | None]:
             return None, "metadata 必須是 JSON 物件，例如 {\"priority\": \"high\"}"
     if not isinstance(raw, dict):
         return None, f"metadata 必須是 JSON 物件，收到 {type(raw).__name__}"
-    return raw, None
+    return {str(k): v for k, v in raw.items()}, None
 
 
-def _normalize_task_create_args(args: dict[str, Any]) -> dict[str, Any]:
+def _normalize_task_create_args(args: dict[str, object]) -> dict[str, object]:
     if not isinstance(args, dict):
         return {}
-    out: dict[str, Any] = {}
-    _copy_text_field(args, out, "subject", "title", "name")
-    _copy_text_field(args, out, "description", "desc", "details")
-    raw_blocked = _pick_raw(args, "blockedBy", "blocked_by", "depends_on", "dependencies")
+    lowered = _lowered_map(args)
+    out: dict[str, object] = {}
+    _copy_text_field(args, out, "subject", "title", "name", lowered=lowered)
+    _copy_text_field(args, out, "description", "desc", "details", lowered=lowered)
+    raw_blocked = _pick_raw(args, "blockedBy", "blocked_by", "depends_on", "dependencies", lowered=lowered)
     if raw_blocked is not None:
         coerced = _ids(raw_blocked)
         if coerced or isinstance(raw_blocked, list):
             out["blockedBy"] = coerced
-    raw_iso = _pick_raw(args, "isolation")
+    raw_iso = _pick_raw(args, "isolation", lowered=lowered)
     if isinstance(raw_iso, str):
         out["isolation"] = raw_iso.strip().lower() or "none"
     elif raw_iso is not None:
         out["isolation"] = raw_iso
-    _copy_text_field(args, out, "activeForm", "active_form")
-    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria")
-    raw_meta = _pick_raw(args, "metadata", "meta")
+    _copy_text_field(args, out, "activeForm", "active_form", lowered=lowered)
+    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria", lowered=lowered)
+    raw_meta = _pick_raw(args, "metadata", "meta", lowered=lowered)
     if raw_meta is not None:
         out["metadata"] = raw_meta
     return out
 
 
-def _copy_task_id(args: dict[str, Any], out: dict[str, Any]) -> None:
-    raw_id = _pick_raw(args, "taskId", "task_id", "id")
+def _copy_task_id(
+    args: Mapping[str, object],
+    out: dict[str, object],
+    *,
+    lowered: Mapping[str, object] | None = None,
+) -> None:
+    raw_id = _pick_raw(args, "taskId", "task_id", "id", lowered=lowered)
     if raw_id is not None:
         tid = _normalize_id(raw_id)
         if tid is not None:
@@ -242,48 +272,50 @@ def _copy_task_id(args: dict[str, Any], out: dict[str, Any]) -> None:
             out["taskId"] = raw_id
 
 
-def _normalize_task_update_args(args: dict[str, Any]) -> dict[str, Any]:
+def _normalize_task_update_args(args: dict[str, object]) -> dict[str, object]:
     if not isinstance(args, dict):
         return {}
-    out: dict[str, Any] = {}
-    _copy_task_id(args, out)
-    raw_status = _pick_raw(args, "status", "state")
+    lowered = _lowered_map(args)
+    out: dict[str, object] = {}
+    _copy_task_id(args, out, lowered=lowered)
+    raw_status = _pick_raw(args, "status", "state", lowered=lowered)
     if isinstance(raw_status, str):
         norm = _status(raw_status)
         if norm is not None:
             out["status"] = norm
     elif raw_status is not None:
         out["status"] = raw_status
-    _copy_text_field(args, out, "owner", "assignee")
-    _copy_text_field(args, out, "subject", "title")
-    _copy_text_field(args, out, "description", "desc")
-    _copy_text_field(args, out, "activeForm", "active_form")
-    _copy_text_field(args, out, "result", "summary")
-    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria")
-    _copy_text_field(args, out, "verification_evidence", "verificationEvidence", "evidence")
+    _copy_text_field(args, out, "owner", "assignee", lowered=lowered)
+    _copy_text_field(args, out, "subject", "title", lowered=lowered)
+    _copy_text_field(args, out, "description", "desc", lowered=lowered)
+    _copy_text_field(args, out, "activeForm", "active_form", lowered=lowered)
+    _copy_text_field(args, out, "result", "summary", lowered=lowered)
+    _copy_text_field(args, out, "verification_criteria", "verificationCriteria", "criteria", lowered=lowered)
+    _copy_text_field(args, out, "verification_evidence", "verificationEvidence", "evidence", lowered=lowered)
     for target, alias in (("addBlockedBy", "add_blocked_by"),
                           ("removeBlockedBy", "remove_blocked_by"),
                           ("addBlocks", "add_blocks")):
-        raw_ids = _pick_raw(args, target, alias)
+        raw_ids = _pick_raw(args, target, alias, lowered=lowered)
         if raw_ids is not None:
             coerced = _ids(raw_ids)
             if coerced or isinstance(raw_ids, list):
                 out[target] = coerced
-    raw_meta = _pick_raw(args, "metadata", "meta")
+    raw_meta = _pick_raw(args, "metadata", "meta", lowered=lowered)
     if raw_meta is not None:
         out["metadata"] = raw_meta
     return out
 
 
-def _normalize_task_get_args(args: dict[str, Any]) -> dict[str, Any]:
+def _normalize_task_get_args(args: dict[str, object]) -> dict[str, object]:
     if not isinstance(args, dict):
         return {}
-    out: dict[str, Any] = {}
-    _copy_task_id(args, out)
+    lowered = _lowered_map(args)
+    out: dict[str, object] = {}
+    _copy_task_id(args, out, lowered=lowered)
     return out
 
 
-async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+async def _create_task(store: TaskStore, args: dict[str, object], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_create_args(_args(args))
     subject = _first(args, "subject", "title", "name")
     if subject is None:
@@ -322,7 +354,7 @@ async def _check_dirty_worktree_before_complete(
     mgr: WorktreeManager | RemoteWorktreeManager,
 ) -> ToolOutput | None:
     try:
-        cur = store.get(tid)
+        cur = await asyncio.to_thread(store.get, tid)
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     if cur.isolation == "worktree" and cur.status != "completed":
@@ -339,7 +371,7 @@ async def _check_dirty_worktree_before_complete(
     return None
 
 
-async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+async def _update_task(store: TaskStore, args: dict[str, object], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_update_args(_args(args))
     tid = _task_id(args)
     if tid is None:
@@ -350,12 +382,13 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
         return ToolOutput(f"Error: {bad_meta}", True)
     if status == "deleted":
         try:
-            gone = store.delete(tid)
+            gone = await asyncio.to_thread(store.delete, tid)
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
                                  action="deleted"))
-        return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
+        rendered = await asyncio.to_thread(store.render)
+        return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{rendered}")
     add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
     remove = _ids(args.get("removeBlockedBy"))
     blocks = [b for b in _ids(args.get("addBlocks")) if b != tid]
@@ -365,7 +398,8 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
         if dirty_err is not None:
             return dirty_err
     try:
-        t, old = store.update(
+        t, old = await asyncio.to_thread(
+            store.update,
             tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
             subject=_first(args, "subject", "title"), description=_first(args, "description"),
             active_form=_first(args, "activeForm"), result=_first(args, "result"),
@@ -379,18 +413,21 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and isinstance(mgr, WorktreeManager):
         wt, err = await prepare_worktree(mgr, store, t, tctx)
         if wt is None:
-            t = store.get(t.id)
+            t = await asyncio.to_thread(store.get, t.id)
             _changed(tctx, t, "updated")
             return ToolOutput(f"Error: 任務 #{t.id} 需要隔離工作區，但建立 worktree 失敗：{err}\n"
                               "任務已改成 needs_attention；請告訴 lead／使用者。", True)
         note = "\n\n" + worktree_note(wt)
     _changed(tctx, t, "updated")
     if t.status == "in_progress" and old != "in_progress" and tctx.agent is not None:
-        note += _wip_reminder(store, t, tctx.agent_name, tctx.agent.config.max_concurrent_in_progress_tasks)
-    return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
+        note += await asyncio.to_thread(
+            _wip_reminder, store, t, tctx.agent_name, tctx.agent.config.max_concurrent_in_progress_tasks,
+        )
+    rendered = await asyncio.to_thread(store.render)
+    return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{rendered}")
 
 
-async def _list_tasks(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+async def _list_tasks(store: TaskStore, args: dict[str, object], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_list_args(_args(args))
     raw_status, owner = args.get("status"), _first(args, "owner")
     wanted_statuses: set[str] | None = None
@@ -408,8 +445,8 @@ async def _list_tasks(store: TaskStore, args: dict[str, Any], tctx: ToolContext)
         if wanted and not wanted & set(_LIST_ALL):
             wanted_statuses = wanted
     if wanted_statuses is None and owner is None:
-        return ToolOutput(store.render())
-    tasks = store.list()
+        return ToolOutput(await asyncio.to_thread(store.render))
+    tasks = await asyncio.to_thread(store.list)
     statuses = {t.id: t.status for t in tasks}
     shown = [t for t in tasks
              if (wanted_statuses is None or t.status in wanted_statuses)
@@ -417,17 +454,22 @@ async def _list_tasks(store: TaskStore, args: dict[str, Any], tctx: ToolContext)
     return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
 
 
-async def _get_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+def _load_task_detail(store: TaskStore, tid: str) -> tuple[Task, list[str], str]:
+    t = store.get(tid)
+    blocks = store.blocks(tid)
+    return t, blocks, t.line(store)
+
+
+async def _get_task(store: TaskStore, args: dict[str, object], tctx: ToolContext) -> ToolOutput:
     tid = _task_id(_normalize_task_get_args(_args(args)))
     if tid is None:
         return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
     try:
-        t = store.get(tid)
-        blocks = store.blocks(tid)
+        t, blocks, header = await asyncio.to_thread(_load_task_detail, store, tid)
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     lines = [
-        t.line(store),
+        header,
         f"status: {t.status}",
         f"owner: {t.owner or '-'}",
         f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}",
@@ -447,16 +489,16 @@ async def _get_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -
 
 
 def task_tools(store: TaskStore) -> list[Tool]:
-    async def create(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def create(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         return await _create_task(store, args, tctx)
 
-    async def update(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def update(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         return await _update_task(store, args, tctx)
 
-    async def list_(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def list_(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         return await _list_tasks(store, args, tctx)
 
-    async def get(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    async def get(args: dict[str, object], tctx: ToolContext) -> ToolOutput:
         return await _get_task(store, args, tctx)
 
     ids = {"type": "array", "items": {"type": "string"}}
@@ -517,19 +559,22 @@ def task_tools(store: TaskStore) -> list[Tool]:
     ]
 
 
-def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, object]], Awaitable[str | None]]:
     last_task_turn: dict[str, int] = {}
     last_reminded: dict[str, int] = {}
 
-    async def hook(payload: dict[str, Any]) -> str | None:
+    async def hook(payload: dict[str, object]) -> str | None:
+        raw_depth = payload.get("depth", 0)
+        depth = int(raw_depth) if isinstance(raw_depth, (int, float, str)) and not isinstance(raw_depth, bool) else 0
         if (
-            int(payload.get("depth", 0) or 0) > 0
+            depth > 0
             or payload.get("agent") not in (None, "", "lead")
             or payload.get("agent_name") not in (None, "", "lead")
         ):
             return None
-        agent = payload.get("agent_name") or payload.get("agent") or "lead"
-        turn = int(payload.get("turn", 0))
+        agent = str(payload.get("agent_name") or payload.get("agent") or "lead")
+        raw_turn = payload.get("turn", 0)
+        turn = int(raw_turn) if isinstance(raw_turn, (int, float, str)) and not isinstance(raw_turn, bool) else 0
         if str(payload.get("tool_name", "")).startswith("Task"):
             last_task_turn[agent] = turn
             return None

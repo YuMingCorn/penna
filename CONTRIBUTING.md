@@ -28,7 +28,9 @@ On Windows consoles with a non-UTF-8 locale, set `PYTHONUTF8=1` before running `
 The `.githooks/pre-commit` hook runs two checks:
 
 1. When you stage `src/penna/__init__.py` and change `__version__`, the hook checks that `__version__` is a valid PEP 440 version and that `CHANGELOG.md` contains a matching `## [<version>]` section.
-2. When you stage files under `src/penna/`, `scripts/`, `tests/`, `pyproject.toml`, or `CODEMAP.md`, the hook runs `uv run python scripts/verify.py --tier precommit`.
+2. When you stage files under `src/penna/`, `scripts/`, `tests/`, or `pyproject.toml`, the hook runs `uv run python scripts/verify.py --tier precommit`.
+
+`CODEMAP.md` and `docs/codemap/` are local-only generated navigation maps (gitignored, not committed); run `uv run python scripts/codemap.py` to refresh them locally when modules or public contracts change.
 
 ## Risk-tiered verification
 
@@ -37,9 +39,9 @@ Run the gate that matches the scope of your change.
 | Scope | Command | Checks run |
 |---|---|---|
 | Local or single-module change | `uv run python scripts/verify.py --tier fast` | Ruff (including `ANN401`), AST guard, codemap check, `mypy --strict` on non-CLI packages and guard scripts. Add `--testmon` for impacted unit tests. |
-| Cross-module, public contract, or startup-path change | `uv run python scripts/verify.py --tier precommit` | Tier fast plus `mypy` CLI ratchet, deterministic startup probes, and H1 through H6 checks in `scripts/harness_audit.py`. |
+| Cross-module, public contract, or startup-path change | `uv run python scripts/verify.py --tier precommit` | Tier fast plus `mypy` CLI ratchet, deterministic startup probes, and H1 through H11 checks in `scripts/harness_audit.py`. |
 | Pre-merge or release integration | `uv run python scripts/verify.py --tier full` | Tier precommit plus startup timing probes, full audit, and the full offline `pytest` suite. |
-| After reducing legacy debt or eager imports | `uv run python scripts/verify.py --tighten` | Regenerates `CODEMAP.md` and lowers ceilings in `scripts/arch_baseline.json`. |
+| After reducing legacy debt or eager imports | `uv run python scripts/verify.py --tighten` | Refreshes local `CODEMAP.md` and `docs/codemap/`, and lowers ceilings in `scripts/arch_baseline.json`. |
 
 Never raise baseline ceilings in `scripts/arch_baseline.json`. Do not add bare `Any`, `cast()`, `# type: ignore`, or unjustified `# noqa`.
 

@@ -7,10 +7,10 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, assert_never
+from enum import Enum
+from typing import TYPE_CHECKING, Literal, TypeVar, assert_never
 
 import httpx
 
@@ -35,9 +35,8 @@ from penna.model.client import (
     RetryStatus,
     bind_retry_callback,
     explain_model_error,
-    unwrap_model_endpoint,
 )
-from penna.model.dialect import WindowFact, dialect_kv_isolated
+from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
 from penna.runtime.core.compaction import (
@@ -59,10 +58,22 @@ from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
     LoopJudgeVerdict,
-    parse_llm_judge_verdict,
+)
+from penna.runtime.core.loop_judge import maybe_run_llm_loop_judge
+from penna.runtime.core.steering import (
+    ack_steer,
+    build_repetition_warning,
+    cut_repetition,
+    drain_and_format_priority_notices,
+    format_background_tasks,
+    format_job_notices,
+    gate_inner_steering,
+    hook_block,
+    make_cp_label,
+    return_steer,
+    steer_text,
 )
 from penna.runtime.core.turn_lease import bind_turn_lease, maybe_yield_turn_lease
-from penna.runtime.subagent.policy import spill_subagent_output
 from penna.trace.recorder import (
     engine_label,
     model_label,
@@ -80,13 +91,11 @@ from penna.utils.attachments import (
 )
 
 if TYPE_CHECKING:
-    from penna.context.memory.store import MemoryHeader
+    from penna.context.memory.store import MemoryHeader, MemoryStore
     from penna.model.client import ModelClient
     from penna.model.endpoint import SlotReservation
-    from penna.model.pool import DispatchDecision
     from penna.runtime.agent.agent import Agent
     from penna.task.runner import TaskRecord
-    from penna.tools.bash import JobNotice
 
 REPETITION_RESCUE_NOTE = (
     "<repetition-warning>\nYour previous reply got stuck repeating the same text and was cut off; any tool calls in it "
@@ -127,67 +136,8 @@ __all__ = ["CanUseTool", "PermissionResult", "TurnDecision", "TurnOutcome", "Tur
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
 
-def _notice_text(notices: list[JobNotice]) -> str:
-    parts = []
-    for n in notices:
-        if n.monitor is not None:   # the lines come from a command's stdout: they must not close the tag early
-            body = n.tail.replace("</monitor-event", "<\\/monitor-event")
-            description = n.monitor.replace('"', "'")
-            parts.append(f'<monitor-event id="{n.job_id}" description="{description}">\n{body}\n</monitor-event>')
-            continue
-        parts.append(f'<background-job-done id="{n.job_id}" exit_code="{n.exit_code}">\n'
-                     f"command: {n.command}\noutput tail:\n{n.tail.strip() or '(no output)'}\n"
-                     f"</background-job-done>")
-    return "\n".join(parts)
-
-
-MAX_BG_NOTICE_BATCH_CHARS = 24_000
-MIN_BG_NOTICE_TASK_CHARS = 1_500
-MAX_BG_NOTICE_TASK_CHARS = 12_000
-
-
 def _background_task_text(records: list[TaskRecord], *, session: Session | None = None) -> str:
-    if not records:
-        return ""
-    per_task_share = max(MIN_BG_NOTICE_TASK_CHARS, min(MAX_BG_NOTICE_TASK_CHARS, MAX_BG_NOTICE_BATCH_CHARS // len(records)))
-    parts: list[str] = []
-    for r in records:
-        state = "failed" if getattr(r.result, "failed", False) else r.state
-        raw_body = str(r.result) if r.state == "completed" and r.result is not None else r.error
-        full_body = (raw_body or "").strip() or "(no output)"
-        wrapper = f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n\n</background-task-done>'
-        body_budget = max(200, per_task_share - len(wrapper) - 1)
-        if len(full_body) > body_budget:
-            existing = getattr(r.result, "full_output_path", None)
-            if isinstance(existing, Path) and existing.is_file():
-                saved_path: Path | None = existing
-                try:
-                    total_chars = len(existing.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    total_chars = len(full_body)
-            else:
-                saved_path = spill_subagent_output(session, r.id, full_body)
-                total_chars = len(full_body)
-            if saved_path is not None:
-                pointer_note = f"\n…(Full report saved to: {saved_path} ({total_chars} chars; use Read with offset/limit to inspect))"
-                body = full_body[:max(200, body_budget - len(pointer_note))].rstrip() + pointer_note
-            else:
-                body = full_body[:max(200, body_budget - 20)].rstrip() + "\n…(truncated)"
-        else:
-            body = full_body
-        parts.append(f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n{body}\n</background-task-done>')
-    return "\n".join(parts)
-
-
-
-def _hook_block(tag: str, context: str) -> str:
-    return f"<{tag}>\n{context}\n</{tag}>" if context else ""
-
-
-def _steer_text(lines: list[str]) -> str:
-    if not lines:
-        return ""
-    return "<user-steering>\n" + "\n".join(lines) + "\n</user-steering>"
+    return format_background_tasks(records, session=session)
 
 
 def _drain_steer(agent: Agent) -> list[str]:
@@ -195,8 +145,8 @@ def _drain_steer(agent: Agent) -> list[str]:
     if steer is None:
         return []
     try:
-        return [x.strip() for x in steer() if x and x.strip()]
-    except Exception:  # noqa: BLE001
+        return [line.strip() for line in steer() if line and line.strip()]
+    except Exception:  # noqa: BLE001 - isolate surface steer callback errors
         return []
 
 
@@ -204,21 +154,26 @@ def install_hook_runners(agent: Agent) -> None:
     agent.install_hook_runners()
 
 
-def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[str]:
+def _recent_tool_names(messages: Sequence[Mapping[str, object]], turns: int = 5) -> list[str]:
     """最近幾則助理訊息呼叫過的工具名稱，新的在前、去重。"""
     names: list[str] = []
     seen = 0
     for m in reversed(messages):
-        if m.get("role") != "assistant" or not m.get("tool_calls"):
+        tcs = m.get("tool_calls")
+        if m.get("role") != "assistant" or not isinstance(tcs, list) or not tcs:
             continue
-        names += [str((c.get("function") or {}).get("name") or "") for c in m["tool_calls"]]
+        for c in tcs:
+            if isinstance(c, Mapping):
+                fn = c.get("function")
+                if isinstance(fn, Mapping):
+                    names.append(str(fn.get("name") or ""))
         seen += 1
         if seen >= turns:
             break
     return [n for n in dict.fromkeys(names) if n]
 
 
-def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, list[Any]]:
+def _render_memories(picked: list[MemoryHeader], stores: Sequence[MemoryStore]) -> tuple[str, list[MemoryHeader]]:
     by_scope = {s.scope: s for s in stores}
     readable = [m for m in picked if (store := by_scope.get(m.scope)) is not None and store.read(m.rel) is not None]
     if not readable:
@@ -329,9 +284,9 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
 
 def suspected_engine_truncation_notice(
     agent: Agent,
-    model: ModelClient | None,
-    messages: list[dict[str, Any]],
-    schemas: list[dict[str, Any]],
+    model: object,
+    messages: list[dict[str, object]],
+    schemas: list[dict[str, object]],
     usage: ev.Usage,
     *,
     tokens: Tokens | None = None,
@@ -370,6 +325,7 @@ def inject_turn_inputs(
     pending_steers: Sequence[str] = (),
     session_context: str = "",
     prompt_context: str = "",
+    drain_agent_steer: bool = True,
 ) -> list[ev.Event]:
     events: list[ev.Event] = []
     services, scope = agent.services, agent.scope
@@ -380,13 +336,15 @@ def inject_turn_inputs(
                                           final=n.final))
         else:
             events.append(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
+    priority_block, priority_events = drain_and_format_priority_notices(agent)
+    events.extend(priority_events)
     finished = services.background_tasks.drain(scope.task_owner)
     for r in finished:
         r_state = "failed" if getattr(r.result, "failed", False) else r.state
         events.append(ev.Notice(text=f"背景任務 {r.id} {r_state}：{r.name}"))
     steers: list[str] = []
     if turn > 0:
-        steers = [*pending_steers, *_drain_steer(agent)]
+        steers = [*pending_steers, *(_drain_steer(agent) if drain_agent_steer else ())]
         for s in steers:
             events.append(ev.SteeringInjected(text=s, turn=turn))
     recovered = scope.session.take_recovery_note() if turn == 0 else ""
@@ -395,11 +353,12 @@ def inject_turn_inputs(
     mem_notice_block = ("\n".join(f"<memory-extracted>{n}</memory-extracted>" for n in mem_notices)
                         if mem_notices else "")
     sys_reminder = agent.take_system_reminder()
-    content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished, session=scope.session),
+    content = "\n\n".join(x for x in (recovered, format_job_notices(notices), priority_block,
+                                      _background_task_text(finished, session=scope.session),
                                       mem_notice_block, user_shell_ctx,
-                                      _steer_text(steers), _hook_block("session-start-hook", session_context),
+                                      steer_text(steers), hook_block("session-start-hook", session_context),
                                       sys_reminder, prompt,
-                                      memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
+                                      memory_context, hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
         if attachments and scope.session.persist:
             try:
@@ -417,25 +376,6 @@ def inject_turn_inputs(
     elif content:   # 同一輪前面可能已注入 gate／hook 回饋：併進同一則 user 訊息
         _inject_user_note(scope.session, content)
     return events
-
-
-def _cut_repetition(text: str, pattern: str) -> str:
-    pattern = pattern.strip()
-    if not pattern:
-        return text
-    idx = text.find(pattern)
-    return text if idx < 0 else text[:idx + len(pattern)].rstrip()
-
-
-def _repetition_warning(alert: ev.RepetitionAlert | None) -> ev.RepetitionWarning:
-    try:
-        count = int(getattr(alert, "repeat_count", 0) or 0)
-    except (TypeError, ValueError):
-        count = 0
-    return ev.RepetitionWarning(channel=str(getattr(alert, "channel", "") or "unknown"),
-                                pattern=str(getattr(alert, "pattern", "") or ""), repeat_count=count,
-                                reason=str(getattr(alert, "reason", "") or REPETITION_ABORT))
-
 
 
 @dataclass(frozen=True)
@@ -488,7 +428,7 @@ TurnDecision = NextTurn | Stop
 class _StreamingToolCallState(ToolCallState):
     """ToolCallState subclass that buffers ToolCallArgsDelta chunks in O(1) and joins lazily on .raw_args access."""
 
-    def __init__(self, id: str, name: str, raw_args: str = "", *, extra_content: dict[str, Any] | None = None,
+    def __init__(self, id: str, name: str, raw_args: str = "", *, extra_content: dict[str, object] | None = None,
                  index: int = -1) -> None:
         self._raw_args_parts: list[str] = []
         self._raw_args_cache: str = ""
@@ -544,7 +484,13 @@ class ModelTurn:
 
 
 E = TypeVar("E", bound=ev.Event)
-_STREAM_END = object()
+
+
+class _StreamSentinel(Enum):
+    END = "end"
+
+
+_STREAM_END = _StreamSentinel.END
 
 
 @dataclass(frozen=True)
@@ -557,10 +503,15 @@ class _StreamItem:
     event: ev.Event
 
 
+_PumpQueueItem = ev.Event | _StreamItem | _StreamFailed | Literal[_StreamSentinel.END]
+
+
 class TurnRunner:
     def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None, *,
                  output_schema: OutputSchema | None = None,
-                 attachments: Sequence[UserAttachment] = ()) -> None:
+                 attachments: Sequence[UserAttachment] = (),
+                 loop_guard: LoopGuard | None = None,
+                 pause_requested: Callable[[], str | None] | None = None) -> None:
         if agent.scope.is_lead:
             agent.start_request()
         self.agent = agent
@@ -568,6 +519,8 @@ class TurnRunner:
         self.attachments: tuple[UserAttachment, ...] = tuple(attachments)
         self.can_use_tool = can_use_tool
         self.output_schema = output_schema
+        self.pause_requested = pause_requested
+        self.pause_reason: str | None = None
         self.session = agent.scope.session
         self.name = agent.scope.name
         self.origin = HookOrigin(self.session, self.name, agent.scope.depth)
@@ -581,18 +534,19 @@ class TurnRunner:
         self.thinking_runaways = 0
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)
-        self.loop_guard = LoopGuard(LoopGuardConfig.from_guards(agent.config.guards))
+        self.loop_guard = loop_guard if loop_guard is not None else LoopGuard(LoopGuardConfig.from_guards(agent.config.guards))
         self.compaction_break_stop: str | None = None
         self.loop_break_stop: str | None = None
         self._unknown_tool_streak: int = 0
         self.started = time.perf_counter()
         self.cp_taken = [False]
-        self.cp_label = (
-            prompt.strip().splitlines()[0][:60]
-            if prompt.strip()
-            else (self.attachments[0].summary()[:60] if self.attachments else "turn")
+        self.cp_label = make_cp_label(
+            prompt,
+            self.attachments[0].summary()[:60] if self.attachments else "turn",
         )
         self.blocked: ev.TerminalHookStop | None = None   # user_prompt_submit hook 擋下了這則訊息：query 到此為止
+        self._steer_only_turn = False
+        self.steer_blocked_stop: ev.TerminalHookStop | None = None
         self.executor: StreamingToolExecutor | None = None
         self.pending: list[ToolCallState] = []
         self.steer_buffer: list[str] = []     # 已從輸入層取出、等 prepare_turn 注入的中途指示
@@ -671,12 +625,16 @@ class TurnRunner:
                             (ev.Notice(text=f"hook 要求停止：{reason or '（未提供理由）'}"),))
             case ToolsRan() if self.loop_break_stop is not None:
                 return await self._handle_doom_loop(self.loop_break_stop)
+            case ToolsRan() if (pause := (self.pause_requested() if self.pause_requested is not None else None)):
+                self.pause_reason = pause
+                return Stop(ev.TerminalCompleted())
             case FirstTurn():
                 return self._within_limits(NextTurn())
             case ToolsRan():
                 return await self._evaluate_post_tool_guards()
             case Answered() if self._take_steers():
                 # 回答剛結束時已有排隊輸入：同一個請求接著跑下一輪，於下個回合邊界注入 <user-steering>
+                self._steer_only_turn = True
                 return self._within_limits(NextTurn())
             case Answered(text=text):
                 verdict, hook_events = await self.agent.services.hooks.on_stop(
@@ -774,104 +732,13 @@ class TurnRunner:
 
     async def _maybe_run_llm_loop_judge(self) -> LoopJudgeVerdict | None:
         """Dispatch Tier 3 semantic loop judge without hitting shared-KV local Lead endpoints (W1-D2 Option A)."""
-        pool = self.agent.services.model_pool
-        if pool is None or not getattr(pool, "is_configured", False):
-            return None
-
-        own_model = self.agent.scope.model or self.agent.lead_model
-        own_ep = unwrap_model_endpoint(own_model)
-        lead_node = pool.lead_node_name() if hasattr(pool, "lead_node_name") else ""
-        pool_models = getattr(pool, "models", {})
-        lead_model = pool_models.get(lead_node) if isinstance(pool_models, dict) and lead_node else own_model
-        lead_ep = (pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None) or unwrap_model_endpoint(lead_model)
-        ref_lead = lead_model or own_model
-
-        def _hits_unsafe_lead_kv(cand: ModelClient, reservation: object = None) -> bool:
-            cand_ep = getattr(reservation, "endpoint", None) or unwrap_model_endpoint(cand)
-            shares_lead = (lead_ep is not None and cand_ep is lead_ep) or (
-                ref_lead is not None
-                and hasattr(pool, "shares_server")
-                and pool.shares_server(cand, ref_lead)
-            )
-            return bool(shares_lead and not dialect_kv_isolated(ref_lead, lead_ep))
-
-        preview = (
-            pool.preview_auxiliary("loop_judge", deferrable=True, background=True)
-            if hasattr(pool, "preview_auxiliary")
-            else None
+        return await maybe_run_llm_loop_judge(
+            self.agent,
+            self.loop_guard,
+            self.prompt,
+            session=self.session,
+            agent_name=self.name,
         )
-
-        if not self.agent.scope.is_lead:
-            if preview is None:
-                return None
-            cand_ep = unwrap_model_endpoint(preview.model)
-            if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
-                return None
-            if _hits_unsafe_lead_kv(preview.model):
-                return None
-            single_slot = False
-        else:
-            if preview is not None and _hits_unsafe_lead_kv(preview.model):
-                return None
-            single_slot = preview is None
-
-        if not self.loop_guard.should_run_llm_judge(single_slot=single_slot):
-            return None
-
-        decision: DispatchDecision | None = None
-        try:
-            if hasattr(pool, "dispatch_auxiliary"):
-                if not self.agent.scope.is_lead:
-                    decision = await pool.dispatch_auxiliary(
-                        "loop_judge", deferrable=True, background=True, probe_slots=False
-                    )
-                    if decision is None:
-                        return None
-                    cand_ep = unwrap_model_endpoint(decision.model)
-                    if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
-                        return None
-                    if _hits_unsafe_lead_kv(decision.model, decision.reservation):
-                        return None
-                    model = pool.failover(decision.model, role="loop_judge")
-                elif not single_slot:
-                    decision = await pool.dispatch_auxiliary("loop_judge", deferrable=True, background=True)
-                    if decision is None:
-                        if not self.loop_guard.should_run_llm_judge(single_slot=True):
-                            return None
-                        decision = await pool.dispatch_auxiliary("loop_judge", deferrable=False, background=False)
-                    if decision is None or _hits_unsafe_lead_kv(decision.model, decision.reservation):
-                        return None
-                    model = pool.failover(decision.model, role="loop_judge")
-                else:
-                    decision = await pool.dispatch_auxiliary("loop_judge", deferrable=False, background=False)
-                    if decision is None or _hits_unsafe_lead_kv(decision.model, decision.reservation):
-                        return None
-                    model = pool.failover(decision.model, role="loop_judge")
-            else:
-                if not self.agent.scope.is_lead:
-                    return None
-                fallback_model = pool.for_role("compact")
-                if _hits_unsafe_lead_kv(fallback_model):
-                    return None
-                model = pool.failover(fallback_model, role="loop_judge")
-
-            self.loop_guard.record_llm_judge_run()
-            messages = self.loop_guard.build_llm_judge_prompt(self.prompt)
-            usage = self.agent.scope.usage.root().child("loop_judge")
-            on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
-            traced_model = traced(model, self.session, "loop_judge", self.name)
-            async with asyncio.timeout(self.loop_guard.llm_timeout_s):
-                reply = await ev.stream_text(traced_model.stream(messages, []), on_usage)
-            return parse_llm_judge_verdict(reply)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self.session.log("loop_judge_failed", error=f"{type(exc).__name__}: {exc}")
-            return None
-        finally:
-            res = getattr(decision, "reservation", None)
-            if res is not None:
-                res.release()
 
     async def _failed(self, message: str, events: tuple[ev.Event, ...]) -> Stop:
         hook_events = await self.agent.services.hooks.on_model_error(self.origin, message)
@@ -960,11 +827,28 @@ class TurnRunner:
             _inject_user_note(self.session, decision.user_note)
         if self.turns:
             pending, self.steer_buffer = self.steer_buffer, []
-            for e in inject_turn_inputs(agent, turn=self.turns, pending_steers=pending):
+            steers_in = [*pending, *_drain_steer(agent)]
+            gate = await gate_inner_steering(agent, self.origin, steers_in)
+            for ge in gate.events:
+                yield self.out(ge)
+            if gate.blocked and self._steer_only_turn and decision.user_note is None:
+                self.steer_blocked_stop = ev.TerminalHookStop(reason=gate.block_reason)
+                return
+            self._steer_only_turn = False
+            injected = inject_turn_inputs(
+                agent, turn=self.turns, pending_steers=gate.allowed_lines,
+                prompt_context=gate.prompt_context, drain_agent_steer=False,
+            )
+            if gate.allowed_lines:
+                ack_steer(agent, gate.allowed_lines)
+                self.cp_taken[0] = False
+                self.cp_label = make_cp_label(gate.allowed_lines[-1], self.cp_label)
+            for e in injected:
                 if isinstance(e, ev.SteeringInjected):
                     self.breaker.forget_denials()
-                    self.loop_guard.reset_progress_on_steering()
-                    self._clear_read_ledger()
+                    self.loop_guard.reset_progress_on_steering(preserve_cross_wake=not agent.scope.is_lead)
+                    if agent.scope.is_lead:
+                        self._clear_read_ledger()
                 yield self.out(e)
         for e in _late_notices(agent):
             yield self.out(e)
@@ -991,13 +875,7 @@ class TurnRunner:
     def return_steers(self) -> None:
         """請求要結束了，暫存的待送訊息還沒注入：交還輸入層（沒有接收者就記一筆，不會靜默丟掉）。"""
         lines, self.steer_buffer = self.steer_buffer, []
-        if not lines:
-            return
-        give_back = self.agent.scope.steer_return
-        if give_back is not None:
-            give_back(lines)
-        else:
-            self.session.log("steering_dropped", lines=lines)
+        return_steer(self.agent, lines, self.session)
 
     def _take_steers(self) -> bool:
         """取出輸入層裡排隊中的訊息，暫存到 prepare_turn 再注入。"""
@@ -1008,7 +886,7 @@ class TurnRunner:
     async def _pump_stream(
         self,
         stream: AsyncIterator[ev.Event],
-        q: asyncio.Queue[Any],
+        q: asyncio.Queue[_PumpQueueItem],
         on_retry: RetryCallback,
     ) -> AsyncIterator[ev.Event]:
         """模型串流交給單一背景 task 讀進佇列（串流本身一直在同一個 task 裡跑），並在同一條佇列即時送出 ModelRetry。"""
@@ -1092,9 +970,9 @@ class TurnRunner:
         turn.sent_tokens = self.tokens.total_with_schemas(messages, schemas)
         yield self.out(ev.TurnStart(turn=turn.index))
         turn.messages_sent_count = len(session.messages)
-        served: dict[str, Any] = {}
+        served: dict[str, object] = {}
         role = "lead" if agent.scope.is_lead else "subagent"
-        retry_q: asyncio.Queue[Any] = asyncio.Queue()
+        retry_q: asyncio.Queue[_PumpQueueItem] = asyncio.Queue()
 
         def on_retry(status: RetryStatus) -> None:
             retry_q.put_nowait(ev.ModelRetry(
@@ -1125,7 +1003,7 @@ class TurnRunner:
             await turn.executor.cancel()
             turn.failed = ModelFailed(str(exc), False, turn.got_output)
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - translate arbitrary model stream error into ModelFailed
             await turn.executor.cancel()
             base_url = str(getattr(agent.lead_model, "base_url", "") or "")
             overflow = is_context_overflow(exc)
@@ -1139,7 +1017,7 @@ class TurnRunner:
             return
         self.final_text = "".join(turn.text)
         ordered = turn.ordered()
-        msg: dict[str, Any] = {"role": "assistant", "content": self.final_text or None}
+        msg: dict[str, object] = {"role": "assistant", "content": self.final_text or None}
         if ordered:
             msg["tool_calls"] = [{"id": c.id, "type": "function",
                                   "function": {"name": c.name, "arguments": c.raw_args or "{}"},
@@ -1169,9 +1047,9 @@ class TurnRunner:
                 attachments_dir=session.layout.attachments_dir,
             ),
         ]
-        schemas: list[dict[str, Any]] = []
-        served: dict[str, Any] = {}
-        retry_q: asyncio.Queue[Any] = asyncio.Queue()
+        schemas: list[dict[str, object]] = []
+        served: dict[str, object] = {}
+        retry_q: asyncio.Queue[_PumpQueueItem] = asyncio.Queue()
 
         def on_retry(status: RetryStatus) -> None:
             retry_q.put_nowait(ev.ModelRetry(
@@ -1225,7 +1103,7 @@ class TurnRunner:
         wrapup_text = "" if aborted else "".join(text_parts).strip()
         if wrapup_text:
             self.final_text = wrapup_text
-            msg: dict[str, Any] = {"role": "assistant", "content": wrapup_text}
+            msg: dict[str, object] = {"role": "assistant", "content": wrapup_text}
             if thinking_parts:
                 msg["_thinking"] = "".join(thinking_parts)
             session.append(msg)
@@ -1233,8 +1111,8 @@ class TurnRunner:
             self.final_text = ""
             _close_with_note(session, WRAPUP_EMPTY_NOTE)
 
-    def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
-                      served: dict[str, Any], *,
+    def _model_stream(self, messages: list[dict[str, object]], schemas: list[dict[str, object]],
+                      served: dict[str, object], *,
                       on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
         pool, trace = self.agent.services.model_pool, self.session.trace
         role = "lead" if self.agent.scope.is_lead else "subagent"
@@ -1250,8 +1128,8 @@ class TurnRunner:
                                   tools=schemas, full_request=False, served=served)
         return stream
 
-    def _take(self, turn: ModelTurn, e: ev.Event, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
-              served: dict[str, Any]) -> ev.Notice | None:
+    def _take(self, turn: ModelTurn, e: ev.Event, messages: list[dict[str, object]], schemas: list[dict[str, object]],
+              served: dict[str, object]) -> ev.Notice | None:
         notice: ev.Notice | None = None
         if isinstance(e, ev.TextDelta):
             turn.text.append(e.text)
@@ -1309,17 +1187,17 @@ class TurnRunner:
 
     async def _discard_repetition(self, turn: ModelTurn, abort: ev.StreamDone) -> AsyncIterator[ev.Event]:
         await turn.executor.cancel()
-        warning = _repetition_warning(abort.alert)
+        warning = build_repetition_warning(abort.alert, REPETITION_ABORT)
         yield self.out(warning)
         self.agent.scope.usage.count("repetition_aborts")
-        self.final_text = _cut_repetition("".join(turn.text), warning.pattern if warning.channel == "text" else "")
+        self.final_text = cut_repetition("".join(turn.text), warning.pattern if warning.channel == "text" else "")
         note = (f"[penna] Output cut off: repeated {warning.channel} loop detected ({warning.reason}). "
                 "Any tool calls from this reply were discarded.")
-        msg: dict[str, Any] = {"role": "assistant", "content": f"{self.final_text}\n\n{note}" if self.final_text else note}
+        msg: dict[str, object] = {"role": "assistant", "content": f"{self.final_text}\n\n{note}" if self.final_text else note}
         thinking_runaway = warning.channel == "thinking" and warning.reason.startswith("runaway")
         if turn.thinking and not thinking_runaway:   # a runaway thought is dropped whole
-            msg["_thinking"] = _cut_repetition("".join(turn.thinking),
-                                               warning.pattern if warning.channel == "thinking" else "")
+            msg["_thinking"] = cut_repetition("".join(turn.thinking),
+                                              warning.pattern if warning.channel == "thinking" else "")
         self.session.append(msg)
         yield self._turn_end(turn, REPETITION_ABORT, 0)
         turn.cut = RepetitionCut(f"{REPETITION_ABORT}: {warning.channel} loop "
@@ -1408,12 +1286,13 @@ class TurnRunner:
         if isinstance(terminal, ev.TerminalError):
             _close_with_note(self.session, ERROR_NOTE)
         duration = time.perf_counter() - self.started
-        self.agent.scope.usage.request(self.usage_total, self.turns, terminal.stop_reason, duration_s=duration)
+        stop_reason = self.pause_reason or terminal.stop_reason
+        self.agent.scope.usage.request(self.usage_total, self.turns, stop_reason, duration_s=duration)
         trace = self.session.trace
         if trace is not None:
-            trace.obs.path_exit("query", "loop", status="ok" if terminal.stop_reason == "end_turn" else terminal.stop_reason,
+            trace.obs.path_exit("query", "loop", status="ok" if stop_reason == "end_turn" else stop_reason,
                                 duration_ms=round(duration * 1000, 3), agent=self.name, turns=self.turns)
-        return self.out(ev.Done(final_text=self.final_text, stop_reason=terminal.stop_reason, turns=self.turns,
+        return self.out(ev.Done(final_text=self.final_text, stop_reason=stop_reason, turns=self.turns,
                                 usage=self.usage_total, duration_s=duration, terminal=terminal))
 
     def interrupt(self) -> None:
@@ -1448,10 +1327,15 @@ class TurnRunner:
 
 async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None,
                 output_schema: OutputSchema | None = None,
-                attachments: Sequence[UserAttachment] = ()) -> AsyncIterator[ev.Event]:
+                attachments: Sequence[UserAttachment] = (),
+                loop_guard: LoopGuard | None = None,
+                pause_requested: Callable[[], str | None] | None = None) -> AsyncIterator[ev.Event]:
     """跑一次使用者請求，產生事件流。對話是 agent.scope.session；agent.config 在每個用到的地方才讀，
     所以執行中改設定（例如權限模式）下一次判定就看得到。每一輪的結果由 evaluate_termination 決定要不要結束。"""
-    run = TurnRunner(agent, prompt, can_use_tool, output_schema=output_schema, attachments=attachments)
+    run = TurnRunner(
+        agent, prompt, can_use_tool, output_schema=output_schema, attachments=attachments,
+        loop_guard=loop_guard, pause_requested=pause_requested,
+    )
     async for e in run.start():
         yield e
     if run.blocked is not None:
@@ -1468,6 +1352,9 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
                     yield e
                 if run.compaction_break_stop is not None:
                     decision = Stop(ev.TerminalError(message=run.compaction_break_stop))
+                    break
+                if run.steer_blocked_stop is not None:
+                    decision = Stop(run.steer_blocked_stop)
                     break
                 turn = run.begin_turn()
                 async for e in run.stream_model_turn(turn):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import lru_cache
+from typing import Literal
 
 from rich import box
 from rich.cells import cell_len
@@ -183,7 +185,7 @@ def usage_bar(console: Console, cur: int, window: int, width: int | None = None,
     return t
 
 
-def kv_table(rows: list[tuple[str, str | Text]], *, label_style: str = "dim") -> Table:
+def kv_table(rows: Sequence[tuple[str, str | Text]], *, label_style: str = "dim") -> Table:
     t = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
     t.add_column(no_wrap=True, style=label_style, min_width=max((cell_len(k) for k, _ in rows), default=0))
     t.add_column(overflow="fold")
@@ -192,8 +194,13 @@ def kv_table(rows: list[tuple[str, str | Text]], *, label_style: str = "dim") ->
     return t
 
 
-def data_table(columns: list[str], rows: list[list], *, align: str = "right",
-               wrap_columns: tuple[int, ...] = ()) -> Table:
+def data_table(
+    columns: Sequence[str],
+    rows: Sequence[Sequence[object]],
+    *,
+    align: Literal["default", "left", "center", "right", "full"] = "right",
+    wrap_columns: tuple[int, ...] = (),
+) -> Table:
     t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {current_theme().accent}", pad_edge=False,
               padding=(0, 1, 0, 0), expand=False)
     for i, c in enumerate(columns):
@@ -203,7 +210,7 @@ def data_table(columns: list[str], rows: list[list], *, align: str = "right",
     return t
 
 
-def section(console: Console, title: str, renderable, *, subtitle: str = "") -> Group:
+def section(console: Console, title: str, renderable: RenderableType, *, subtitle: str = "") -> Group:
     t = current_theme()
     items: list[RenderableType] = [
         Text(""),

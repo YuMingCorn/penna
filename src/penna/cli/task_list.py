@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -72,7 +71,7 @@ _STATUS_VISUALS: dict[str, _StatusVisual] = {
 }
 
 
-def all_tasks_completed(tasks: Sequence[Any] | None) -> bool:
+def all_tasks_completed(tasks: Sequence[object] | None) -> bool:
     """True when at least one non-cancelled task exists and every non-cancelled task is completed."""
     live = [t for t in (tasks or []) if getattr(t, "status", "") not in _SKIP]
     return bool(live) and all(getattr(t, "status", "") == _DONE for t in live)
@@ -139,7 +138,7 @@ def _overflow_line(remaining: int, width: int) -> Text:
     return _crop_line(Text(text, style="dim", no_wrap=True), width)
 
 
-def task_list_lines(tasks: Sequence[Any] | None, width: int, *, hide_completed: bool = False) -> list[Text]:
+def task_list_lines(tasks: Sequence[object] | None, width: int, *, hide_completed: bool = False) -> list[Text]:
     """沒有任務（或全數已完成／已取消）回傳 []，整個清單立即收合。
     顯示時先輸出 header（Tasks done/total），僅列出未完成任務（依進行中/需注意、待辦/阻塞排序，最多 5 項）；
     超過上限時於最後一行顯示「… 另有 N 項（/tasks 查看全部）」。"""

@@ -9,7 +9,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from penna.config.primitives import penna_home
 from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS
@@ -98,8 +98,8 @@ class PluginPack:
     has_mcp: bool = False
     hooks_approved: bool = False
     mcp_approved: bool = False
-    hooks_config: dict[str, Any] = field(default_factory=dict)
-    mcp_servers: dict[str, Any] = field(default_factory=dict)
+    hooks_config: dict[str, object] = field(default_factory=dict)
+    mcp_servers: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -160,14 +160,19 @@ def effective_user_home(home: Path | None = None) -> Path | None:
         return None
 
 
-def resolve_contained(pack_root: Path, candidate: Path) -> Path | None:
+def resolve_contained(
+    pack_root: Path,
+    candidate: Path,
+    *,
+    resolved_root: Path | None = None,
+) -> Path | None:
     """Resolve `candidate` strictly and verify it remains inside `pack_root`."""
     try:
-        resolved_root = pack_root.resolve(strict=True)
+        root = resolved_root if resolved_root is not None else pack_root.resolve(strict=True)
         resolved_candidate = candidate.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return None
-    if not resolved_candidate.is_relative_to(resolved_root):
+    if not resolved_candidate.is_relative_to(root):
         return None
     return resolved_candidate
 
@@ -256,6 +261,7 @@ def replace_pack_tree(src: Path, target: Path) -> None:
         return ignored
 
     retired_moved = False
+    completed = False
     try:
         shutil.copytree(src, staging, ignore=_ignore)
         if target.exists() or is_link(target):
@@ -270,15 +276,16 @@ def replace_pack_tree(src: Path, target: Path) -> None:
                 pass
         else:
             staging.rename(target)
-    except BaseException:
-        if retired_moved and (retired.exists() or is_link(retired)) and not (target.exists() or is_link(target)):
+        completed = True
+    finally:
+        if not completed:
+            if retired_moved and (retired.exists() or is_link(retired)) and not (target.exists() or is_link(target)):
+                try:
+                    retired.rename(target)
+                except OSError:
+                    pass
             try:
-                retired.rename(target)
+                if staging.exists() or is_link(staging):
+                    remove_path(staging)
             except OSError:
                 pass
-        try:
-            if staging.exists() or is_link(staging):
-                remove_path(staging)
-        except OSError:
-            pass
-        raise

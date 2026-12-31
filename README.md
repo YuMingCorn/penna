@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime. It degrades gracefully to a zero-project state when launched from a home or root directory, wires approved plugin hooks and MCP servers into sessions, and includes a FIFO Turn Queue, Background Jobs and Session Tasks panels and APIs, streaming GFM rendering, read-only tool group folding, a Trust Downgrade banner, >2 MB read-only file protection, `MemoryPanel` search/filter, slash commands, live skills hot-reload, and optional two-stage `PermissionClassifier` routing.
+`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime. It degrades gracefully to a zero-project state when launched from a home or root directory, wires approved plugin hooks and MCP servers into sessions, and includes a WAL-backed FIFO Turn Queue with mid-turn Steering and crash-recovery banner, versioned Session Artifacts with CSP-sandboxed preview, Rewind timeline, hub-and-spoke Background Subagents and Session Tasks panels and APIs, streaming GFM rendering, read-only tool group folding, a Trust Downgrade banner, >2 MB read-only file protection, `MemoryPanel` search/filter, slash commands, and live skills hot-reload.
 
 ### Headless pipes
 
@@ -99,10 +99,11 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | Area | Summary | Guide |
 |---|---|---|
-| Slash commands and tools | 46 slash commands, TUI streaming Markdown, shortcuts, `!cmd` escape, `/attach`, `/artifact`, deferred `LspQuery` with warm post-edit diagnostics, and `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
-| Lifecycle hooks & sandbox | 13 hook events, 4 handler types, `bwrap` `AF_UNIX` network bridge, Windows `mxc` backend, and domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
+| Slash commands and tools | 46 slash commands, TUI streaming Markdown, shortcuts, `!cmd` escape, `/attach`, `/artifact`, eager built-in tools (`LspQuery` with warm post-edit diagnostics, `WebSearch`), and MCP-only `ToolSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
+| Lifecycle hooks & sandbox | 13 hook events, 4 handler types, fail-closed Shell AST policy, `bwrap` `AF_UNIX` network bridge, Windows `mxc` backend, and domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
 | Skills & plugin packs | Ranked skill discovery, `SKILL.md` frontmatter, marketplaces, trust-gated hooks and MCP. | [Skills and plugins](docs/guides/skills-and-plugins.md) |
-| Memory, subagents & worktrees | Repo-scoped memory with SHA-256 manifest, named agents, task DAG, Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
+| Memory, inbox & subagents | Repo-scoped memory with SHA-256 manifest and Memory WAL, Event-Sourced Session Inbox with Steering, hub-and-spoke subagents (`idle` cold wake, `send`/`ask_lead`, Join Barriers), task DAG, and Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
+| KV-cache & scheduling | Frozen system prefix, `EndpointScheduler` (`P0`-`P3` prefix-affinity & turn leases), and Cache-Safe Fork compaction for single-slot local servers. | [Architecture](docs/ARCHITECTURE.md) |
 | Editor ACP server | JSON-RPC 2.0 `stdio` server, permission option mapping, client config. | [Editor ACP](docs/guides/editor-acp.md) |
 
 ## Commands and flags
@@ -137,6 +138,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|update\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias `plugins`; `update` alias `upgrade`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, diagnose cache misses, diff, replay, and export recorded traces. |
+| `penna gc [--dry-run] [--older-than <days>] [--yes]` | Preview or prune expired session bundles and stale temporary artifacts. |
 | `penna update [--check] [--version <tag>] [--force] [--yes]` | Self-update standalone or source installations from GitHub Releases with SHA-256 verification (alias `upgrade`). |
 | `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |
 | `penna acp` | Run the Agent Client Protocol `stdio` server. |
@@ -227,10 +229,10 @@ src/penna/
 ├── __init__.py          Public Python SDK exports (Agent, Event, PermissionResult, query)
 ├── cli/                 CLI flags, slash commands, fullscreen TUI, Rich renderer, ACP server
 ├── config/              Layered settings schema, permission rules, and tunable defaults
-├── context/             Session WAL, prompt assembly, anchored incremental compaction, memory, skills, plugins
-├── model/               OpenAI, Anthropic, Gemini, and Codex clients, ModelPool, two-stage classifier, structured outputs
-├── permission/          Six-mode rule engine, Bash lexical policy, trust gate, git checkpoints
-├── runtime/             Agent container, turn loop, streaming executor, LoopGuard, subagents
+├── context/             Session WAL, Event-Sourced Session Inbox, prompt assembly, Cache-Safe Fork compaction, memory WAL, skills, plugins
+├── model/               OpenAI, Anthropic, Gemini, and Codex clients, ModelPool, EndpointScheduler, dialect negotiation, structured outputs
+├── permission/          Six-mode deterministic rule engine, fail-closed Shell AST policy, trust gate, git checkpoints
+├── runtime/             Agent container, turn loop, streaming executor, LoopGuard, hub-and-spoke subagents
 ├── sandbox/             OS sandboxing (mxc, Job Object, bwrap with AF_UNIX proxy, seatbelt, Docker, WSL) and proxy
 ├── task/                Task DAG store, background runner, git worktree isolation
 ├── tools/               Files, notebooks, documents, Bash, Monitor, WebFetch, WebSearch, Browser, AST, live LSP, MCP, SSH remote
@@ -253,7 +255,7 @@ install.sh               Linux and macOS shell binary installer
 | Guide | Contents |
 |---|---|
 | [Quick start](docs/quick-start.md) | Installation, model setup, permission modes, and tracing. |
-| [Commands and tools](docs/guides/commands-and-tools.md) | All 45 slash commands, TUI shortcuts, and built-in, deferred, and optional tools. |
+| [Commands and tools](docs/guides/commands-and-tools.md) | All 46 slash commands, TUI shortcuts, and eager built-in, MCP deferred, and optional tools. |
 | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) | 13 lifecycle hook events, handler types, OS sandboxing backends, and allowlist proxy. |
 | [Skills and plugins](docs/guides/skills-and-plugins.md) | Ranked skill sources, `SKILL.md` frontmatter, plugin packs, marketplaces, and trust gates. |
 | [Memory and subagents](docs/guides/memory-and-subagents.md) | Scoped memory store, extraction, named agents, task DAG, worktrees, and `/jobs`. |

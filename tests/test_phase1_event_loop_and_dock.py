@@ -31,9 +31,11 @@ from penna.context.session import Session
 from penna.model.pool import ModelPool
 from penna.runtime.subagent.registry import (
     DONE,
+    IDLE,
     MAIN,
     QUEUED,
     RUNNING,
+    STOPPED,
     AgentRegistry,
     AgentRow,
 )
@@ -407,19 +409,42 @@ async def test_subagent_finished_at_stamped_after_worktree_finalization(tmp_path
 
     deadline = asyncio.get_running_loop().time() + 10.0
     while parent.services.background_tasks.live_count() > 0:
-        for r in parent.services.agent_registry.snapshot():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("Timed out waiting for worktree subagent to reach idle")
+        await asyncio.sleep(0.02)
+
+    # Under ADR 0015, a clean background subagent enters IDLE and retains its worktree until explicit stop.
+    snap_idle = {r.name: r for r in parent.services.agent_registry.snapshot(pause_eviction=True)}
+    assert snap_idle["sub1"].status == IDLE
+    assert snap_idle["sub1"].finished_at is None
+    assert len(finalize_done_mono) == 0
+
+    stop_ctx = ToolContext(
+        workdir=repo,
+        agent_name="lead",
+        jobs=parent.services.jobs,
+        emit=events_out.append,
+        agent=parent,
+        session=parent.scope.session,
+        child_env=parent.services.child_env,
+        tool_call_id="call_wt_stop",
+        tool_name="Agent",
+    )
+    stop_task = asyncio.create_task(tool.run({"action": "stop", "task_id": "sub1"}, stop_ctx))
+    while not stop_task.done():
+        for r in parent.services.agent_registry.snapshot(pause_eviction=True):
             if r.name == "sub1" and r.status == RUNNING and "清理工作樹" in r.activity:
                 seen_cleaning_activity = True
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("Timed out waiting for worktree subagent")
         await asyncio.sleep(0.02)
+    stop_out = await stop_task
+    assert not stop_out.is_error
 
     await parent.services.aclose()
     assert len(finalize_done_mono) == 1
     assert seen_cleaning_activity is True
 
     snap = {r.name: r for r in parent.services.agent_registry.snapshot(pause_eviction=True)}
-    assert snap["sub1"].status == DONE
+    assert snap["sub1"].status == STOPPED
     assert snap["sub1"].finished_at is not None
     assert snap["sub1"].finished_at >= finalize_done_mono[0] - 1e-6
 

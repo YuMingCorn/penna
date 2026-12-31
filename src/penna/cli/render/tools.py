@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 from rich.console import Console
 from rich.text import Text
@@ -59,7 +59,7 @@ _MODEL_QUANT_SUFFIX_RX = re.compile(
 class _FormatArgsFn(Protocol):
     def __call__(
         self,
-        args: dict[str, Any],
+        args: Mapping[str, object],
         workdir: Path | None,
         /,
         *,
@@ -71,7 +71,7 @@ class _FormatArgsFn(Protocol):
 @dataclass(frozen=True)
 class ToolRenderSpec:
     style: tuple[str, str] | None = None
-    extract_meta: Callable[[dict[str, Any]], ToolMeta | None] | None = None
+    extract_meta: Callable[[Mapping[str, object]], ToolMeta | None] | None = None
     format_args: _FormatArgsFn | None = None
     summarize: Callable[[str, ToolMeta | None], str | None] | None = None
     preview_approval: Callable[[Console, ev.PermissionRequest, Path | None], bool] | None = None
@@ -101,7 +101,7 @@ def diff_line_style(line: str) -> str:
     return "cyan dim" if line.startswith("@@") else "dim"
 
 
-def fmt_args(args: dict) -> str:
+def fmt_args(args: Mapping[str, object]) -> str:
     if not args:
         return ""
     if len(args) == 1:
@@ -221,7 +221,7 @@ def short_model_label(model: str) -> str:
     return s
 
 
-def _extract_grep_meta(args: dict[str, Any]) -> ToolMeta:
+def _extract_grep_meta(args: Mapping[str, object]) -> ToolMeta:
     raw_mode = args.get("output_mode")
     if isinstance(raw_mode, str) and raw_mode.strip():
         mode = raw_mode.strip()
@@ -233,7 +233,7 @@ def _extract_grep_meta(args: dict[str, Any]) -> ToolMeta:
 
 
 def _fmt_ask_user_args(
-    args: dict[str, Any],
+    args: Mapping[str, object],
     _workdir: Path | None,
     *,
     is_remote: bool = False,
@@ -243,7 +243,7 @@ def _fmt_ask_user_args(
 
 
 def _fmt_glob_args(
-    args: dict[str, Any],
+    args: Mapping[str, object],
     workdir: Path | None,
     *,
     is_remote: bool = False,
@@ -258,7 +258,7 @@ def _fmt_glob_args(
 
 
 def _fmt_grep_args(
-    args: dict[str, Any],
+    args: Mapping[str, object],
     workdir: Path | None,
     *,
     is_remote: bool = False,
@@ -279,7 +279,7 @@ def _fmt_grep_args(
 
 
 def _fmt_read_args(
-    args: dict[str, Any],
+    args: Mapping[str, object],
     workdir: Path | None,
     *,
     is_remote: bool = False,
@@ -303,7 +303,7 @@ def _fmt_read_args(
 
 
 def _fmt_file_path_args(
-    args: dict[str, Any],
+    args: Mapping[str, object],
     workdir: Path | None,
     *,
     is_remote: bool = False,
@@ -729,7 +729,7 @@ def tool_head(console: Console, name: str, agent: str, summary: str, dot_style: 
     return t
 
 
-def extract_tool_meta(name: str, args: dict[str, Any]) -> ToolMeta | None:
+def extract_tool_meta(name: str, args: Mapping[str, object]) -> ToolMeta | None:
     if "_raw" in args:
         return None
     spec = TOOL_RENDER_SPECS.get(name)
@@ -740,7 +740,7 @@ def extract_tool_meta(name: str, args: dict[str, Any]) -> ToolMeta | None:
 
 def fmt_tool_args(
     name: str,
-    args: dict[str, Any],
+    args: Mapping[str, object],
     *,
     workdir: Path | None = None,
     is_remote: bool = False,

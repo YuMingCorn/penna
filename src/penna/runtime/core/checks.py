@@ -5,11 +5,10 @@ from __future__ import annotations
 import fnmatch
 import math
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import ChildEnv
@@ -30,7 +29,7 @@ class EditCheck:
         return fnmatch.fnmatch(rel, self.glob) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], self.glob)
 
 
-def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[str]]:
+def parse_checks(entries: Sequence[tuple[str, object]]) -> tuple[list[EditCheck], list[str]]:
     """entries：[(來源路徑, settings 的 postEditChecks 值)]；回傳 (檢查清單, 錯誤訊息)。"""
     checks: list[EditCheck] = []
     errors: list[str] = []
@@ -43,7 +42,7 @@ def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[
                 if not isinstance(item, dict) or not str(item.get("command") or "").strip():
                     raise ValueError("每一項需要 command")
                 raw_timeout = item.get("timeout", float_constant("POST_EDIT_CHECK_TIMEOUT_S"))
-                if isinstance(raw_timeout, bool):
+                if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float, str)):
                     raise ValueError("timeout 必須是數字")
                 timeout = float(raw_timeout)
                 if not math.isfinite(timeout) or timeout <= 0:
@@ -86,11 +85,12 @@ def edit_check_timeout(checks: list[EditCheck]) -> int:
 
 
 def edit_check_hook(checks: list[EditCheck], workdir: Path,
-                    child_env: ChildEnv) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+                    child_env: ChildEnv) -> Callable[[dict[str, object]], Awaitable[str | None]]:
     root = Path(workdir).resolve()
 
-    async def post_edit_checks(payload: dict[str, Any]) -> str | None:
-        raw = str((payload.get("tool_input") or {}).get("file_path") or "")
+    async def post_edit_checks(payload: dict[str, object]) -> str | None:
+        tool_input = payload.get("tool_input")
+        raw = str(tool_input.get("file_path") or "") if isinstance(tool_input, Mapping) else ""
         if not raw:
             return None
         path = Path(raw) if Path(raw).is_absolute() else root / raw

@@ -428,7 +428,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   <FileCode2 size={24} />
                   <div className="empty-pane-title">選擇檔案以檢視或編輯</div>
                   <div className="empty-pane-sub">
-                    支援直接修改儲存（Ctrl+S）、圖片預覽以及 HTML / SVG 沙盒預覽。
+                    支援直接修改儲存（Ctrl+S）、圖片預覽以及 HTML / SVG <span className="nowrap-phrase">沙盒預覽</span>。
                   </div>
                 </div>
               ) : fileData.imagePreviewable || isRasterImagePath(selectedPath) ? (

@@ -7,7 +7,7 @@ import os
 import posixpath
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from penna.task.store import Task, TaskError, TaskStore, is_valid_task_id
@@ -145,7 +145,12 @@ async def _mgr_remove_path(mgr: WorktreeBackend, path: str, branch: str = "", *,
     return await mgr.remove_path(path, branch, force=force)
 
 
-def merge_tool(mgr: WorktreeBackend, store: TaskStore | None = None) -> Tool:
+def merge_tool(
+    mgr: WorktreeBackend,
+    store: TaskStore | None = None,
+    *,
+    on_worktree_merged: Callable[[str], None] | None = None,
+) -> Tool:
     async def merge_and_cleanup(
         wid: str,
         tctx: ToolContext,
@@ -186,6 +191,8 @@ def merge_tool(mgr: WorktreeBackend, store: TaskStore | None = None) -> Tool:
                     removed = f"\n已刪除 worktree {wt.path}（分支 {wt.branch} 保留）。"
             except WorktreeError as e:
                 removed = f"\n沒有刪除 worktree：{e}"
+        if on_worktree_merged is not None:
+            on_worktree_merged(wid)
         return ToolOutput(res.message + removed)
 
     async def run(args: Mapping[str, object], tctx: ToolContext) -> ToolOutput:

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from penna.tools.files import ignored_dirs, walk_files
 
 if TYPE_CHECKING:
-    from prompt_toolkit.completion import Completer
+    from prompt_toolkit.completion import CompleteEvent, Completer, Completion
+    from prompt_toolkit.document import Document
 
 AT_PATH_MAX_ENTRIES = 200
 AT_SCAN_MAX_FILES = 20_000      # 遞迴找檔案最多看這麼多個，大型專案也不會卡住輸入
@@ -216,7 +217,11 @@ def make_completer(commands: SlashCommands, workdir: Path,
         return bool(is_remote()) if callable(is_remote) else bool(is_remote)
 
     class ReplCompleter(Completer):
-        async def get_completions_async(self, document, complete_event):
+        async def get_completions_async(
+            self,
+            document: Document,
+            complete_event: CompleteEvent,
+        ) -> AsyncGenerator[Completion, None]:
             """要重新掃描專案的 @ 或 /attach 查詢才放到背景執行緒（大型專案第一次掃描不卡住打字）；
             其餘照常同步算完：背景執行時補全狀態會先空著，↑ 這類按鍵會被那個空狀態攔走。"""
             text = document.text_before_cursor
@@ -231,7 +236,11 @@ def make_completer(commands: SlashCommands, workdir: Path,
             for c in self.get_completions(document, complete_event):
                 yield c
 
-        def get_completions(self, document, complete_event):
+        def get_completions(
+            self,
+            document: Document,
+            complete_event: CompleteEvent,
+        ) -> Iterator[Completion]:
             text = document.text_before_cursor
             word = last_word(text)
             if word.startswith("@"):

@@ -7,6 +7,7 @@ import {
   PanelLeft,
   Plus,
   Search,
+  Settings2,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -125,6 +126,8 @@ export const App: React.FC = () => {
     handleRemoveQueuedTurn,
     handleClearQueue,
     handleStop,
+    handleDismissRecovery,
+    handleRestoreRecoveredInbox,
     handleDecideApproval,
     handleAnswerQuestion,
     handleArtifactChanged,
@@ -216,6 +219,11 @@ export const App: React.FC = () => {
   );
   const handleClearQueueVoid = useCallback(() => void handleClearQueue(), [handleClearQueue]);
   const handleStopVoid = useCallback(() => void handleStop(), [handleStop]);
+  const handleDismissRecoveryVoid = useCallback(() => void handleDismissRecovery(), [handleDismissRecovery]);
+  const handleRestoreRecoveredInboxVoid = useCallback(
+    () => void handleRestoreRecoveredInbox(),
+    [handleRestoreRecoveredInbox]
+  );
   const handleChangeModeVoid = useCallback(
     (mode: PermissionMode) => void handleChangeMode(mode),
     [handleChangeMode]
@@ -366,6 +374,32 @@ export const App: React.FC = () => {
               </span>
             </button>
           )}
+          <span className="mobile-header-status">
+            <button
+              type="button"
+              className="mobile-ws-indicator"
+              onClick={() => setPaletteOpen(true)}
+              title={`連線狀態：${
+                wsStatus === "connected"
+                  ? "已連線"
+                  : wsStatus === "reconnecting"
+                    ? "重新連線中…"
+                    : "連線中…"
+              }`}
+              aria-label={`WebSocket 連線狀態：${wsStatus}`}
+            >
+              <span className={`ws-dot ${wsStatus}`} />
+            </button>
+            <button
+              type="button"
+              className={`header-icon-btn${activeTab === "models" ? " active" : ""}`}
+              onClick={() => setActiveTab(activeTab === "models" ? "chat" : "models")}
+              title="設定與模型 (Alt+5)"
+              aria-label="設定與模型"
+            >
+              <Settings2 size={15} />
+            </button>
+          </span>
           <button
             type="button"
             className={`header-icon-btn${activeTab === "files" ? " active" : ""}`}
@@ -441,6 +475,8 @@ export const App: React.FC = () => {
               onSend={handleSendVoid}
               onRemoveQueuedTurn={handleRemoveQueuedTurnVoid}
               onClearQueue={handleClearQueueVoid}
+              onRestoreRecovery={handleRestoreRecoveredInboxVoid}
+              onDismissRecovery={handleDismissRecoveryVoid}
               onStop={handleStopVoid}
               onAddFiles={handleAddFiles}
               onAddWorkspaceFile={handleAddWorkspaceFileInline}

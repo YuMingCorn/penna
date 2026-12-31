@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 from urllib.parse import urlparse
 
 from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS
@@ -23,7 +23,7 @@ class ElicitationRequest:
 
     mode: ElicitationMode
     message: str
-    requested_schema: dict[str, Any] | None = None
+    requested_schema: dict[str, object] | None = None
     url: str | None = None
     elicitation_id: str | None = None
 
@@ -37,7 +37,7 @@ class ElicitationResult:
     """
 
     action: ElicitationAction
-    content: dict[str, Any] | None = None
+    content: dict[str, object] | None = None
 
     def __repr__(self) -> str:
         if self.content is None:
@@ -45,8 +45,8 @@ class ElicitationResult:
         keys = ", ".join(sorted(self.content))
         return f"ElicitationResult(action={self.action!r}, content={{keys: [{keys}]}})"
 
-    def to_rpc_result(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {"action": self.action}
+    def to_rpc_result(self) -> dict[str, object]:
+        payload: dict[str, object] = {"action": self.action}
         if self.action == "accept" and self.content is not None:
             payload["content"] = self.content
         return payload
@@ -68,8 +68,15 @@ def _validate_elicitation_url(raw: object) -> str:
     return url
 
 
-def parse_elicitation_request(params: dict[str, Any]) -> ElicitationRequest:
-    if not isinstance(params, dict):
+def _required_fields(schema: Mapping[str, object]) -> set[str]:
+    raw_req = schema.get("required")
+    if not isinstance(raw_req, (list, tuple, set, frozenset)):
+        return set()
+    return {str(item) for item in raw_req}
+
+
+def parse_elicitation_request(params: Mapping[str, object]) -> ElicitationRequest:
+    if not isinstance(params, Mapping):
         raise ValueError("elicitation/create params must be an object")
     raw_mode = params.get("mode", "form")
     if raw_mode not in ("form", "url"):
@@ -90,9 +97,9 @@ def parse_elicitation_request(params: dict[str, Any]) -> ElicitationRequest:
 
     raw_schema = params.get("requestedSchema")
     if raw_schema is None:
-        schema: dict[str, Any] = {"type": "object", "properties": {}}
-    elif isinstance(raw_schema, dict) and raw_schema.get("type", "object") == "object":
-        schema = raw_schema
+        schema: dict[str, object] = {"type": "object", "properties": {}}
+    elif isinstance(raw_schema, Mapping) and raw_schema.get("type", "object") == "object":
+        schema = {str(k): v for k, v in raw_schema.items()}
     else:
         raise ValueError("elicitation form mode requires requestedSchema of type 'object'")
     return ElicitationRequest(
@@ -117,7 +124,7 @@ def _unique_header(name: str, used: set[str]) -> str:
     raise ValueError(f"cannot generate unique header for elicitation field {name!r}")
 
 
-def _field_options(prop: dict[str, Any]) -> list[ev.QuestionOption]:
+def _field_options(prop: Mapping[str, object]) -> list[ev.QuestionOption]:
     if prop.get("type") == "boolean":
         return [ev.QuestionOption(label="Yes"), ev.QuestionOption(label="No")]
     enum_vals = prop.get("enum")
@@ -128,7 +135,7 @@ def _field_options(prop: dict[str, Any]) -> list[ev.QuestionOption]:
     return []
 
 
-def _field_prompt(server_message: str, name: str, prop: dict[str, Any], *, is_required: bool) -> str:
+def _field_prompt(server_message: str, name: str, prop: Mapping[str, object], *, is_required: bool) -> str:
     label = str(prop.get("title") or name).strip()
     desc = str(prop.get("description") or "").strip()
     ptype = str(prop.get("type") or "string")
@@ -175,19 +182,20 @@ def build_elicitation_questions(req: ElicitationRequest) -> tuple[list[ev.Questi
         )
         return [q], []
 
-    required = set(schema.get("required") or [])
+    required = _required_fields(schema)
     used_headers: set[str] = set()
     questions: list[ev.Question] = []
     field_names: list[str] = []
     for name, raw_prop in props.items():
-        prop = raw_prop if isinstance(raw_prop, dict) else {}
-        header = _unique_header(str(name), used_headers)
+        prop: dict[str, object] = {str(k): v for k, v in raw_prop.items()} if isinstance(raw_prop, Mapping) else {}
+        field_key = str(name)
+        header = _unique_header(field_key, used_headers)
         questions.append(ev.Question(
             header=header,
-            question=_field_prompt(req.message, str(name), prop, is_required=name in required),
+            question=_field_prompt(req.message, field_key, prop, is_required=field_key in required),
             options=_field_options(prop),
         ))
-        field_names.append(str(name))
+        field_names.append(field_key)
     return questions, field_names
 
 
@@ -201,7 +209,7 @@ def _raw_answer_value(answer: ev.QuestionAnswer | None) -> str | None:
     return None
 
 
-def _coerce_enum(raw: str, prop: dict[str, Any]) -> object:
+def _coerce_enum(raw: str, prop: Mapping[str, object]) -> object:
     enum_vals = prop.get("enum")
     if not isinstance(enum_vals, list):
         return raw
@@ -216,7 +224,7 @@ def _coerce_enum(raw: str, prop: dict[str, Any]) -> object:
     raise ValueError(f"value must be one of {enum_vals!r}")
 
 
-def _coerce_field_value(raw: str, prop: dict[str, Any]) -> object:
+def _coerce_field_value(raw: str, prop: Mapping[str, object]) -> object:
     ptype = prop.get("type", "string")
     if ptype == "boolean":
         low = raw.lower()
@@ -257,9 +265,9 @@ def _answers_to_form_result(
 
     schema = req.requested_schema or {}
     raw_props = schema.get("properties")
-    props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
-    required = set(schema.get("required") or [])
-    content: dict[str, Any] = {}
+    props: dict[str, object] = {str(k): v for k, v in raw_props.items()} if isinstance(raw_props, Mapping) else {}
+    required = _required_fields(schema)
+    content: dict[str, object] = {}
     any_provided = False
     missing_required = False
 
@@ -272,7 +280,7 @@ def _answers_to_form_result(
             continue
         any_provided = True
         raw_prop = props.get(field_name)
-        prop: dict[str, Any] = raw_prop if isinstance(raw_prop, dict) else {}
+        prop: dict[str, object] = {str(k): v for k, v in raw_prop.items()} if isinstance(raw_prop, Mapping) else {}
         try:
             content[field_name] = _coerce_field_value(raw, prop)
         except ValueError:
@@ -314,12 +322,12 @@ def make_ask_user_elicitation_handler(
 
 
 async def handle_elicitation_create(
-    params: dict[str, Any],
+    params: Mapping[str, object],
     *,
     handler: ElicitationHandler | None = None,
     ask_user: AskUserCallback | None = None,
     tool_call_id: str = "mcp-elicitation",
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Validate and execute an MCP `elicitation/create` request."""
     req = parse_elicitation_request(params)
     active = handler

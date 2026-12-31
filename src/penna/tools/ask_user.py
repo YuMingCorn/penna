@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 from penna.config.defaults import float_constant
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
@@ -32,7 +31,7 @@ def _lenient_bool(value: object) -> object:
     return value
 
 
-def _parse_options(item: dict[str, Any], where: str) -> list[ev.QuestionOption] | str:
+def _parse_options(item: Mapping[str, object], where: str) -> list[ev.QuestionOption] | str:
     raw = item.get("options")
     if raw is None:
         return []
@@ -138,7 +137,7 @@ def result_summary(output: "str | ToolOutput") -> str | None:
         return None
 
 
-async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+async def _run(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
     questions = parse_questions(args)
     if isinstance(questions, str):
         return ToolOutput(f"Error: {questions}", True)

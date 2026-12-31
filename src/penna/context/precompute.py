@@ -19,12 +19,13 @@ import enum
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 from penna.config.defaults import int_constant
 from penna.context.compact import (
@@ -52,15 +53,18 @@ from penna.context.compact_incremental import (
     incremental_summary_instruction,
     split_anchored_summary,
 )
+from penna.utils.async_ops import accepts_kwarg
 from penna.utils.attachments import extract_text_from_content
+from penna.utils.events import Event
 from penna.utils.redact import redact
+from penna.utils.temp_files import sibling_temp
 
 
 class SummaryModel(Protocol):
     """What the summary requests need from a model client (the same shape as penna.model.client.ModelClient)."""
     name: str
 
-    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]: ...
+    def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]]) -> AsyncIterator[Event]: ...
 
 
 UsageFn = Callable[[int, int, int], None]
@@ -193,9 +197,6 @@ _MOVES: dict[SidecarState, frozenset[SidecarState]] = {
 }
 
 
-from penna.utils.async_ops import accepts_kwarg
-
-
 @dataclass(eq=False)
 class Sidecar:
     """One background attempt to write a Summary of the conversation as it stood at its Snapshot."""
@@ -211,7 +212,7 @@ class Sidecar:
     reason: str = ""           # why it was discarded
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     announced: SidecarState | None = None   # the last state the lead reported to the UI
-    on_change: Callable[..., Any] | None = field(default=None, repr=False)
+    on_change: Callable[..., object] | None = field(default=None, repr=False)
     model: str = ""
     activity_id: str = ""
     prefix_epoch: int | None = None
@@ -234,7 +235,7 @@ class Sidecar:
                     self.on_change(self, defer_disk=True)
                 else:
                     self.on_change(self)
-            except Exception:   # a logging callback must not undo a state move or escape a background task
+            except Exception:  # noqa: BLE001 - isolate on_change callback errors from sidecar state transitions
                 logging.getLogger(__name__).exception("sidecar on_change failed")
         return True
 
@@ -256,7 +257,7 @@ class Sidecar:
         return (self.state is SidecarState.READY and self.prefix_hash == prefix_hash
                 and self.system_hash == system_hash)
 
-    def is_stale_for(self, messages: Sequence[dict[str, Any]], *, prefix_epoch: int | None = None) -> bool:
+    def is_stale_for(self, messages: Sequence[Mapping[str, object]], *, prefix_epoch: int | None = None) -> bool:
         """True once the covered prefix has shrunk or diverged so this Sidecar can never be swapped in."""
         if len(messages) < self.snapshot:
             return True
@@ -267,28 +268,30 @@ class Sidecar:
             if prefix_epoch is not None:
                 self.prefix_epoch = prefix_epoch
             return False
-        if prefix_hash(list(messages), self.snapshot) != self.prefix_hash:
+        if prefix_hash(messages, self.snapshot) != self.prefix_hash:
             return True
         if prefix_epoch is not None:
             self.prefix_epoch = prefix_epoch
         self.prefix_refs = tuple(messages[:self.snapshot])
         return False
 
-    def start(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
+    def start(self, work: Callable[[], Coroutine[object, object, str]]) -> None:
         """Run work() in the background; the task moves the state when it ends. The coroutine is made inside the task,
         so a Sidecar that is discarded before its first step leaves no coroutine that was never awaited."""
+        if self.task is not None or self.state is not SidecarState.PENDING:
+            return
         self.task = asyncio.ensure_future(self._run(work))
         self.task.add_done_callback(self._ended)
 
-    async def _run(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
+    async def _run(self, work: Callable[[], Coroutine[object, object, str]]) -> None:
         try:
             text = await work()
-        except Exception as exc:   # nothing may escape a background task unretrieved
+        except Exception as exc:  # noqa: BLE001 - record background task failure on sidecar instead of unhandled task exception
             self.fail(f"{type(exc).__name__}: {exc}")
         else:
             self.ready(text)
 
-    def _ended(self, task: "asyncio.Task[None]") -> None:
+    def _ended(self, task: asyncio.Task[None]) -> None:
         if task.cancelled():
             self.discard("cancelled")   # no-op when a discard already moved the state
 
@@ -299,11 +302,20 @@ def write_sidecar_json(trace_root: Path | str, sidecar: Sidecar) -> Path | None:
         folder = Path(trace_root) / "sidecar"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"sidecar-{int(sidecar.started_at * 1000)}.json"
-        path.write_text(json.dumps({
+        payload = json.dumps({
             "state": sidecar.state.value, "snapshot": sidecar.snapshot, "prefix_hash": sidecar.prefix_hash,
             "system_hash": sidecar.system_hash, "started_at": sidecar.started_at, "finished_at": sidecar.finished_at,
             "error": redact(sidecar.error), "reason": sidecar.reason, "summary": redact(sidecar.summary),
-        }, ensure_ascii=False, indent=2), encoding="utf-8", errors="replace")
+        }, ensure_ascii=False, indent=2).encode("utf-8", errors="replace")
+        tmp = sibling_temp(folder, ".tmp")
+        replaced = False
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, path)
+            replaced = True
+        finally:
+            if not replaced:
+                tmp.unlink(missing_ok=True)
         return path
     except OSError:
         return None
@@ -311,7 +323,7 @@ def write_sidecar_json(trace_root: Path | str, sidecar: Sidecar) -> Path | None:
 
 # ---- Snapshot and hashes ---------------------------------------------------------------------------------------------
 
-def snapshot_boundary(messages: list[dict[str, Any]]) -> int:
+def snapshot_boundary(messages: Sequence[Mapping[str, object]]) -> int:
     """How many leading messages the Summary covers. The newest round stays out of it and becomes the Kept Tail:
     - the last assistant message with tool calls, with its results the model has not read yet;
     - a pending request (the user messages after the last assistant answer).
@@ -325,13 +337,13 @@ def snapshot_boundary(messages: list[dict[str, Any]]) -> int:
     return boundary if boundary >= MIN_SNAPSHOT_MESSAGES else 0
 
 
-def _first_unanswered_round(messages: list[dict[str, Any]]) -> int:
+def _first_unanswered_round(messages: Sequence[Mapping[str, object]]) -> int:
     """Index of the first assistant message in `messages` whose tool calls have no result inside `messages`
     (len(messages) when every call is answered)."""
     open_at: dict[str, list[int]] = {}
     for i, m in enumerate(messages):
         if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
+            for tc in tool_call_list(m.get("tool_calls")):
                 open_at.setdefault(str(tc.get("id") or ""), []).append(i)
         elif m.get("role") == "tool":
             key = str(m.get("tool_call_id") or "")
@@ -343,7 +355,7 @@ def _first_unanswered_round(messages: list[dict[str, Any]]) -> int:
     return min((rounds[0] for rounds in open_at.values()), default=len(messages))
 
 
-def prefix_hash(messages: list[dict[str, Any]], end: int) -> str:
+def prefix_hash(messages: Sequence[Mapping[str, object]], end: int) -> str:
     """Hash of the model's view of messages[:end] (private keys, which start with "_", are not part of it)."""
     view = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages[:end]]
     blob = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
@@ -360,14 +372,14 @@ def prefix_span_key(messages: Sequence[Mapping[str, object]], system_hash: str) 
     Stays constant as new turns append to the conversation so consecutive Sidecar failures
     accumulate and trip the cooldown, and changes automatically after compaction, swap, or rewind.
     """
-    anchor = prefix_hash([dict(m) for m in messages[:1]], 1) if messages else ""
+    anchor = prefix_hash(messages[:1], 1) if messages else ""
     return text_hash(f"{system_hash}:{anchor}")
 
 
 # ---- the shard requests ----------------------------------------------------------------------------------------------
 
-def shard_request(main_messages: list[dict[str, Any]], snapshot: int, instruction: str, *,
-                  explicit_cache: bool = False) -> list[dict[str, Any]]:
+def shard_request(main_messages: Sequence[Mapping[str, object]], snapshot: int, instruction: str, *,
+                  explicit_cache: bool = False) -> list[dict[str, object]]:
     """The main request (system message first) cut at the Snapshot, plus one instruction at the end.
 
     Every shard request starts with the same bytes; only the last instruction differs. Without explicit cache
@@ -384,13 +396,21 @@ def shard_request(main_messages: list[dict[str, Any]], snapshot: int, instructio
 
 # ---- section parsing and assembly ------------------------------------------------------------------------------------
 
+_SECTION_RX: dict[int, re.Pattern[str]] = {
+    n: re.compile(rf"^##[ \t]*{n}\.[ \t]+\S", re.M) for n in range(1, 10)
+}
+
+
 def split_sections(text: str, wanted: tuple[int, ...]) -> dict[int, str] | None:
     """Cut a shard's reply at its `## N. Title` headings. Every wanted heading must appear, in order; otherwise None
     (the shard is treated like an empty reply: it gets one retry, then the Sidecar fails)."""
     at: list[int] = []
     cursor = 0
     for n in wanted:
-        hit = re.compile(rf"^##[ \t]*{n}\.[ \t]+\S", re.M).search(text, cursor)
+        rx = _SECTION_RX.get(n)
+        if rx is None:
+            rx = re.compile(rf"^##[ \t]*{n}\.[ \t]+\S", re.M)
+        hit = rx.search(text, cursor)
         if hit is None:
             return None
         at.append(hit.start())
@@ -427,10 +447,10 @@ _ALL_USER_MESSAGES_RX = re.compile(rf"<{ALL_USER_MESSAGES_TAG}>\n?(.*?)\n?</{ALL
 _USER_MESSAGE_RX = re.compile(rf"<{USER_MESSAGE_TAG}>\n?(.*?)\n?</{USER_MESSAGE_TAG}>", re.S)
 
 
-def parse_user_messages(messages: list[dict[str, Any]]) -> str | None:
+def parse_user_messages(messages: Sequence[Mapping[str, object]]) -> str | None:
     """Section 6 of the Recovery Header the conversation starts with, word for word; None when it does not start
     with one that carries section 6 (a conversation never compacted, or compacted by the synchronous strategy)."""
-    first = messages[0] if messages else {}
+    first: Mapping[str, object] = messages[0] if messages else {}
     if first.get("role") != "user":
         return None
     content = extract_text_from_content(first.get("content"))
@@ -496,7 +516,7 @@ _NEXT_SECTION_RX = re.compile(r"^##[ \t]*\d+\.[ \t]+\S", re.M)
 _AFTER_SIX_RX = re.compile(r"^##[ \t]*[789]\.[ \t]+\S", re.M)
 
 
-def _typed_text(message: dict[str, Any]) -> str:
+def _typed_text(message: Mapping[str, object]) -> str:
     """What the user typed in one message: the injected blocks cut out; for a Recovery Header, only the text after
     its end marker (a swap merges the header into the first kept user message); images are left out."""
     if message.get("role") != "user":
@@ -527,7 +547,7 @@ def _put_section_six(summary: str, block: str) -> str:
 
 
 def carry_forward(summary: str, previous: str | None, budget: int,
-                  covered: Sequence[dict[str, Any]] = ()) -> tuple[str, bool]:
+                  covered: Sequence[Mapping[str, object]] = ()) -> tuple[str, bool]:
     """Put the previous header's section 6 in front of the new messages inside the Summary's all-user-messages tag.
     Returns (summary, rebuilt). No tag in the reply (the single request left it out): the code writes section 6
     itself, from `previous` and the user's own messages in `covered` (the messages the Summary covers, a Recovery
@@ -554,9 +574,9 @@ class WindowTooSmallError(ShardFailed):
     """Raised when even an indivisible summary unit exceeds the target model's effective context window."""
 
 
-def _atomic_message_units(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def _atomic_message_units(messages: list[dict[str, object]]) -> list[list[dict[str, object]]]:
     """Group each assistant tool_calls message with its following tool results into an indivisible unit."""
-    units: list[list[dict[str, Any]]] = []
+    units: list[list[dict[str, object]]] = []
     i = 0
     n = len(messages)
     while i < n:
@@ -576,21 +596,21 @@ def _atomic_message_units(messages: list[dict[str, Any]]) -> list[list[dict[str,
     return units
 
 
-def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> list[dict[str, Any]] | None:
+def adapt_summary_messages(messages: Sequence[Mapping[str, object]], max_tokens: int) -> list[dict[str, object]] | None:
     """Adapt conversation messages to fit a target summary window; return None if an indivisible unit still overflows."""
     if max_tokens <= 0:
         return None
     if not messages:
         return []
-    messages, _ = externalize_tool_call_inputs(messages, failed_only=True)
-    if estimate_tokens(messages) <= max_tokens:
-        return messages
-    shrunk = shrink_for_summary(messages, max_tokens)
+    prepared, _ = externalize_tool_call_inputs(messages, failed_only=True)
+    if estimate_tokens(prepared) <= max_tokens:
+        return prepared
+    shrunk = shrink_for_summary(prepared, max_tokens)
     if estimate_tokens(shrunk) <= max_tokens:
         return shrunk
     units = _atomic_message_units(shrunk)
     if len(units) > 1:
-        kept_units_rev: list[list[dict[str, Any]]] = []
+        kept_units_rev: list[list[dict[str, object]]] = []
         note_budget = 60
         used = 0
         for unit in reversed(units):
@@ -605,7 +625,10 @@ def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> l
             kept_units_rev.reverse()
             kept = [msg for unit in kept_units_rev for msg in unit]
             omitted = len(shrunk) - len(kept)
-            note = {"role": "user", "content": f"[較早的 {omitted} 則訊息因目標視窗較小省略，僅保留近期片段供摘要]"}
+            note: dict[str, object] = {
+                "role": "user",
+                "content": f"[較早的 {omitted} 則訊息因目標視窗較小省略，僅保留近期片段供摘要]",
+            }
             candidate = [note, *kept] if omitted > 0 else kept
             if estimate_tokens(candidate) <= max_tokens:
                 return candidate
@@ -660,7 +683,7 @@ def _flatten_delta_to_transcript(messages: Sequence[Mapping[str, object]]) -> st
 
 
 def _build_incremental_sidecar_request(
-    main_messages: list[dict[str, Any]],
+    main_messages: Sequence[Mapping[str, object]],
     snapshot: int,
     cfg: CompactionConfig,
     *,
@@ -672,7 +695,7 @@ def _build_incremental_sidecar_request(
     extra: str,
     input_cap_tokens: int,
     path_for: Callable[..., str] | None = None,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, object]], int]:
     """Build a cold Anchor + Masked Delta Sidecar request capped at `input_cap_tokens`.
 
     Returns (request_messages, estimated_input_tokens). Raises WindowTooSmallError when
@@ -752,16 +775,22 @@ def _is_non_retryable_summary_reason(why: str) -> bool:
 
 async def _single(
     model: SummaryModel,
-    request: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    request: list[dict[str, object]],
+    tools: list[dict[str, object]],
     on_usage: UsageFn | None,
     *,
     sampling: object | None = None,
     timeout_for_tokens: TimeoutForTokensFn | None = None,
+    tools_tokens: int | None = None,
 ) -> str:
     """Run one summary request with up to two attempts for transient errors; fail fast on deterministic stops/timeouts."""
     why = ""
-    req_tokens = estimate_tokens(request) + (estimate_text(json.dumps(tools, ensure_ascii=False)) if tools else 0)
+    eff_tools_tokens = (
+        tools_tokens
+        if tools_tokens is not None
+        else (estimate_text(json.dumps(tools, ensure_ascii=False)) if tools else 0)
+    )
+    req_tokens = estimate_tokens(request) + eff_tools_tokens
     eff_timeout = (
         timeout_for_tokens(req_tokens)
         if timeout_for_tokens is not None
@@ -777,7 +806,7 @@ async def _single(
             raise
         except TimeoutError as exc:
             raise TimeoutError(f"sidecar summary timed out after {eff_timeout:g}s") from exc
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - retry transient provider exceptions across heterogeneous model clients
             why = f"{type(exc).__name__}: {exc}"
             if _is_non_retryable_client_error(exc):
                 raise ShardFailed(why) from exc
@@ -791,8 +820,8 @@ async def _single(
 
 async def run_shards(
     model: SummaryModel,
-    main_messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    main_messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
     snapshot: int,
     cfg: CompactionConfig,
     on_usage: UsageFn | None = None,
@@ -821,7 +850,9 @@ async def run_shards(
     """
     conv = main_messages[1:snapshot + 1]
     prior_summary, _delta = split_anchored_summary(conv)
-    prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
+    tool_list = [dict(t) for t in tools]
+    tools_tokens = estimate_text(json.dumps(tool_list, ensure_ascii=False)) if tool_list else 0
+    prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + tools_tokens
     fits = window > 0 and shares_server and window_matches_lead
     if prior_summary is None and fits and prefix_tokens <= input_cap_tokens:
         eff_user_budget = clamp_summary_budget(cfg.user_messages_budget, window)
@@ -840,10 +871,11 @@ async def run_shards(
             return await _single(
                 model,
                 request,
-                tools,
+                tool_list,
                 on_usage,
                 sampling=sampling,
                 timeout_for_tokens=timeout_for_tokens,
+                tools_tokens=tools_tokens,
             )
     request, _req_tokens = _build_incremental_sidecar_request(
         main_messages,
@@ -865,4 +897,5 @@ async def run_shards(
         on_usage,
         sampling=sampling,
         timeout_for_tokens=timeout_for_tokens,
+        tools_tokens=0,
     )

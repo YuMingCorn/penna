@@ -195,6 +195,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .composer-toolbar-left,
@@ -203,6 +205,15 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.composer-toolbar-left {
+  flex: 1 1 auto;
+}
+
+.composer-toolbar-right {
+  flex: 0 1 auto;
 }
 
 .composer-plus-btn {
@@ -215,6 +226,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out),
     transform var(--dur-press) var(--ease-out);
 }

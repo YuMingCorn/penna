@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
 
 from penna.cli.render.primitives import STOP_LABELS
 from penna.utils import events as ev
 
 
 class JsonOutput:
-    def __init__(self, stream: bool, session_id: str, write: Callable[[str], Any] | None = None):
+    def __init__(self, stream: bool, session_id: str, write: Callable[[str], object] | None = None):
         self.stream, self.session_id = stream, session_id
         self.write = write or (lambda line: print(line, flush=True))
         self._last_error: str = ""
@@ -37,7 +36,7 @@ class JsonOutput:
 
     def _emit_done(self, e: ev.Done) -> None:
         ok = e.stop_reason == "end_turn"
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "type": "result",
             "ok": ok,
             "result": e.final_text,
@@ -86,7 +85,7 @@ class JsonOutput:
             }
         return e.to_dict()
 
-    def _emit(self, data: dict) -> None:
+    def _emit(self, data: Mapping[str, object]) -> None:
         self.write(json.dumps(data, ensure_ascii=False, default=str))
 
     def handle(self, e: ev.Event) -> None:

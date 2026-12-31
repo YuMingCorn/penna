@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Collection, Mapping
-from typing import Any
 from urllib.parse import urlparse
 
 from penna.utils.json_text import loads_untrusted
@@ -115,7 +114,7 @@ def build_streamable_http_headers(
     return headers
 
 
-async def iter_sse_messages(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]:
+async def iter_sse_messages(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, object]]:
     """Yield decoded JSON-RPC message dicts incrementally from an SSE line stream."""
     data_lines: list[str] = []
     async for raw_line in lines:
@@ -130,7 +129,7 @@ async def iter_sse_messages(lines: AsyncIterator[str]) -> AsyncIterator[dict[str
                     except ValueError:
                         continue
                     if isinstance(msg, dict):
-                        yield msg
+                        yield {str(k): v for k, v in msg.items()}
             continue
         if line.startswith("data:"):
             data_lines.append(line[5:].lstrip())
@@ -142,4 +141,4 @@ async def iter_sse_messages(lines: AsyncIterator[str]) -> AsyncIterator[dict[str
             except ValueError:
                 return
             if isinstance(msg, dict):
-                yield msg
+                yield {str(k): v for k, v in msg.items()}

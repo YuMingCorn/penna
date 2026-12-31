@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Protocol
+from typing import Protocol
 
 from penna.utils.events import Event
 
@@ -13,8 +13,8 @@ from penna.utils.events import Event
 class StreamableModel(Protocol):
     def stream(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
     ) -> AsyncIterator[Event]: ...
 
 

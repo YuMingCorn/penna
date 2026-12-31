@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 from prompt_toolkit.buffer import Buffer
 
@@ -589,7 +589,7 @@ def step_option_key(count: int, index: int, key: str) -> tuple[KeyAction, int]:
 
 
 def render_option_pills(
-    options: Sequence[Any],
+    options: Sequence[object],
     active_index: int,
     *,
     width: int,
@@ -621,7 +621,7 @@ def render_option_pills(
 class OptionPicker:
     """Immutable helper binding options and active index to the shared option picker rules."""
 
-    options: tuple[Any, ...]
+    options: tuple[object, ...]
     index: int = 0
 
     def step(self, key: str) -> tuple[KeyAction, int]:

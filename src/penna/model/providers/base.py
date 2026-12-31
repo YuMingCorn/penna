@@ -16,21 +16,26 @@ import copy
 import re
 import time
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, ClassVar
+from typing import ClassVar
 from urllib.parse import quote
 
 import httpx
 
-from penna.config.primitives import is_local_or_private_host, is_placeholder_api_key
+from penna.config.primitives import (
+    FALLBACK_MODEL,
+    is_local_or_private_host,
+    is_placeholder_api_key,
+)
 from penna.model.client import (
     DEFAULT_PROBE_TIMEOUT_S,
     OpenAIModel,
+    RetryCallback,
     format_repetition_abort,
     guard_event,
     probe_exception_error,
     probe_http_error,
 )
-from penna.model.dialect import EngineProbe
+from penna.model.dialect import AUTO, EngineProbe
 from penna.model.repetition import RepetitionConfig, RepetitionDetector
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema
@@ -47,11 +52,38 @@ class ProviderModel(OpenAIModel):
     cloud_concurrency: ClassVar[int] = 8
     aliases: ClassVar[dict[str, str]] = {}          # /model 可用的簡稱（小寫）→ 完整模型名稱
 
-    def __init__(self, **kwargs: Any) -> None:
-        kwargs.setdefault("base_url", self.default_base_url)
-        kwargs["base_url"] = kwargs["base_url"] or self.default_base_url
-        kwargs.setdefault("inline_tool_calls", False)
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        model: str = "",
+        temperature: float = 0.0,
+        max_concurrency: int | None = None,
+        fallback_model: str = FALLBACK_MODEL,
+        engine: str = AUTO,
+        repetition_config: RepetitionConfig | None = None,
+        sampling: Sampling | None = None,
+        inline_tool_calls: bool = False,
+        timeout_s: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        on_retry: RetryCallback | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url or self.default_base_url,
+            api_key=api_key,
+            model=model,
+            temperature=temperature,
+            max_concurrency=max_concurrency,
+            fallback_model=fallback_model,
+            engine=engine,
+            repetition_config=repetition_config,
+            sampling=sampling,
+            inline_tool_calls=inline_tool_calls,
+            timeout_s=timeout_s,
+            transport=transport,
+            on_retry=on_retry,
+        )
         if not self.name:
             self.name = self.default_model
 
@@ -62,8 +94,8 @@ class ProviderModel(OpenAIModel):
     def request_path(self) -> str:
         raise NotImplementedError
 
-    def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                   sampling: Sampling) -> dict[str, Any]:
+    def build_body(self, messages: list[dict[str, object]], tools: list[dict[str, object]],
+                   sampling: Sampling) -> dict[str, object]:
         raise NotImplementedError
 
     def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
@@ -108,7 +140,7 @@ class ProviderModel(OpenAIModel):
     def probe_headers(self) -> dict[str, str]:
         return self.auth_headers()
 
-    def probe_models(self, body: dict[str, Any]) -> tuple[str, ...]:
+    def probe_models(self, body: dict[str, object]) -> tuple[str, ...]:
         raw = body.get("data")
         if not isinstance(raw, list):
             return ()
@@ -167,7 +199,7 @@ class ProviderModel(OpenAIModel):
             models=models, latency_ms=elapsed, healthy=True, error="",
         )
 
-    async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+    async def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
                      sampling: Sampling | None = None,
                      output_schema: OutputSchema | None = None) -> AsyncIterator[Event]:
         await self.resolve_name()
@@ -217,10 +249,10 @@ class ProviderModel(OpenAIModel):
         yield done_ev
 
 
-def system_text(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+def system_text(messages: list[dict[str, object]]) -> tuple[str, list[dict[str, object]]]:
     """把所有 system 訊息合併成一段文字，回傳（system 文字, 其餘訊息）。各家 API 都把 system 放在訊息外面。"""
     parts: list[str] = []
-    rest: list[dict[str, Any]] = []
+    rest: list[dict[str, object]] = []
     for m in messages:
         if m.get("role") == "system":
             parts.append(content_text(m.get("content")))
@@ -243,7 +275,7 @@ def content_text(content: object) -> str:
 _DATA_URL_RX = re.compile(r"^data:([^;,]+);base64,(.*)$", re.S)
 
 
-def image_url_of(part: Mapping[str, Any]) -> str:
+def image_url_of(part: Mapping[str, object]) -> str:
     """取出 OpenAI image_url part 裡的 URL 字串。"""
     image = part.get("image_url")
     return str((image.get("url") if isinstance(image, dict) else image) or "")
@@ -265,15 +297,19 @@ def _strip_none(value: object) -> object:
     return copy.deepcopy(value)
 
 
-def merge_dict(base: dict[str, Any], extra: Mapping[str, Any], *, drop_none: bool = False,
-               strip_none: bool = False) -> dict[str, Any]:
+def merge_dict(base: dict[str, object], extra: Mapping[str, object], *, drop_none: bool = False,
+               strip_none: bool = False) -> dict[str, object]:
     """遞迴合併 extra 到 base 的複本。drop_none=True 時 None 值移除對應鍵；strip_none=True 時新加入的值也遞迴去除 None 並深拷貝。"""
     merged = dict(base)
     for key, value in extra.items():
         if drop_none and value is None:
             merged.pop(key, None)
-        elif isinstance(value, Mapping) and isinstance(merged.get(key), dict):
-            merged[key] = merge_dict(merged[key], value, drop_none=drop_none, strip_none=strip_none)
+        elif isinstance(value, Mapping):
+            existing = merged.get(key)
+            if isinstance(existing, dict):
+                merged[key] = merge_dict(existing, value, drop_none=drop_none, strip_none=strip_none)
+            else:
+                merged[key] = _strip_none(value) if strip_none else value
         else:
             merged[key] = _strip_none(value) if strip_none else value
     return merged

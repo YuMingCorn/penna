@@ -12,7 +12,6 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
 from penna.config.defaults import float_constant, int_constant
 from penna.sandbox.sandbox import (
@@ -552,7 +551,15 @@ _REMOTE_BG_MONITOR_UNSUPPORTED = (
 )
 
 
-async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+def _int_arg(value: object, default: int) -> int:
+    if not value:
+        return default
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"expected int, got {type(value).__name__}")
+
+
+async def _bash(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
     out = await _run_bash(args, ctx)
     m = _LONG_SLEEP.match(str(args.get("command", "")))
     if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background") and ctx.remote is None:
@@ -562,7 +569,7 @@ async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return out
 
 
-def _effective_bash_policy(args: dict[str, Any], ctx: ToolContext) -> SandboxPolicy | None:
+def _effective_bash_policy(args: dict[str, object], ctx: ToolContext) -> SandboxPolicy | None:
     policy = ctx.sandbox_policy
     if policy is not None and bool(args.get("unsandboxed")):
         return replace(policy, unsandboxed=True)
@@ -583,11 +590,11 @@ async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = N
     return job
 
 
-async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+async def _monitor(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
     if ctx.remote is not None:
         return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
     description = " ".join(str(args["description"]).split())
-    timeout_ms = max(1000, min(int(args.get("timeout_ms") or MONITOR_DEFAULT_TIMEOUT_MS), MONITOR_MAX_TIMEOUT_MS))
+    timeout_ms = max(1000, min(_int_arg(args.get("timeout_ms"), MONITOR_DEFAULT_TIMEOUT_MS), MONITOR_MAX_TIMEOUT_MS))
     command = str(args.get("command") or "").strip()
     job_id = str(args.get("job_id") or "").strip()
     if not command and not job_id:
@@ -693,13 +700,13 @@ async def _run_bash_remote(command: str, timeout: int, ctx: ToolContext) -> Tool
     )
 
 
-async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-    command = args["command"]
+async def _run_bash(args: dict[str, object], ctx: ToolContext) -> ToolOutput:
+    command = str(args["command"])
     if ctx.remote is not None:
         if args.get("run_in_background"):
             return ToolOutput(_REMOTE_BG_UNSUPPORTED, is_error=True)
-        timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
-        return await _run_bash_remote(str(command), timeout, ctx)
+        timeout = max(1, min(_int_arg(args.get("timeout"), 120), int_constant("BASH_MAX_TIMEOUT")))
+        return await _run_bash_remote(command, timeout, ctx)
     policy = _effective_bash_policy(args, ctx)
     if args.get("run_in_background"):
         try:
@@ -711,7 +718,7 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             f'Use Monitor(job_id="{job.id}", description=...) for live stdout events; '
             "BashOutput is for one-off on-demand snapshots only."
         )
-    timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
+    timeout = max(1, min(_int_arg(args.get("timeout"), 120), int_constant("BASH_MAX_TIMEOUT")))
     proc, tree = await spawn_sandboxed_shell(command, ctx.workdir, env=ctx.child_env.environ_without_secrets(),
                                              policy=policy)
     res = await collect(proc, tree, timeout,
@@ -743,13 +750,13 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return ToolOutput(text, exit_code=0)
 
 
-async def _bash_output(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+async def _bash_output(args: dict[str, object], ctx: ToolContext) -> str | ToolOutput:
     if ctx.remote is not None:
         return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
-    return str(ctx.jobs.read(args["job_id"]))
+    return str(ctx.jobs.read(str(args["job_id"])))
 
 
-async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+async def _kill_shell(args: dict[str, object], ctx: ToolContext) -> str | ToolOutput:
     if ctx.remote is not None:
         return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
     jid = str(args.get("job_id") or "").strip()

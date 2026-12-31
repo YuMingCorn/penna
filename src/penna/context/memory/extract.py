@@ -8,13 +8,13 @@ import json
 import re
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from penna.config.defaults import int_constant
 from penna.context.compact import estimate_tokens
@@ -316,7 +316,7 @@ def format_topic_markdown(candidate: MemoryCandidate, *, today: str | None = Non
     return "\n".join(lines) + f"\n\n{candidate.body.rstrip()}\n"
 
 
-def _extract_json(text: str) -> dict[str, Any] | None:
+def _extract_json(text: str) -> dict[str, object] | None:
     s = text.strip()
     if m := _FENCE_RX.search(s):
         s = m.group(1).strip()
@@ -328,7 +328,7 @@ def _extract_json(text: str) -> dict[str, Any] | None:
     return parsed
 
 
-def _try_json_dict(text: str) -> dict[str, Any] | None:
+def _try_json_dict(text: str) -> dict[str, object] | None:
     if not text:
         return None
     try:
@@ -383,11 +383,11 @@ def _current_date_iso(today: str | None = None) -> str:
 
 
 def build_extraction_messages(
-    transcript_slice: Sequence[dict[str, Any]],
+    transcript_slice: Sequence[Mapping[str, object]],
     existing_headers: Sequence[MemoryHeader] = (),
     *,
     today: str | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     """Build zero-tool system+user messages for background project memory extraction."""
     project_headers = [h for h in existing_headers if h.scope == "project"]
     max_headers = int_constant("MEMORY_MAX_HEADERS")
@@ -410,7 +410,7 @@ def _build_merge_messages(
     *,
     today: str | None = None,
     max_existing_chars: int = MAX_EXISTING_BODY_CHARS,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     existing_excerpt = truncate_excerpt(existing_markdown, max_existing_chars)
     update_json = json.dumps(candidate.to_dict(), ensure_ascii=False, indent=2)
     date_iso = _current_date_iso(today)
@@ -451,7 +451,7 @@ async def _merge_with_existing(
     )
     try:
         reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=timeout_s)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - fall back to deterministic append merge on any model/transport error
         return _fallback_merge_candidate(existing_markdown, candidate)
     parsed = _extract_json(reply)
     if parsed is None:
@@ -562,13 +562,14 @@ async def _acquire_extraction_model(
 
 def _build_consolidation_prompt(
     store: FileMemoryStore, topic_files: Sequence[tuple[str, Path]], workspace_root: Path | None, today: str | None,
-) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], str, int, tuple[str, ...]]:
+) -> tuple[list[dict[str, object]], dict[str, str], dict[str, str], str, int, tuple[str, ...]]:
     """Assemble consolidation prompt with adaptive per-file budgets, modified/age tags, and omission notices."""
     msgs, pre_hashes, rel_by_lower, date_iso, count, omitted = build_consolidation_messages(
         store, topic_files, workspace_root, date_iso=_current_date_iso(today),
         system_prompt=CONSOLIDATION_SYSTEM_PROMPT, max_files=MAX_CONSOLIDATION_FILES, max_chars=MAX_CONSOLIDATION_CHARS,
     )
-    return list(msgs), pre_hashes, rel_by_lower, date_iso, count, omitted
+    prompt_msgs: list[dict[str, object]] = [dict(m) for m in msgs]
+    return prompt_msgs, pre_hashes, rel_by_lower, date_iso, count, omitted
 
 
 def _format_rich_notice(written: Sequence[MemoryCandidate]) -> str:
@@ -722,7 +723,7 @@ class MemoryExtractor:
             last_boundary=self._last_boundary, last_skipped_reason=self._last_skipped_reason,
         )
 
-    def should_extract(self, messages: Sequence[dict[str, Any]], boundary: ExtractionBoundary) -> bool:
+    def should_extract(self, messages: Sequence[Mapping[str, object]], boundary: ExtractionBoundary) -> bool:
         if not self.enabled:
             return False
         total = len(messages)
@@ -743,7 +744,7 @@ class MemoryExtractor:
 
     def _precheck_extract(
         self,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[Mapping[str, object]],
         stores: Sequence[FileMemoryStore],
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
@@ -786,7 +787,7 @@ class MemoryExtractor:
 
     def _slice_skip_reason(
         self,
-        transcript_slice: Sequence[dict[str, object]],
+        transcript_slice: Sequence[Mapping[str, object]],
         project_store: FileMemoryStore,
         *,
         workdir: Path | None,
@@ -876,7 +877,7 @@ class MemoryExtractor:
     async def _run_slice_extraction(
         self,
         *,
-        transcript_slice: Sequence[dict[str, object]],
+        transcript_slice: Sequence[Mapping[str, object]],
         project_store: FileMemoryStore,
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
@@ -933,7 +934,7 @@ class MemoryExtractor:
                     raise
                 except TimeoutError:
                     return "timeout", [], [], [], [], [], []
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - isolate background memory extraction model errors as model_error
                     return "model_error", [], [], [], [], [], []
                 if self._generation != gen_before:
                     return "reset", [], [], [], [], [], []
@@ -1038,7 +1039,7 @@ class MemoryExtractor:
     async def defer_pre_compact(
         self,
         *,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[Mapping[str, object]],
         stores: Sequence[FileMemoryStore],
         workdir: Path | None = None,
     ) -> ExtractionResult:
@@ -1105,7 +1106,7 @@ class MemoryExtractor:
     async def extract(
         self,
         *,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[Mapping[str, object]],
         stores: Sequence[FileMemoryStore],
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
@@ -1202,7 +1203,7 @@ class MemoryExtractor:
     def schedule(
         self,
         *,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[Mapping[str, object]],
         stores: Sequence[FileMemoryStore],
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
@@ -1241,7 +1242,7 @@ class MemoryExtractor:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 - suppress background task errors during shutdown
                 pass
 
 
@@ -1333,7 +1334,7 @@ async def consolidate_project_store(
             if cancel_event.is_set():
                 return "cancelled", ""
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - isolate consolidation model errors as model_error
             return "model_error", ""
         finally:
             active_llm_task[0] = None

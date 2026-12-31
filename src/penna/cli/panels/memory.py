@@ -183,7 +183,7 @@ class MemoryPanel:
     def refresh(self) -> bool:
         try:
             snap = self._fetch_snapshot()
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"無法讀取記憶清單：{exc}")
             return False
         self._apply_snapshot(snap)
@@ -219,7 +219,7 @@ class MemoryPanel:
             return
         try:
             res = self._on_read(entry)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self._preview_content = f"（讀取失敗：{exc}）"
             self._preview_sha256 = ""
             return
@@ -487,7 +487,7 @@ class MemoryPanel:
             return
         try:
             res = self._on_delete(entry)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"刪除失敗：{exc}")
             return
         ok, msg = (bool(res[0]), str(res[1])) if isinstance(res, tuple) else (
@@ -509,7 +509,7 @@ class MemoryPanel:
         fn = self._on_verify or self._fetch_snapshot
         try:
             snap = fn()
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"驗證失敗：{exc}")
             return
         self._apply_snapshot(snap)
@@ -538,7 +538,7 @@ class MemoryPanel:
             return
         try:
             res = self._on_rehash()
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"重建雜湊失敗：{exc}")
             return
         ok, msg = (bool(res[0]), str(res[1])) if isinstance(res, tuple) else (
@@ -571,7 +571,7 @@ class MemoryPanel:
             return
         try:
             res = self._on_consolidate()
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
             self.message = (ERROR, f"整併失敗：{exc}")
             return
         if not inspect.isawaitable(res):
@@ -734,7 +734,9 @@ class MemoryPanel:
         ]
         top = min(self._list_top, self.cursor)
         top = max(0, min(top, len(self.entries) - 1))
-        while top < self.cursor and sum(len(row_blocks[i]) for i in range(top, self.cursor + 1)) > rows_h:
+        visible_height = sum(len(row_blocks[i]) for i in range(top, self.cursor + 1))
+        while top < self.cursor and visible_height > rows_h:
+            visible_height -= len(row_blocks[top])
             top += 1
         self._list_top = top
 

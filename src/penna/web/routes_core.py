@@ -19,7 +19,7 @@ from starlette.routing import Route
 
 from penna import __version__
 from penna.config.primitives import user_config_dir
-from penna.context.session_controller import ControllerLease, SessionControllerError
+from penna.context.session_controller import SessionControllerError
 from penna.utils.attachments import (
     MAX_ATTACHMENT_FILE_BYTES,
     SNIFF_BYTES,
@@ -29,6 +29,12 @@ from penna.utils.attachments import (
 from penna.web.approvals import ApprovalAction
 from penna.web.manager import RASTER_IMAGE_MEDIA_TYPES, SessionManager
 from penna.web.projects import is_forbidden_project_root
+from penna.web.route_helpers import (
+    controller_conflict_response,
+    parse_str_list,
+    read_json_body,
+    require_manager,
+)
 
 __all__ = ["core_routes", "read_json_body", "require_manager"]
 
@@ -55,38 +61,6 @@ def _sanitize_upload_filename(raw: str) -> str:
 def _content_disposition_name(name: str) -> str:
     cleaned = _HEADER_SAFE_NAME_RE.sub("_", name).strip("._")
     return cleaned or "download"
-
-
-def _parse_str_list(raw: object, *, field: str) -> list[str]:
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ValueError(f"{field} must be a list of strings.")
-    out: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            raise ValueError(f"{field} must contain only strings.")
-        cleaned = item.strip()
-        if cleaned:
-            out.append(cleaned)
-    return out
-
-
-async def read_json_body(request: Request) -> dict[str, object]:
-    try:
-        raw = await request.json()
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise ValueError("Invalid JSON request body.") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("JSON body must be an object.")
-    return {str(k): v for k, v in raw.items()}
-
-
-def require_manager(request: Request) -> SessionManager:
-    mgr = request.app.state.manager
-    if not isinstance(mgr, SessionManager):
-        raise RuntimeError("Web SessionManager is not initialized.")
-    return mgr
 
 
 async def health(request: Request) -> JSONResponse:
@@ -213,7 +187,7 @@ async def exec_slash_command(request: Request) -> JSONResponse:
             return JSONResponse({"error": "command or input is required."}, status_code=400)
         res = await mgr.execute_slash_command(pid, sid, command=command, args=args)
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ValueError as exc:
@@ -434,27 +408,6 @@ async def get_session(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
-def _controller_conflict_response(exc: SessionControllerError) -> JSONResponse:
-    holder: ControllerLease | None = exc.holder
-    controller_payload: dict[str, object] | None = (
-        {
-            "interface": holder.interface,
-            "pid": holder.pid,
-            "leaseId": holder.lease_id,
-            "acquiredAt": holder.acquired_at,
-            "epoch": holder.epoch,
-            "hostname": holder.hostname,
-            "label": holder.display_label(),
-        }
-        if holder is not None
-        else None
-    )
-    return JSONResponse(
-        {"error": str(exc), "readOnly": True, "controller": controller_payload},
-        status_code=409,
-    )
-
-
 async def delete_session(request: Request) -> JSONResponse:
     mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
@@ -464,7 +417,7 @@ async def delete_session(request: Request) -> JSONResponse:
     try:
         deleted = await mgr.delete_session(pid, sid, with_traces=with_traces)
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     if not deleted:
@@ -482,7 +435,7 @@ async def patch_session(request: Request) -> JSONResponse:
         model_node = str(body["modelNode"]) if isinstance(body.get("modelNode"), str) else None
         payload = mgr.update_session_settings(pid, sid, mode=mode, model_node=model_node)
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ValueError as exc:
@@ -612,8 +565,8 @@ async def send_message(request: Request) -> JSONResponse:
         raw_text = body.get("text", "")
         if not isinstance(raw_text, str):
             return JSONResponse({"error": "text must be a string."}, status_code=400)
-        attachment_ids = _parse_str_list(body.get("attachmentIds"), field="attachmentIds")
-        workspace_paths = _parse_str_list(body.get("workspacePaths"), field="workspacePaths")
+        attachment_ids = parse_str_list(body.get("attachmentIds"), field="attachmentIds")
+        workspace_paths = parse_str_list(body.get("workspacePaths"), field="workspacePaths")
         if not raw_text.strip() and not attachment_ids and not workspace_paths:
             return JSONResponse(
                 {"error": "text or at least one attachment is required."},
@@ -633,7 +586,7 @@ async def send_message(request: Request) -> JSONResponse:
             workspace_paths=workspace_paths,
         )
     except SessionControllerError as exc:
-        return _controller_conflict_response(exc)
+        return controller_conflict_response(exc)
     except AttachmentError as exc:
         return JSONResponse({"error": str(exc)}, status_code=_attachment_error_status(exc))
     except PermissionError as exc:
@@ -651,8 +604,28 @@ async def stop_session(request: Request) -> JSONResponse:
     mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
-    stopped = await mgr.stop_session(pid, sid)
-    return JSONResponse({"ok": True, "stopped": stopped, "sessionId": sid})
+    stopped, cancelled_turns = await mgr.stop_session(pid, sid)
+    return JSONResponse(
+        {
+            "ok": True,
+            "stopped": stopped,
+            "sessionId": sid,
+            "cancelledTurns": cancelled_turns,
+        }
+    )
+
+
+async def dismiss_recovery(request: Request) -> JSONResponse:
+    mgr = require_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    try:
+        dismissed = mgr.dismiss_recovered_inbox(pid, sid)
+    except SessionControllerError as exc:
+        return controller_conflict_response(exc)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    return JSONResponse({"ok": True, "dismissed": dismissed, "sessionId": sid})
 
 
 async def get_queue(request: Request) -> JSONResponse:
@@ -800,6 +773,7 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}/sessions/{session_id}/takeover", takeover_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/takeover", takeover_session_by_id, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/stop", stop_session, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/recovery/dismiss", dismiss_recovery, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/queue", get_queue, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/queue", clear_session_queue, methods=["DELETE"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/queue/{turn_id}", delete_queued_turn, methods=["DELETE"]),
