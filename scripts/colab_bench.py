@@ -342,6 +342,15 @@ def build_remote_start_script(config: ColabBenchConfig) -> str:
             f"{config.gpu_memory_utilization:.2f}",
             "--enable-prefix-caching",
         ]
+        if not any(
+            flag in config.extra_server_args
+            for flag in (
+                "--enable-prompt-tokens-details",
+                "--no-enable-prompt-tokens-details",
+                "--disable-prompt-tokens-details",
+            )
+        ):
+            server_cmd.append("--enable-prompt-tokens-details")
         if config.trust_remote_code and "--trust-remote-code" not in config.extra_server_args:
             server_cmd.append("--trust-remote-code")
         if config.tool_call_parser and config.tool_call_parser.lower() != "none":
@@ -702,8 +711,29 @@ def build_benchmark_steps(config: ColabBenchConfig) -> list[BenchStep]:
     return steps
 
 
+def _redact_cmd_for_log(cmd: list[str]) -> str:
+    """Format a subprocess argv list for logging while redacting ``--env KEY=VAL`` secrets."""
+    redacted: list[str] = []
+    redact_next = False
+    for token in cmd:
+        if redact_next:
+            key, sep, _val = token.partition("=")
+            redacted.append(f"{key}=***" if sep else "***")
+            redact_next = False
+        elif token == "--env":
+            redacted.append(token)
+            redact_next = True
+        elif token.startswith("--env="):
+            rest = token[len("--env=") :]
+            key, sep, _val = rest.partition("=")
+            redacted.append(f"--env={key}=***" if sep else "--env=***")
+        else:
+            redacted.append(token)
+    return " ".join(redacted)
+
+
 def _run_checked(cmd: list[str], *, label: str) -> None:
-    print(f"[colab-bench] {label}: {' '.join(cmd)}", flush=True)
+    print(f"[colab-bench] {label}: {_redact_cmd_for_log(cmd)}", flush=True)
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"{label} failed with exit code {proc.returncode}")

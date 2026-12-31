@@ -30,6 +30,7 @@ from typing import Any, Protocol
 from benchmarks.adapters.peer_cli import (
     LOCAL_PEER_HARNESSES,
     STRIPPED_SEARCH_ENV_KEYS,
+    build_ephemeral_peer_spec,
     build_local_peer_command,
 )
 from benchmarks.core.failure_tags import classify_failure
@@ -2143,6 +2144,32 @@ def _parse_peer_cli_telemetry(raw_stdout: str) -> dict[str, object]:
     }
 
 
+def _pin_host_uv_dirs(
+    env: dict[str, str],
+    *,
+    platform: str = sys.platform,
+    host_env: Mapping[str, str] | None = None,
+    host_home: Path | None = None,
+) -> None:
+    """Keep POSIX uvx cache and managed Python dirs on the host instead of disposable iso_home."""
+    if platform == "win32":
+        return
+    src_env = os.environ if host_env is None else host_env
+    home = Path.home() if host_home is None else host_home
+    if not env.get("UV_CACHE_DIR", "").strip():
+        xdg_cache = src_env.get("XDG_CACHE_HOME", "").strip()
+        if xdg_cache:
+            env["UV_CACHE_DIR"] = str(Path(xdg_cache) / "uv")
+        elif platform == "darwin":
+            env["UV_CACHE_DIR"] = str(home / "Library" / "Caches" / "uv")
+        else:
+            env["UV_CACHE_DIR"] = str(home / ".cache" / "uv")
+    if not env.get("UV_PYTHON_INSTALL_DIR", "").strip():
+        xdg_data = src_env.get("XDG_DATA_HOME", "").strip()
+        host_data = Path(xdg_data) if xdg_data else (home / ".local" / "share")
+        env["UV_PYTHON_INSTALL_DIR"] = str(host_data / "uv" / "python")
+
+
 class ExternalPeerCliRunner:
     """Benchmark runner launching an isolated external peer coding harness CLI."""
 
@@ -2171,7 +2198,7 @@ class ExternalPeerCliRunner:
             str(k): v for k, v in (sampling_params or {}).items() if v is not None
         }
         self.disable_web = bool(disable_web)
-        self.executable_override = executable_override
+        self.executable_override = (executable_override or "").strip() or None
 
     def _resolve_executable(self, default_bin: str, env: Mapping[str, str]) -> str | None:
         candidate = (self.executable_override or default_bin).strip()
@@ -2215,9 +2242,30 @@ class ExternalPeerCliRunner:
             )
             default_bin = cmd[0]
             resolved_exe = self._resolve_executable(default_bin, env)
+            run_cmd: list[str] | None = (
+                [resolved_exe, *cmd[1:]] if resolved_exe is not None else None
+            )
+            if run_cmd is None and self.executable_override is None:
+                ephem = build_ephemeral_peer_spec(
+                    self.name,
+                    prompt=task.prompt,
+                    workdir=sandbox,
+                    base_url=self.base_url,
+                    model=self.model,
+                    api_key=self.api_key,
+                )
+                if ephem.mode == "ephemeral_uvx" and ephem.command:
+                    uvx_exe = self._resolve_executable(ephem.command[0], env)
+                    if uvx_exe is not None:
+                        for env_key, env_val in ephem.env_overrides.items():
+                            if env_key == "UV_PYTHON" and env.get(env_key, "").strip():
+                                continue
+                            env[env_key] = env_val
+                        _pin_host_uv_dirs(env)
+                        run_cmd = [uvx_exe, *ephem.command[1:]]
             raw_stdout_path = artifact_dir / f"{stem}.stream.jsonl"
 
-            if resolved_exe is None:
+            if run_cmd is None:
                 missing_msg = f"peer_binary_missing: {default_bin!r} not found on PATH for harness {self.name!r}"
                 raw_stdout_path.write_text("", encoding="utf-8")
                 metrics = RunMetrics(
@@ -2248,7 +2296,6 @@ class ExternalPeerCliRunner:
                 )
                 return _finalize_run_metrics(metrics, model=self.model)
 
-            run_cmd = [resolved_exe, *cmd[1:]]
             rc, stdout, stderr, timed_out, elapsed_s = _run_subprocess(
                 run_cmd,
                 cwd=sandbox,
