@@ -70,16 +70,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs_json="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&per_page=100")" || {
-            echo "ERROR: failed to query ci.yml workflow runs for ${{ github.sha }}" >&2
+          runs_file="$(mktemp)"
+          trap 'rm -f "$runs_file"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=100" > "$runs_file" || {
+            echo "ERROR: failed to query ci.yml workflow runs for ${GITHUB_SHA}" >&2
             exit 1
           }
-          python3 - "${GITHUB_REF_NAME}" "${{ github.sha }}" <<'PY' "$runs_json"
-          import json, sys
+          python3 - "${GITHUB_REF_NAME}" "${GITHUB_SHA}" "$runs_file" <<'PY'
+          import json, pathlib, sys
 
           tag = sys.argv[1]
           sha = sys.argv[2]
-          payload = json.loads(sys.argv[3])
+          payload = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
           runs = payload.get("workflow_runs")
           if not isinstance(runs, list) or not runs:
               raise SystemExit(
