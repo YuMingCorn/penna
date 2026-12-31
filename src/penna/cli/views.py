@@ -723,11 +723,11 @@ def project_shell_rows(
     return out
 
 
-_PENDING_ARTIFACTS_CACHE: dict[Path, tuple[int, int]] = {}
+_PENDING_ARTIFACTS_CACHE: dict[Path, tuple[tuple[int, int, int], int]] = {}
 
 
 def cached_pending_artifacts(session: object | None) -> int:
-    """Return pending-review artifact count cached by ``manifest.json`` mtime_ns."""
+    """Return pending-review artifact count cached by ``manifest.json`` stat signature."""
     if session is None:
         return 0
     use_layout = bool(getattr(session, "persist", False)) or bool(
@@ -745,12 +745,13 @@ def cached_pending_artifacts(session: object | None) -> int:
         return 0
     manifest_path = artifacts_dir / ARTIFACT_MANIFEST_NAME
     try:
-        mtime_ns = manifest_path.stat().st_mtime_ns
+        st = manifest_path.stat()
     except OSError:
         _PENDING_ARTIFACTS_CACHE.pop(manifest_path, None)
         return 0
+    stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
     cached = _PENDING_ARTIFACTS_CACHE.get(manifest_path)
-    if cached is not None and cached[0] == mtime_ns:
+    if cached is not None and cached[0] == stat_sig:
         return cached[1]
     try:
         count = ArtifactStore(artifacts_dir).pending_review_count()
@@ -758,5 +759,5 @@ def cached_pending_artifacts(session: object | None) -> int:
         count = 0
     if len(_PENDING_ARTIFACTS_CACHE) >= 32:
         _PENDING_ARTIFACTS_CACHE.clear()
-    _PENDING_ARTIFACTS_CACHE[manifest_path] = (mtime_ns, count)
+    _PENDING_ARTIFACTS_CACHE[manifest_path] = (stat_sig, count)
     return count
