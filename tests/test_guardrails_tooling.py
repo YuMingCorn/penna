@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -1168,3 +1169,203 @@ def test_guard_reports_stale_ceiling_for_strict_stale_and_default_complexity(tmp
     strict_stale = [v for v in rep_strict.violations if v.rule_id == "ratchet.stale_ceiling"]
     assert any("complexity_cc" in v.location for v in strict_stale)
     assert any("any_usage" in v.location for v in strict_stale)
+
+
+def _git_run(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout
+
+
+def test_guard_git_line_ceiling_new_existing_shrink_expand_and_parity(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    legacy_mod = repo / "src" / "penna" / "utils" / "legacy_big.py"
+    no_nl_mod = repo / "src" / "penna" / "utils" / "no_trailing_nl.py"
+    legacy_mod.write_text('"""Legacy big module."""\n' + ("x = 1\n" * 949), encoding="utf-8")
+    no_nl_mod.write_text(("x = 1\n" * 900) + "x = 2", encoding="utf-8")
+
+    _git_run(repo, "init", "-b", "master")
+    _git_run(repo, "add", ".")
+    _git_run(repo, "commit", "-m", "base")
+
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False, git_base_ref="master")
+    assert baseline.buckets["oversized_modules"] == {}
+
+    # 1. Unchanged >900L legacy module and 901L no-trailing-newline module both pass
+    counts, err = guard._git_base_line_counts(repo, "master")
+    assert err is None
+    assert counts is not None
+    assert counts["utils/legacy_big.py"] == 950
+    assert counts["utils/no_trailing_nl.py"] == 901
+    report_base = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, strict_stale=True, git_base_ref="master"
+    )
+    assert report_base.ok, report_base.violations
+
+    # 2. Shrinking legacy module (950 -> 920) passes with strict_stale=True and oversized_modules={}
+    legacy_mod.write_text('"""Legacy big module."""\n' + ("x = 1\n" * 919), encoding="utf-8")
+    report_shrunk = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, strict_stale=True, git_base_ref="master"
+    )
+    assert report_shrunk.ok, report_shrunk.violations
+    assert report_shrunk.stale_ceilings == []
+
+    # 3. Expanding legacy module by +1 line over base (950 -> 951) fails
+    legacy_mod.write_text('"""Legacy big module."""\n' + ("x = 1\n" * 950), encoding="utf-8")
+    report_expanded = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, strict_stale=True, git_base_ref="master"
+    )
+    exp_viols = [v for v in report_expanded.violations if v.rule_id == "ratchet.git_line_ceiling"]
+    assert len(exp_viols) == 1
+    assert "utils/legacy_big.py" in exp_viols[0].location
+    assert "951 > ceiling 950" in exp_viols[0].message
+
+    # Restore legacy_mod, verify adding a new >900L file fails
+    legacy_mod.write_text('"""Legacy big module."""\n' + ("x = 1\n" * 949), encoding="utf-8")
+    new_big = repo / "src" / "penna" / "utils" / "new_big.py"
+    new_big.write_text('"""Brand new big file."""\n' + ("y = 2\n" * 900), encoding="utf-8")
+    report_new = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, strict_stale=True, git_base_ref="master"
+    )
+    new_viols = [v for v in report_new.violations if v.rule_id == "ratchet.git_line_ceiling"]
+    assert len(new_viols) == 1
+    assert "utils/new_big.py" in new_viols[0].location
+    assert "901 > ceiling 900" in new_viols[0].message
+    new_big.unlink()
+
+    # 4. No-trailing-newline parity: adding 1 line (901 -> 902) fails
+    no_nl_mod.write_text(("x = 1\n" * 901) + "x = 2", encoding="utf-8")
+    report_parity = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, strict_stale=True, git_base_ref="master"
+    )
+    parity_viols = [v for v in report_parity.violations if v.rule_id == "ratchet.git_line_ceiling"]
+    assert len(parity_viols) == 1
+    assert "utils/no_trailing_nl.py" in parity_viols[0].location
+    assert "902 > ceiling 901" in parity_viols[0].message
+
+
+def test_guard_git_line_ceiling_fails_loudly_on_missing_base_ref(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    _git_run(repo, "init", "-b", "master")
+    _git_run(repo, "add", ".")
+    _git_run(repo, "commit", "-m", "base")
+
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False, git_base_ref="master")
+    report = guard.evaluate_guard(
+        repo, baseline, with_mypy_cli=False, git_base_ref="origin/does-not-exist"
+    )
+    assert not report.ok
+    viols = [v for v in report.violations if v.rule_id == "ratchet.git_line_ceiling"]
+    assert len(viols) == 1
+    assert "origin/does-not-exist" in viols[0].message
+    assert "fetch-depth: 0" in viols[0].message
+
+
+def test_guard_non_git_fallback_uses_900_line_oversized_bucket(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    assert not (repo / ".git").exists()
+    assert guard.OVERSIZED_MODULE_LINE_CAP == 900
+    assert guard.HIGH_FANOUT_MODULE_CAP == 15
+    assert guard.DEFAULT_COMPLEXITY_CAP == 25
+
+    big = repo / "src" / "penna" / "utils" / "big_901.py"
+    big.write_text('"""Oversized."""\n' + ("x = 1\n" * 900), encoding="utf-8")
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert baseline.buckets["oversized_modules"] == {"utils/big_901.py": 901}
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+
+def test_verify_ast_step_enforces_strict_stale_on_any_usage(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    target = repo / "src" / "penna" / "utils" / "stale_any.py"
+    target.write_text(
+        '"""Clean module with zero Any."""\n'
+        "def f(x: int) -> int:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    baseline.buckets["any_usage"]["utils/stale_any.py"] = 2
+    guard.save_baseline(repo / "scripts" / "arch_baseline.json", baseline)
+
+    results = verify._run_ast_and_codemap_step(repo, with_mypy_cli=False)
+    ast_res = next(r for r in results if r.name == "ast-guard")
+    assert not ast_res.ok
+    assert "ratchet.stale_ceiling" in ast_res.detail
+    assert "any_usage[utils/stale_any.py]: actual=0 < ceiling=2" in ast_res.detail
+
+
+def test_verify_git_base_ref_propagates_to_ast_step_and_disable_mode(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    legacy_mod = repo / "src" / "penna" / "utils" / "legacy_verify.py"
+    legacy_mod.write_text('"""Legacy big module."""\n' + ("x = 1\n" * 920), encoding="utf-8")
+    _git_run(repo, "init", "-b", "master")
+    _git_run(repo, "add", ".")
+    _git_run(repo, "commit", "-m", "base")
+
+    baseline_git = guard.build_baseline_from_repo(repo, with_mypy_cli=False, git_base_ref="master")
+    guard.save_baseline(repo / "scripts" / "arch_baseline.json", baseline_git)
+
+    # Default origin/master fails loudly when origin remote does not exist
+    res_missing = verify._run_ast_and_codemap_step(repo, with_mypy_cli=False)
+    ast_missing = next(r for r in res_missing if r.name == "ast-guard")
+    assert not ast_missing.ok
+    assert "ratchet.git_line_ceiling" in ast_missing.detail
+
+    # Explicit git_base_ref="master" passes cleanly
+    res_master = verify._run_ast_and_codemap_step(repo, with_mypy_cli=False, git_base_ref="master")
+    ast_master = next(r for r in res_master if r.name == "ast-guard")
+    assert ast_master.ok, ast_master.detail
+
+    # Disabling git ceiling mode (git_base_ref="") falls back to static oversized_modules bucket
+    baseline_static = guard.build_baseline_from_repo(repo, with_mypy_cli=False, git_base_ref="")
+    guard.save_baseline(repo / "scripts" / "arch_baseline.json", baseline_static)
+    res_disabled = verify._run_ast_and_codemap_step(repo, with_mypy_cli=False, git_base_ref="")
+    ast_disabled = next(r for r in res_disabled if r.name == "ast-guard")
+    assert ast_disabled.ok, ast_disabled.detail
+
+
+def test_ci_workflow_fetches_full_history_for_all_guard_and_unit_jobs() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    jobs: dict[str, list[str]] = {}
+    current_job: str | None = None
+    in_jobs = False
+    for line in ci_text.splitlines():
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if not in_jobs:
+            continue
+        if line and not line.startswith(" "):
+            break
+        if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+            current_job = line.strip()[:-1]
+            jobs[current_job] = []
+        elif current_job is not None:
+            jobs[current_job].append(line)
+
+    checked_jobs: list[str] = []
+    for job_name, body_lines in jobs.items():
+        body = "\n".join(body_lines)
+        if "scripts/verify.py" in body or "pytest tests" in body:
+            checked_jobs.append(job_name)
+            assert "fetch-depth: 0" in body, (
+                f"CI job {job_name!r} runs verify.py or pytest tests (including test_verify_fast_step_runs_cleanly_on_repo) "
+                "and must checkout with 'fetch-depth: 0' so origin/master is available."
+            )
+    assert set(checked_jobs) == {"gates", "unit-and-package", "unit-py312", "macos-smoke"}

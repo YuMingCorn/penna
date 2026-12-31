@@ -87,7 +87,12 @@ def _run_step(
     return StepResult(name=name, ok=False, elapsed_s=elapsed, detail=output or f"exit {proc.returncode}")
 
 
-def _run_ast_and_codemap_step(root: Path, *, with_mypy_cli: bool) -> list[StepResult]:
+def _run_ast_and_codemap_step(
+    root: Path,
+    *,
+    with_mypy_cli: bool,
+    git_base_ref: str = guard.DEFAULT_GIT_BASE_REF,
+) -> list[StepResult]:
     results: list[StepResult] = []
     t0 = time.perf_counter()
     modules, metrics = guard.scan_repo(root)
@@ -96,6 +101,8 @@ def _run_ast_and_codemap_step(root: Path, *, with_mypy_cli: bool) -> list[StepRe
         root,
         baseline,
         with_mypy_cli=with_mypy_cli,
+        strict_stale=True,
+        git_base_ref=git_base_ref,
         preparsed=(modules, metrics),
     )
     dt_guard = time.perf_counter() - t0
@@ -343,6 +350,7 @@ def run_tier(
     skip_pytest: bool = False,
     skip_web: bool = False,
     timing_runs: int = 5,
+    git_base_ref: str = guard.DEFAULT_GIT_BASE_REF,
 ) -> list[StepResult]:
     results: list[StepResult] = []
     ruff_cmd = _resolve_ruff_cmd()
@@ -357,7 +365,13 @@ def run_tier(
     )
 
     # 2. Single-pass AST guard + CODEMAP freshness (+ CLI mypy ratchet in precommit/full)
-    results.extend(_run_ast_and_codemap_step(root, with_mypy_cli=(tier in ("precommit", "full"))))
+    results.extend(
+        _run_ast_and_codemap_step(
+            root,
+            with_mypy_cli=(tier in ("precommit", "full")),
+            git_base_ref=git_base_ref,
+        )
+    )
 
     # 3. Strict mypy on all 11 clean subpackages + package root (from pyproject.toml)
     results.append(_run_step("mypy-core", [sys.executable, "-m", "mypy"], cwd=root))
@@ -435,6 +449,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-web", action="store_true", help="Skip web/ frontend typecheck, tests, and static freshness checks")
     parser.add_argument("--runs", type=int, default=5, help="Interleaved runs for Tier 2 startup timing")
     parser.add_argument(
+        "--git-base-ref",
+        default=guard.DEFAULT_GIT_BASE_REF,
+        help="Git base ref for per-file line ceilings (empty string disables git mode)",
+    )
+    parser.add_argument(
         "--tighten",
         action="store_true",
         help="Regenerate CODEMAP.md and monotonically tighten arch_baseline.json downward",
@@ -445,7 +464,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.tighten:
         rc1 = codemap.main(["--root", str(root)])
         rc2 = guard.main(
-            ["--root", str(root), "--baseline", str(root / "scripts" / "arch_baseline.json"), "--tighten", "--with-mypy-cli"]
+            [
+                "--root",
+                str(root),
+                "--baseline",
+                str(root / "scripts" / "arch_baseline.json"),
+                "--tighten",
+                "--with-mypy-cli",
+                "--git-base-ref",
+                args.git_base_ref,
+            ]
         )
         rc3 = startup_probe.main(
             ["--root", str(root), "--baseline", str(root / "scripts" / "arch_baseline.json"), "--tighten", "--runs", str(args.runs)]
@@ -460,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_pytest=args.skip_pytest,
         skip_web=args.skip_web,
         timing_runs=args.runs,
+        git_base_ref=args.git_base_ref,
     )
     total_s = time.perf_counter() - t_start
 

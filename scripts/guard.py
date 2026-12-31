@@ -133,8 +133,10 @@ _LAZY_MAP_SOURCE_MODS: frozenset[str] = frozenset(
     {"penna", "penna.cli.app", "penna.cli.commands", "penna.cli.launch"}
 )
 
-OVERSIZED_MODULE_LINE_CAP: int = 1500
-HIGH_FANOUT_MODULE_CAP: int = 20
+DEFAULT_COMPLEXITY_CAP: int = 25
+DEFAULT_GIT_BASE_REF: str = "origin/master"
+OVERSIZED_MODULE_LINE_CAP: int = 900
+HIGH_FANOUT_MODULE_CAP: int = 15
 WEB_OVERSIZED_FILE_LINE_CAP: int = 800
 MAX_CODE_LINE_LEN: int = 200
 
@@ -185,6 +187,7 @@ class ScanMetrics:
     subpkg_details: dict[tuple[str, str], list[str]] = field(default_factory=lambda: defaultdict(list))
     mod_graph: dict[str, set[str]] = field(default_factory=dict)
     complexity_cc: dict[str, int] = field(default_factory=dict)
+    module_line_counts: dict[str, int] = field(default_factory=dict)
     buckets: dict[str, dict[str, int]] = field(
         default_factory=lambda: {bucket: defaultdict(int) for bucket in RATCHET_BUCKETS}
     )
@@ -272,7 +275,7 @@ def load_baseline(path: Path) -> Baseline:
     version = root.get("schema_version", 1)
     if isinstance(version, bool) or not isinstance(version, int):
         raise ValueError(f"{path}: schema_version must be an int")
-    cap = root.get("complexity_cap", 40)
+    cap = root.get("complexity_cap", DEFAULT_COMPLEXITY_CAP)
     if isinstance(cap, bool) or not isinstance(cap, int):
         raise ValueError(f"{path}: complexity_cap must be an int")
     buckets: dict[str, dict[str, int]] = {}
@@ -1589,6 +1592,7 @@ def scan_repo(root: Path, *, keep_trees: bool = True) -> tuple[list[ParsedModule
             worker_source_entry = _extract_worker_source_entry(rel_posix, tree)
 
         line_count = len(lines)
+        metrics.module_line_counts[rel_posix] = line_count
         if line_count > OVERSIZED_MODULE_LINE_CAP:
             metrics.buckets["oversized_modules"][rel_posix] = line_count
             metrics.bucket_locations["oversized_modules"][rel_posix].append(
@@ -1729,18 +1733,157 @@ def _check_waivers(waivers: list[dict[str, str]], report: GuardReport) -> None:
             )
 
 
+def _git_base_line_counts(root: Path, base_ref: str) -> tuple[dict[str, int] | None, str | None]:
+    """Return per-file line counts for src/penna/**/*.py at merge-base(HEAD, base_ref).
+
+    Returns (None, None) when root has no .git marker (non-git synthetic repos).
+    Returns (None, error_message) when .git exists but base_ref cannot be resolved or read.
+    """
+    if not (root / ".git").exists():
+        return None, None
+
+    missing_ref_msg = (
+        f"Unable to resolve git base ref {base_ref!r} via merge-base HEAD; "
+        "fetch the base branch (e.g. 'git fetch origin master') or checkout with fetch-depth: 0."
+    )
+    try:
+        mb = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "HEAD", base_ref],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        return None, f"{missing_ref_msg} ({exc})"
+    if mb.returncode != 0 or not mb.stdout.strip():
+        return None, missing_ref_msg
+    base_commit = mb.stdout.strip().splitlines()[0].strip()
+
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "-z", "--full-tree", base_commit, "--", "src/penna"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        return None, f"Unable to run git ls-tree at {base_commit[:12]}: {exc}"
+    if ls_proc.returncode != 0:
+        return None, f"git ls-tree failed at {base_commit[:12]}: {ls_proc.stderr.strip()}"
+
+    prefix = "src/penna/"
+    blobs: list[tuple[str, str]] = []
+    for entry in ls_proc.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, sep, repo_path = entry.partition("\t")
+        if not sep or not repo_path.endswith(".py") or not repo_path.startswith(prefix):
+            continue
+        meta_parts = meta.split()
+        if len(meta_parts) != 3 or meta_parts[1] != "blob":
+            continue
+        blobs.append((meta_parts[2], repo_path[len(prefix) :]))
+
+    if not blobs:
+        return {}, None
+
+    batch_input = "".join(f"{sha}\n" for sha, _ in blobs).encode("ascii")
+    try:
+        cat_proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input=batch_input,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        return None, f"Unable to run git cat-file --batch at {base_commit[:12]}: {exc}"
+    if cat_proc.returncode != 0:
+        stderr_text = cat_proc.stderr.decode("utf-8", errors="replace").strip()
+        return None, f"git cat-file --batch failed at {base_commit[:12]}: {stderr_text}"
+
+    raw = cat_proc.stdout
+    pos = 0
+    counts: dict[str, int] = {}
+    for expected_sha, rel_posix in blobs:
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            return None, f"Truncated git cat-file --batch header for {rel_posix} ({expected_sha[:12]})"
+        header = raw[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != "blob":
+            return None, f"Unexpected git cat-file --batch header {header!r} for {rel_posix}"
+        try:
+            size = int(parts[2])
+        except ValueError:
+            return None, f"Invalid blob size in git cat-file --batch header {header!r} for {rel_posix}"
+        if pos + size > len(raw):
+            return None, f"Truncated git cat-file --batch payload for {rel_posix} ({expected_sha[:12]})"
+        blob_bytes = raw[pos : pos + size]
+        pos += size
+        if pos < len(raw) and raw[pos : pos + 1] == b"\n":
+            pos += 1
+        counts[rel_posix] = len(blob_bytes.decode("utf-8", errors="replace").splitlines())
+
+    return counts, None
+
+
 def evaluate_guard(
     root: Path,
     baseline: Baseline,
     *,
     with_mypy_cli: bool = False,
     strict_stale: bool = False,
+    git_base_ref: str | None = DEFAULT_GIT_BASE_REF,
     preparsed: tuple[list[ParsedModule], ScanMetrics] | None = None,
 ) -> GuardReport:
     modules, metrics = preparsed if preparsed is not None else scan_repo(root, keep_trees=False)
     report = GuardReport(files_scanned=len(modules))
     report.violations.extend(metrics.hard_violations)
     _check_waivers(baseline.waivers, report)
+
+    git_mode = False
+    if git_base_ref and (root / ".git").exists():
+        git_mode = True
+        git_counts, git_error = _git_base_line_counts(root, git_base_ref)
+        if git_error is not None:
+            report.violations.append(
+                Violation(
+                    rule_id="ratchet.git_line_ceiling",
+                    location="scripts/guard.py:1",
+                    message=git_error,
+                    hint="Ensure the base ref is available locally or pass --git-base-ref '' to disable git ceiling mode.",
+                )
+            )
+        elif git_counts is not None:
+            for rel_posix, actual_lines in sorted(metrics.module_line_counts.items()):
+                if rel_posix in git_counts:
+                    base_lines = git_counts[rel_posix]
+                    ceiling = max(OVERSIZED_MODULE_LINE_CAP, base_lines)
+                    origin = (
+                        f"{git_base_ref} ({base_lines}L)"
+                        if base_lines > OVERSIZED_MODULE_LINE_CAP
+                        else f"new-file cap {OVERSIZED_MODULE_LINE_CAP}L"
+                    )
+                else:
+                    ceiling = OVERSIZED_MODULE_LINE_CAP
+                    origin = f"new-file cap {OVERSIZED_MODULE_LINE_CAP}L"
+                if actual_lines > ceiling:
+                    report.violations.append(
+                        Violation(
+                            rule_id="ratchet.git_line_ceiling",
+                            location=f"src/penna/{rel_posix}:1",
+                            message=f"module line count {actual_lines} > ceiling {ceiling} (source: {origin})",
+                            hint=(
+                                f"Split code into a cohesive sibling module so {rel_posix} "
+                                f"stays at or below {ceiling} lines."
+                            ),
+                        )
+                    )
 
     # 1. Complexity CC ratchet
     for key, cc in sorted(metrics.complexity_cc.items()):
@@ -1774,6 +1917,8 @@ def evaluate_guard(
 
     # 2. All per-file/per-key ratchet buckets
     for bucket_name in RATCHET_BUCKETS:
+        if git_mode and bucket_name == "oversized_modules":
+            continue
         measured = metrics.buckets[bucket_name]
         ceilings = baseline.buckets.get(bucket_name, {})
         locs_map = metrics.bucket_locations[bucket_name]
@@ -1845,13 +1990,18 @@ def build_baseline_from_repo(
     *,
     existing: Baseline | None = None,
     with_mypy_cli: bool = True,
+    git_base_ref: str | None = DEFAULT_GIT_BASE_REF,
 ) -> Baseline:
     _, metrics = scan_repo(root, keep_trees=False)
-    cap = existing.complexity_cap if existing is not None else 40
+    git_mode = bool(git_base_ref) and (root / ".git").exists()
+    cap = existing.complexity_cap if existing is not None else DEFAULT_COMPLEXITY_CAP
     cc_over = {k: v for k, v in sorted(metrics.complexity_cc.items()) if v > cap}
     buckets: dict[str, dict[str, int]] = {}
     for name in RATCHET_BUCKETS:
-        buckets[name] = {k: v for k, v in sorted(metrics.buckets[name].items()) if v > 0}
+        if git_mode and name == "oversized_modules":
+            buckets[name] = {}
+        else:
+            buckets[name] = {k: v for k, v in sorted(metrics.buckets[name].items()) if v > 0}
     mypy_cli = (
         measure_mypy_cli_errors(root)
         if with_mypy_cli
@@ -1873,9 +2023,11 @@ def tighten_baseline(
     baseline_path: Path,
     *,
     with_mypy_cli: bool = False,
+    git_base_ref: str | None = DEFAULT_GIT_BASE_REF,
 ) -> list[str]:
     existing = load_baseline(baseline_path)
     _, metrics = scan_repo(root, keep_trees=False)
+    git_mode = bool(git_base_ref) and (root / ".git").exists()
     changes: list[str] = []
 
     new_cc: dict[str, int] = {}
@@ -1892,6 +2044,11 @@ def tighten_baseline(
 
     for name in RATCHET_BUCKETS:
         old_map = existing.buckets.get(name, {})
+        if git_mode and name == "oversized_modules":
+            for key, old_cap in sorted(old_map.items()):
+                changes.append(f"{name}[{key}]: {old_cap} -> removed (git line ceiling mode)")
+            existing.buckets[name] = {}
+            continue
         measured = metrics.buckets[name]
         new_map: dict[str, int] = {}
         for key, old_cap in sorted(old_map.items()):
@@ -1955,21 +2112,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict-stale", action="store_true", help="Fail if any baseline ceiling is stale")
     parser.add_argument("--init-baseline", action="store_true", help="Freeze current measurements into baseline JSON")
     parser.add_argument("--tighten", action="store_true", help="Monotonically tighten baseline ceilings downward")
+    parser.add_argument(
+        "--git-base-ref",
+        default=DEFAULT_GIT_BASE_REF,
+        help="Git base ref for per-file line ceilings (empty string disables git mode)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary")
     args = parser.parse_args(argv)
 
     root: Path = args.root.resolve()
     baseline_path: Path = args.baseline.resolve()
+    git_base_ref: str | None = args.git_base_ref or None
 
     if args.init_baseline:
         existing = load_baseline(baseline_path) if baseline_path.is_file() else None
-        baseline = build_baseline_from_repo(root, existing=existing, with_mypy_cli=args.with_mypy_cli)
+        baseline = build_baseline_from_repo(
+            root,
+            existing=existing,
+            with_mypy_cli=args.with_mypy_cli,
+            git_base_ref=git_base_ref,
+        )
         save_baseline(baseline_path, baseline)
         print(f"guard: wrote baseline to {baseline_path}")
         return 0
 
     if args.tighten:
-        changes = tighten_baseline(root, baseline_path, with_mypy_cli=args.with_mypy_cli)
+        changes = tighten_baseline(
+            root,
+            baseline_path,
+            with_mypy_cli=args.with_mypy_cli,
+            git_base_ref=git_base_ref,
+        )
         if changes:
             print(f"guard: tightened {len(changes)} baseline entries:")
             for c in changes:
@@ -1984,6 +2157,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline,
         with_mypy_cli=args.with_mypy_cli,
         strict_stale=args.strict_stale,
+        git_base_ref=git_base_ref,
     )
     if args.as_json:
         payload = {
