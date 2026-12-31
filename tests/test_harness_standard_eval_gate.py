@@ -421,15 +421,91 @@ def test_run_bench_gate_loopback_end_to_end(tmp_path: Path) -> None:
 
 
 def test_run_bench_loopback_slots_rejects_non_positive() -> None:
+    import argparse
+
     import pytest
 
     assert run_bench.main(["--loopback", "--loopback-slots", "0"]) == 2
     assert run_bench.main(["--loopback", "--loopback-slots", "-2"]) == 2
-    with pytest.raises(ValueError, match="kv_slots must be >= 1"):
-        run_bench._LoopbackGateServer(kv_slots=0)
+    for bad_kv_slots in (0, True, 1.5):
+        with pytest.raises(ValueError, match="kv_slots must be >= 1"):
+            run_bench._LoopbackGateServer(kv_slots=bad_kv_slots)
+
+    for bad_slots in (True, 1.5, None, 0):
+        ns = argparse.Namespace(loopback=True, loopback_slots=bad_slots)
+        assert run_bench.run_live(ns, [], []) == 2
 
 
-def test_run_bench_gate_loopback_slots_and_step_summary(tmp_path: Path) -> None:
+def test_gate_step_summary_per_harness_status_and_edge_cases(tmp_path: Path) -> None:
+    report: dict[str, object] = {
+        "ok": False,
+        "manifest_name": "harness_gate_v1",
+        "loopback_mode": True,
+        "harnesses": ["penna", "other"],
+        "checks": [
+            {
+                "harness": "penna",
+                "name": "min_steady_state_kv_hit_pct",
+                "passed": True,
+                "actual": 95.0,
+                "threshold": ">= 90.0",
+            },
+            {
+                "harness": "other",
+                "name": "min_steady_state_kv_hit_pct",
+                "passed": False,
+                "actual": 62.5,
+                "threshold": ">= 90.0",
+                "note": "prefix evicted on turn 2",
+            },
+        ],
+    }
+    summary: dict[str, object] = {
+        "harnesses": {
+            "penna": {
+                "total": 2,
+                "steady_state_kv_hit_pct": 95.0,
+                "steady_state_prefix_retention_pct": 99.0,
+                "unexpected_cache_busts": 0,
+                "tool_calls": 0,
+                "tool_errors": 0,
+                "loop_aborts": 0,
+            },
+            "other": {
+                "total": 2,
+                "steady_state_kv_hit_pct": 62.5,
+                "steady_state_prefix_retention_pct": 70.0,
+                "unexpected_cache_busts": 1,
+                "tool_calls": 4,
+                "tool_errors": 1,
+                "loop_aborts": 1,
+            },
+        }
+    }
+    md = run_bench._format_gate_step_summary(report, summary, loopback_slots=1)
+    assert "## Harness Regression Gate: FAIL" in md
+    assert "| `penna` | PASS | 1 | 2 | 95.00% | 99.00% | 0 | N/A | 0 |" in md
+    assert "| `other` | FAIL | 1 | 2 | 62.50% | 70.00% | 1 | 25.00% | 1 |" in md
+    assert "### Failed Checks" in md
+    assert "- `other` `min_steady_state_kv_hit_pct`: actual=62.5, threshold='>= 90.0' (prefix evicted on turn 2)" in md
+
+    # Missing parent directory is created automatically by _append_step_summary
+    new_summary = tmp_path / "deep" / "nested" / "step_summary.md"
+    assert not new_summary.parent.exists()
+    run_bench._append_step_summary(new_summary, md)
+    assert new_summary.read_text(encoding="utf-8") == md
+
+    # Appending onto an existing file without a trailing newline inserts a separator newline
+    no_nl_summary = tmp_path / "no_trailing_nl.md"
+    no_nl_summary.write_text("# Existing", encoding="utf-8")
+    run_bench._append_step_summary(no_nl_summary, "## Harness Regression Gate: PASS")
+    assert no_nl_summary.read_text(encoding="utf-8") == "# Existing\n## Harness Regression Gate: PASS\n"
+
+
+def test_run_bench_gate_loopback_slots_and_step_summary(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
     out_dir = tmp_path / "gate_slots_out"
     summary_md = tmp_path / "nested" / "summary.md"
     summary_md.parent.mkdir(parents=True, exist_ok=True)
@@ -462,12 +538,44 @@ def test_run_bench_gate_loopback_slots_and_step_summary(tmp_path: Path) -> None:
     assert gate_report["ok"] is True
     assert gate_report["loopback_slots"] == 1
 
+    tool_calls = int(penna_stats["tool_calls"])
+    tool_errors = int(penna_stats["tool_errors"])
+    err_rate_str = f"{(100.0 * tool_errors / tool_calls):.2f}%" if tool_calls > 0 else "N/A"
+    expected_row = (
+        f"| `penna` | PASS | 1 | 1 "
+        f"| {penna_stats['steady_state_kv_hit_pct']:.2f}% "
+        f"| {penna_stats['steady_state_prefix_retention_pct']:.2f}% "
+        f"| {int(penna_stats['unexpected_cache_busts'])} "
+        f"| {err_rate_str} "
+        f"| {int(penna_stats['loop_aborts'])} |"
+    )
     md_text = summary_md.read_text(encoding="utf-8")
     assert md_text.startswith("# Existing Header\n\n")
     assert "## Harness Regression Gate: PASS" in md_text
     assert "loopback (1-slot)" in md_text
-    assert f"{penna_stats['steady_state_kv_hit_pct']:.2f}%" in md_text
-    assert f"{penna_stats['steady_state_prefix_retention_pct']:.2f}%" in md_text
-    assert f"| `penna` | PASS | 1 | 1 |" in md_text
-    assert f"| {int(penna_stats['unexpected_cache_busts'])} |" in md_text
-    assert f"| {int(penna_stats['loop_aborts'])} |" in md_text
+    assert expected_row in md_text
+
+    # Empty / whitespace-only --step-summary is a clean no-op
+    import pytest
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    blank_cwd = tmp_path / "blank_cwd"
+    blank_cwd.mkdir()
+    blank_out = tmp_path / "gate_blank_summary"
+    monkeypatch.chdir(blank_cwd)
+    for blank_val in ("", "   "):
+        rc_blank = run_bench.main([
+            "--gate",
+            str(REPO_ROOT / "benchmarks" / "manifests" / "harness_gate_v1.json"),
+            "--loopback",
+            "--loopback-slots",
+            "1",
+            "--limit",
+            "1",
+            "--results-dir",
+            str(blank_out),
+            "--step-summary",
+            blank_val,
+        ])
+        assert rc_blank == 0
+    assert list(blank_cwd.iterdir()) == []

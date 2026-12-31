@@ -727,14 +727,20 @@ def test_ci_and_release_workflows_run_offline_loopback_harness_gate() -> None:
         '--step-summary "$GITHUB_STEP_SUMMARY"'
     )
 
+    expected_step = (
+        "- name: Run offline KV-cache harness regression gate (loopback)\n"
+        "        shell: bash\n"
+        f"        run: {expected_cmd}"
+    )
+
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     gates_job = ci_text.split("\n  gates:\n", maxsplit=1)[1].split("\n  web:\n", maxsplit=1)[0]
-    assert expected_cmd in gates_job, "ci.yml jobs.gates must run full offline loopback harness gate"
+    assert expected_step in gates_job, "ci.yml jobs.gates must run full offline loopback harness gate with shell: bash"
     assert "--limit" not in gates_job, "ci.yml jobs.gates must run all smoke tasks without --limit"
 
     release_text = RELEASE_YML.read_text(encoding="utf-8")
     dist_job = release_text.split("\n  dist:\n", maxsplit=1)[1].split("\n  executable:\n", maxsplit=1)[0]
-    assert expected_cmd in dist_job, "release.yml jobs.dist must run full offline loopback harness gate"
+    assert expected_step in dist_job, "release.yml jobs.dist must run full offline loopback harness gate with shell: bash"
     assert "--limit" not in dist_job, "release.yml jobs.dist must run all smoke tasks without --limit"
     tier1_idx = dist_job.index("Run Tier 1 verification gate")
     gate_idx = dist_job.index(expected_cmd)

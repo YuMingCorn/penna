@@ -1823,8 +1823,8 @@ class _LoopbackGateServer:
     """In-process deterministic llamacpp-like HTTP server with N-slot LCP KV-cache simulation."""
 
     def __init__(self, *, model: str = "loopback-gate-model", kv_slots: int = 2, n_ctx: int = 65_536) -> None:
-        if kv_slots < 1:
-            raise ValueError(f"kv_slots must be >= 1 (got {kv_slots})")
+        if isinstance(kv_slots, bool) or not isinstance(kv_slots, int) or kv_slots < 1:
+            raise ValueError(f"kv_slots must be >= 1 (got {kv_slots!r})")
         self.model = model
         self.kv_slots = kv_slots
         self.n_ctx = n_ctx
@@ -2383,6 +2383,8 @@ def _format_gate_step_summary(
     harnesses_map = raw_harnesses if isinstance(raw_harnesses, Mapping) else {}
     raw_targets = report.get("harnesses")
     targets = [str(h) for h in raw_targets] if isinstance(raw_targets, list) else [str(k) for k in harnesses_map]
+    raw_checks = report.get("checks")
+    checks = [c for c in raw_checks if isinstance(c, Mapping)] if isinstance(raw_checks, list) else []
 
     lines = [
         f"## Harness Regression Gate: {verdict}",
@@ -2396,6 +2398,11 @@ def _format_gate_step_summary(
     for h in targets:
         h_raw = harnesses_map.get(h)
         h_stats = h_raw if isinstance(h_raw, Mapping) else {}
+        h_checks = [c for c in checks if str(c.get("harness") or "") == h]
+        if h_checks:
+            row_status = "PASS" if all(bool(c.get("passed")) for c in h_checks) else "FAIL"
+        else:
+            row_status = verdict
         total = int(_as_float(h_stats.get("total")) or 0)
         steady_kv = _as_float(h_stats.get("steady_state_kv_hit_pct"))
         prefix_ret = _as_float(h_stats.get("steady_state_prefix_retention_pct"))
@@ -2413,15 +2420,35 @@ def _format_gate_step_summary(
             err_rate_str = "0.00%"
         slots_cell = str(loopback_slots) if (loopback and loopback_slots is not None) else "N/A"
         lines.append(
-            f"| `{h}` | {verdict} | {slots_cell} | {total} | {steady_str} | {prefix_str} | {unexpected_busts} | {err_rate_str} | {loop_aborts} |"
+            f"| `{h}` | {row_status} | {slots_cell} | {total} | {steady_str} | {prefix_str} | {unexpected_busts} | {err_rate_str} | {loop_aborts} |"
         )
+    failed_checks = [c for c in checks if not bool(c.get("passed"))]
+    if not report.get("ok") and failed_checks:
+        lines.extend(["", "### Failed Checks", ""])
+        for c in failed_checks:
+            c_harness = str(c.get("harness") or "unknown")
+            c_name = str(c.get("name") or "unknown")
+            c_actual = c.get("actual")
+            c_threshold = c.get("threshold")
+            c_note = str(c.get("note") or "").strip()
+            bullet = f"- `{c_harness}` `{c_name}`: actual={c_actual!r}, threshold={c_threshold!r}"
+            if c_note:
+                bullet += f" ({c_note})"
+            lines.append(bullet)
     lines.append("")
     return "\n".join(lines)
 
 
 def _append_step_summary(path: Path, markdown: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    needs_newline_prefix = False
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("rb") as rf:
+            rf.seek(-1, 2)
+            needs_newline_prefix = rf.read(1) != b"\n"
     with path.open("a", encoding="utf-8") as fh:
+        if needs_newline_prefix:
+            fh.write("\n")
         fh.write(markdown)
         if not markdown.endswith("\n"):
             fh.write("\n")
@@ -3099,8 +3126,12 @@ def run_live(
     use_proxy = bool(getattr(args, "metering_proxy", False))
     enforce_sampling = bool(getattr(args, "enforce_sampling", False))
     loopback_mode = bool(getattr(args, "loopback", False))
-    loopback_slots = int(getattr(args, "loopback_slots", 2))
-    step_summary_raw = str(getattr(args, "step_summary", "") or "")
+    raw_slots = getattr(args, "loopback_slots", 2)
+    if isinstance(raw_slots, bool) or not isinstance(raw_slots, int) or raw_slots < 1:
+        print(f"Error: --loopback-slots must be >= 1 (got {raw_slots!r})", file=sys.stderr)
+        return 2
+    loopback_slots = raw_slots
+    step_summary_raw = str(getattr(args, "step_summary", "") or "").strip()
     record_cassette_raw = str(getattr(args, "record_cassette", "") or "")
     replay_cassette_raw = str(getattr(args, "replay_cassette", "") or "")
     replay_kv_profile = str(getattr(args, "replay_kv_profile", "strata") or "strata")
@@ -3117,9 +3148,6 @@ def run_live(
         return 2
     if record_cassette_raw:
         use_proxy = True
-    if loopback_slots < 1:
-        print(f"Error: --loopback-slots must be >= 1 (got {loopback_slots})", file=sys.stderr)
-        return 2
     if workers < 1:
         print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
         return 2
