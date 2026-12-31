@@ -9,10 +9,10 @@ import binascii
 import json
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TextIO
 
 from penna import __version__
 from penna.cli.app import build as build_agent
@@ -108,39 +108,39 @@ class JsonRpcError(Exception):
         self.data = data
 
 
-def jsonrpc_result(req_id: object, result: object) -> dict[str, Any]:
+def jsonrpc_result(req_id: object, result: object) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def jsonrpc_error(req_id: object, code: int, message: str, data: object = None) -> dict[str, Any]:
-    err: dict[str, Any] = {"code": code, "message": message}
+def jsonrpc_error(req_id: object, code: int, message: str, data: object = None) -> dict[str, object]:
+    err: dict[str, object] = {"code": code, "message": message}
     if data is not None:
         err["data"] = data
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
-def jsonrpc_request(req_id: int | str, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+def jsonrpc_request(req_id: int | str, method: str, params: Mapping[str, object] | None = None) -> dict[str, object]:
+    msg: dict[str, object] = {"jsonrpc": "2.0", "id": req_id, "method": method}
     if params is not None:
         msg["params"] = params
     return msg
 
 
-def jsonrpc_notification(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+def jsonrpc_notification(method: str, params: Mapping[str, object] | None = None) -> dict[str, object]:
+    msg: dict[str, object] = {"jsonrpc": "2.0", "method": method}
     if params is not None:
         msg["params"] = params
     return msg
 
 
-def _tool_kind(name: str, args: dict[str, Any] | None = None) -> str:
-    if name == "Write" and isinstance(args, dict) and args.get("delete"):
+def _tool_kind(name: str, args: Mapping[str, object] | None = None) -> str:
+    if name == "Write" and isinstance(args, Mapping) and args.get("delete"):
         return "delete"
     return _TOOL_KIND_MAP.get(name, "other")
 
 
-def _tool_title(name: str, args: dict[str, Any] | None = None) -> str:
-    if not isinstance(args, dict):
+def _tool_title(name: str, args: Mapping[str, object] | None = None) -> str:
+    if not isinstance(args, Mapping):
         return name
     for key in ("file_path", "path", "command", "pattern", "url", "subject"):
         val = args.get(key)
@@ -164,13 +164,13 @@ def _resolve_tool_path(workdir: Path, raw_path: object) -> str | None:
         return str(p)
 
 
-def _tool_locations(workdir: Path, args: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not isinstance(args, dict):
+def _tool_locations(workdir: Path, args: Mapping[str, object] | None) -> list[dict[str, object]]:
+    if not isinstance(args, Mapping):
         return []
     resolved = _resolve_tool_path(workdir, args.get("file_path") or args.get("path"))
     if not resolved:
         return []
-    loc: dict[str, Any] = {"path": resolved}
+    loc: dict[str, object] = {"path": resolved}
     offset = args.get("offset")
     if isinstance(offset, int) and not isinstance(offset, bool) and offset > 0:
         loc["line"] = offset
@@ -187,7 +187,7 @@ def _snapshot_file_text(path_str: str) -> str | None:
         return None
 
 
-def _build_edit_diff(workdir: Path, name: str, args: dict[str, Any], snapshot: str | None) -> dict[str, Any] | None:
+def _build_edit_diff(workdir: Path, name: str, args: Mapping[str, object], snapshot: str | None) -> dict[str, object] | None:
     path = _resolve_tool_path(workdir, args.get("file_path"))
     if not path:
         return None
@@ -208,17 +208,17 @@ def _build_edit_diff(workdir: Path, name: str, args: dict[str, Any], snapshot: s
 class AcpToolCallMeta:
     tool_call_id: str
     name: str
-    args: dict[str, Any]
+    args: dict[str, object]
     title: str
     kind: str
-    diff: dict[str, Any] | None = None
+    diff: dict[str, object] | None = None
 
 
 def _build_tool_call_meta(
     workdir: Path,
     call_id: str,
     name: str,
-    args: dict[str, Any],
+    args: Mapping[str, object],
     *,
     capture_diff: bool = True,
 ) -> AcpToolCallMeta:
@@ -243,16 +243,16 @@ def _tool_call_update_payload(
     content: str,
     is_error: bool,
     exit_code: int | None = None,
-) -> dict[str, Any]:
-    blocks: list[dict[str, Any]] = []
+) -> dict[str, object]:
+    blocks: list[dict[str, object]] = []
     if not is_error and meta.diff is not None:
         blocks.append(meta.diff)
     if content:
         blocks.append({"type": "content", "content": {"type": "text", "text": content}})
-    raw_output: dict[str, Any] = {"content": content, "isError": is_error}
+    raw_output: dict[str, object] = {"content": content, "isError": is_error}
     if exit_code is not None:
         raw_output["exitCode"] = exit_code
-    update: dict[str, Any] = {
+    update: dict[str, object] = {
         "sessionUpdate": "tool_call_update",
         "toolCallId": meta.tool_call_id,
         "status": "failed" if is_error else "completed",
@@ -412,7 +412,7 @@ def _translate_permission_response(req: ev.PermissionRequest, response: object) 
     return PermissionResult(False, f"Unknown permission option: {option_id!r}", source="acp")
 
 
-SendRequestFn = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+SendRequestFn = Callable[[str, Mapping[str, object]], Awaitable[dict[str, object]]]
 
 
 class AcpPermissionBridge:
@@ -424,7 +424,7 @@ class AcpPermissionBridge:
         self._send_request = send_request
 
     async def request_permission(self, req: ev.PermissionRequest) -> PermissionResult:
-        tool_call: dict[str, Any] = {
+        tool_call: dict[str, object] = {
             "toolCallId": req.tool_call_id,
             "title": _tool_title(req.tool, req.args),
             "kind": _tool_kind(req.tool, req.args),
@@ -465,7 +465,7 @@ class AcpPermissionBridge:
         return handle_bg
 
 
-def _parse_tool_call_args(raw: object) -> dict[str, Any]:
+def _parse_tool_call_args(raw: object) -> dict[str, object]:
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, str):
@@ -489,14 +489,14 @@ class AcpSessionState:
     active_prompt_id: object = None
     cancelled: bool = False
 
-    def mode_state(self) -> dict[str, Any]:
+    def mode_state(self) -> dict[str, object]:
         return {
             "currentModeId": self.agent.config.mode,
             "availableModes": [{"id": m, "name": m} for m in AGENT_MODES],
         }
 
-    def replay_history(self) -> list[dict[str, Any]]:
-        updates: list[dict[str, Any]] = []
+    def replay_history(self) -> list[dict[str, object]]:
+        updates: list[dict[str, object]] = []
         seen_calls: dict[str, AcpToolCallMeta] = {}
         for msg in self.agent.scope.session.messages:
             if not isinstance(msg, dict):
@@ -522,7 +522,7 @@ class AcpSessionState:
                     args = _parse_tool_call_args(fn.get("arguments"))
                     meta = _build_tool_call_meta(self.workdir, cid, name, args, capture_diff=False)
                     seen_calls[cid] = meta
-                    payload: dict[str, Any] = {
+                    payload: dict[str, object] = {
                         "sessionUpdate": "tool_call",
                         "toolCallId": cid,
                         "title": meta.title,
@@ -536,11 +536,11 @@ class AcpSessionState:
                     updates.append(payload)
             elif role == "tool":
                 cid = str(msg.get("tool_call_id") or "")
-                meta = seen_calls.get(cid)
-                if meta is None:
+                replayed_meta = seen_calls.get(cid)
+                if replayed_meta is None:
                     continue
                 text = _content_to_text(content)
-                updates.append(_tool_call_update_payload(meta, content=text, is_error=text.startswith("Error:")))
+                updates.append(_tool_call_update_payload(replayed_meta, content=text, is_error=text.startswith("Error:")))
         return updates
 
 
@@ -556,7 +556,7 @@ def _content_to_text(content: object) -> str:
     return ""
 
 
-def event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[str, Any]]:
+def event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[str, object]]:
     """Translate a single Penna runtime Event into zero or more ACP session/update payloads."""
     if isinstance(event, ev.TextDelta):
         if not event.text:
@@ -569,7 +569,7 @@ def event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[s
     if isinstance(event, ev.ToolCall):
         meta = _build_tool_call_meta(state.workdir, event.id, event.name, event.args)
         state.tool_calls[event.id] = meta
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "sessionUpdate": "tool_call",
             "toolCallId": event.id,
             "title": meta.title,
@@ -582,16 +582,16 @@ def event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[s
             payload["locations"] = locations
         return [payload]
     if isinstance(event, ev.ToolResult):
-        meta = state.tool_calls.pop(event.tool_call_id, None)
-        if meta is None:
-            meta = AcpToolCallMeta(
+        popped_meta = state.tool_calls.pop(event.tool_call_id, None)
+        if popped_meta is None:
+            popped_meta = AcpToolCallMeta(
                 tool_call_id=event.tool_call_id,
                 name=event.name,
                 args={},
                 title=event.name,
                 kind=_tool_kind(event.name),
             )
-        return [_tool_call_update_payload(meta, content=event.content, is_error=event.is_error, exit_code=event.exit_code)]
+        return [_tool_call_update_payload(popped_meta, content=event.content, is_error=event.is_error, exit_code=event.exit_code)]
     if isinstance(event, ev.TaskChanged):
         return [{"sessionUpdate": "plan", "entries": _format_plan_entries(state, event)}]
     if isinstance(event, ev.Error):
@@ -619,7 +619,7 @@ def _default_agent_factory(workdir: Path, resume_id: str | None, stderr: TextIO)
     return agent
 
 
-def _resolve_session_workdir(params: dict[str, Any], default_workdir: Path) -> Path:
+def _resolve_session_workdir(params: Mapping[str, object], default_workdir: Path) -> Path:
     raw_cwd = params.get("cwd")
     if raw_cwd is None:
         return default_workdir
@@ -632,7 +632,7 @@ def _resolve_session_workdir(params: dict[str, Any], default_workdir: Path) -> P
 
 
 AgentFactory = Callable[[Path, str | None], Agent]
-WriteMessageFn = Callable[[dict[str, Any]], None]
+WriteMessageFn = Callable[[dict[str, object]], None]
 
 
 class AcpServer:
@@ -655,10 +655,10 @@ class AcpServer:
             else lambda wd, sid: _default_agent_factory(wd, sid, self._stderr)
         )
         self.initialized = False
-        self.client_capabilities: dict[str, Any] = {}
+        self.client_capabilities: dict[str, object] = {}
         self.sessions: dict[str, AcpSessionState] = {}
         self._next_request_id = 1
-        self._pending_requests: dict[int | str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_requests: dict[int | str, asyncio.Future[dict[str, object]]] = {}
         self._prompt_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
 
@@ -669,20 +669,20 @@ class AcpServer:
         except OSError:
             pass
 
-    def _emit(self, payload: dict[str, Any]) -> None:
+    def _emit(self, payload: dict[str, object]) -> None:
         self._write_message(payload)
 
-    def send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
+    def send_notification(self, method: str, params: Mapping[str, object] | None = None) -> None:
         self._emit(jsonrpc_notification(method, params))
 
-    def send_update(self, session_id: str, update: dict[str, Any]) -> None:
+    def send_update(self, session_id: str, update: Mapping[str, object]) -> None:
         self.send_notification("session/update", {"sessionId": session_id, "update": update})
 
-    async def send_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def send_request(self, method: str, params: Mapping[str, object] | None = None) -> dict[str, object]:
         req_id = self._next_request_id
         self._next_request_id += 1
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        fut: asyncio.Future[dict[str, object]] = loop.create_future()
         self._pending_requests[req_id] = fut
         self._emit(jsonrpc_request(req_id, method, params))
         try:
@@ -690,7 +690,7 @@ class AcpServer:
         finally:
             self._pending_requests.pop(req_id, None)
 
-    def _resolve_response(self, msg: dict[str, Any]) -> None:
+    def _resolve_response(self, msg: Mapping[str, object]) -> None:
         req_id = msg.get("id")
         if not isinstance(req_id, (int, str)) or isinstance(req_id, bool):
             return
@@ -707,7 +707,7 @@ class AcpServer:
             result = msg.get("result")
             fut.set_result(result if isinstance(result, dict) else {})
 
-    def _require_session(self, params: dict[str, Any]) -> AcpSessionState:
+    def _require_session(self, params: Mapping[str, object]) -> AcpSessionState:
         sid = params.get("sessionId")
         if not isinstance(sid, str) or not sid.strip():
             raise JsonRpcError(INVALID_PARAMS, "sessionId must be a non-empty string")
@@ -724,7 +724,7 @@ class AcpServer:
         self.sessions[sid] = state
         return state
 
-    async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_initialize(self, params: Mapping[str, object]) -> dict[str, object]:
         req_ver = params.get("protocolVersion")
         if req_ver is not None and (isinstance(req_ver, bool) or not isinstance(req_ver, int)):
             raise JsonRpcError(INVALID_PARAMS, "protocolVersion must be an integer")
@@ -759,7 +759,7 @@ class AcpServer:
             if not st.connected and st.error != "disabled":
                 self._log(f"MCP server {st.name!r} failed to start: {st.error}")
 
-    async def _handle_session_new(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_session_new(self, params: Mapping[str, object]) -> dict[str, object]:
         workdir = _resolve_session_workdir(params, self._default_workdir)
         agent = self._agent_factory(workdir, None)
         await agent.begin_session("startup")
@@ -767,7 +767,7 @@ class AcpServer:
         state = self._register_session(workdir, agent)
         return {"sessionId": state.session_id, "modes": state.mode_state()}
 
-    async def _handle_session_load(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_session_load(self, params: Mapping[str, object]) -> dict[str, object]:
         sid = params.get("sessionId")
         if not isinstance(sid, str) or not sid.strip():
             raise JsonRpcError(INVALID_PARAMS, "sessionId must be a non-empty string")
@@ -787,7 +787,7 @@ class AcpServer:
             self.send_update(state.session_id, update)
         return {"sessionId": state.session_id, "modes": state.mode_state()}
 
-    def _start_prompt(self, req_id: object, params: dict[str, Any]) -> None:
+    def _start_prompt(self, req_id: object, params: Mapping[str, object]) -> None:
         state = self._require_session(params)
         if state.active_prompt is not None and not state.active_prompt.done():
             raise JsonRpcError(INVALID_REQUEST, f"Session {state.session_id} already has an active prompt")
@@ -835,17 +835,17 @@ class AcpServer:
             self._emit(jsonrpc_error(req_id, INTERNAL_ERROR, str(exc)))
         except JsonRpcError as exc:
             self._emit(jsonrpc_error(req_id, exc.code, exc.message, exc.data))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - isolate prompt failures into JSON-RPC error responses
             self._log(f"Prompt error in {state.session_id}: {type(exc).__name__}: {exc}")
             self._emit(jsonrpc_error(req_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}"))
         finally:
-            if gen is not None:
+            if isinstance(gen, AsyncGenerator):
                 await gen.aclose()
             if state.active_prompt_id == req_id:
                 state.active_prompt = None
                 state.active_prompt_id = None
 
-    def _handle_session_set_mode(self, params: dict[str, object]) -> dict[str, object]:
+    def _handle_session_set_mode(self, params: Mapping[str, object]) -> dict[str, object]:
         state = self._require_session(params)
         raw_mode = params.get("modeId")
         if not isinstance(raw_mode, str) or raw_mode not in AGENT_MODES:
@@ -860,7 +860,7 @@ class AcpServer:
         )
         return {"modeId": raw_mode}
 
-    def _handle_session_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _handle_session_cancel(self, params: Mapping[str, object]) -> dict[str, object]:
         state = self._require_session(params)
         state.cancelled = True
         task = state.active_prompt
@@ -887,7 +887,7 @@ class AcpServer:
         req_id = msg.get("id")
         raw_params = msg.get("params")
         if raw_params is None:
-            params: dict[str, Any] = {}
+            params: Mapping[str, object] = {}
         elif isinstance(raw_params, dict):
             params = raw_params
         else:
@@ -915,7 +915,7 @@ class AcpServer:
         except JsonRpcError as exc:
             if has_id:
                 self._emit(jsonrpc_error(req_id, exc.code, exc.message, exc.data))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - isolate handler failures into JSON-RPC error responses
             self._log(f"Handler error for {method}: {type(exc).__name__}: {exc}")
             if has_id:
                 self._emit(jsonrpc_error(req_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}"))
@@ -949,7 +949,7 @@ class AcpServer:
         for state in list(self.sessions.values()):
             try:
                 await state.agent.services.aclose()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - best-effort session teardown must continue for remaining sessions
                 self._log(f"Error closing session {state.session_id}: {exc}")
             finally:
                 try:
@@ -968,7 +968,7 @@ async def _serve_stdio_async(
 ) -> int:
     write_lock = threading.Lock()
 
-    def write_message(payload: dict[str, Any]) -> None:
+    def write_message(payload: dict[str, object]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         with write_lock:
             stdout.write(encoded)

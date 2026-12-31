@@ -41,6 +41,10 @@ jobs:
       - name: Tier 1 AI-Native guardrails (ruff, AST boundaries, ratchets, CODEMAP, mypy, startup budgets)
         run: uv run --python 3.13 python scripts/verify.py --tier precommit
 
+      - name: Verify Session Inbox wire fixtures are up to date
+        shell: bash
+        run: uv run --python 3.13 python scripts/gen_inbox_wire_fixtures.py --check
+
       - name: Layering and bounded concurrency
         run: uv run --python 3.13 pytest -p no:cov -q tests/test_architecture_layers.py tests/test_guardrails_tooling.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
 

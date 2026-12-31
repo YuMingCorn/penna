@@ -59,13 +59,9 @@
     "model/pool.py": 3,
     "trace/recorder.py": 1
   },
-  "any_usage": {
-    "cli/acp.py": 56
-  },
+  "any_usage": {},
   "cast_usage": {},
-  "noqa_unjustified": {
-    "cli/acp.py": 3
-  },
+  "noqa_unjustified": {},
   "broad_except": {
     "cli/acp.py": 3,
     "cli/commands/session_cmd.py": 1,
@@ -108,9 +104,7 @@
   "oversized_modules": {},
   "high_fanout_modules": {},
   "web_oversized_files": {},
-  "mypy_cli_errors": {
-    "cli/acp.py": 3
-  },
+  "mypy_cli_errors": {},
   "startup_budgets": {
     "import_penna": {
       "label": "import penna",
