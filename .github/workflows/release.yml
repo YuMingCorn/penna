@@ -190,6 +190,10 @@ jobs:
       - name: Run Tier 1 verification gate
         run: uv run --python 3.13 python scripts/verify.py --tier precommit
 
+      - name: Run offline KV-cache harness regression gate (loopback)
+        shell: bash
+        run: uv run --python 3.13 python benchmarks/run_bench.py --gate benchmarks/manifests/harness_gate_v1.json --loopback --loopback-slots 1 --results-dir "${{ runner.temp }}/harness-gate" --step-summary "$GITHUB_STEP_SUMMARY"
+
       - name: Build the wheel and sdist
         run: uv build --out-dir dist
 

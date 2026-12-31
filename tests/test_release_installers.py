@@ -717,3 +717,29 @@ def test_release_ci_gate_script_decision_logic(tmp_path: Path) -> None:
     assert res_ok.returncode == 0, res_ok.stderr
     assert "Verified passing ci.yml run 11" in res_ok.stdout
 
+
+def test_ci_and_release_workflows_run_offline_loopback_harness_gate() -> None:
+    expected_cmd = (
+        "uv run --python 3.13 python benchmarks/run_bench.py "
+        "--gate benchmarks/manifests/harness_gate_v1.json "
+        "--loopback --loopback-slots 1 "
+        '--results-dir "${{ runner.temp }}/harness-gate" '
+        '--step-summary "$GITHUB_STEP_SUMMARY"'
+    )
+
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    gates_job = ci_text.split("\n  gates:\n", maxsplit=1)[1].split("\n  web:\n", maxsplit=1)[0]
+    assert expected_cmd in gates_job, "ci.yml jobs.gates must run full offline loopback harness gate"
+    assert "--limit" not in gates_job, "ci.yml jobs.gates must run all smoke tasks without --limit"
+
+    release_text = RELEASE_YML.read_text(encoding="utf-8")
+    dist_job = release_text.split("\n  dist:\n", maxsplit=1)[1].split("\n  executable:\n", maxsplit=1)[0]
+    assert expected_cmd in dist_job, "release.yml jobs.dist must run full offline loopback harness gate"
+    assert "--limit" not in dist_job, "release.yml jobs.dist must run all smoke tasks without --limit"
+    tier1_idx = dist_job.index("Run Tier 1 verification gate")
+    gate_idx = dist_job.index(expected_cmd)
+    build_idx = dist_job.index("Build the wheel and sdist")
+    assert tier1_idx < gate_idx < build_idx, (
+        "release.yml harness gate must run after Tier 1 verification and before building wheel/sdist"
+    )
+

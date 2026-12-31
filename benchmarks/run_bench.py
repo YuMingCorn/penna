@@ -1820,11 +1820,13 @@ def _tokenize_loopback_request(tools: Sequence[object], messages: Sequence[objec
 
 
 class _LoopbackGateServer:
-    """In-process deterministic llamacpp-like HTTP server with 2-slot LCP KV-cache simulation."""
+    """In-process deterministic llamacpp-like HTTP server with N-slot LCP KV-cache simulation."""
 
     def __init__(self, *, model: str = "loopback-gate-model", kv_slots: int = 2, n_ctx: int = 65_536) -> None:
+        if kv_slots < 1:
+            raise ValueError(f"kv_slots must be >= 1 (got {kv_slots})")
         self.model = model
-        self.kv_slots = max(1, kv_slots)
+        self.kv_slots = kv_slots
         self.n_ctx = n_ctx
         self._lock = threading.Lock()
         self._slot_tokens: list[list[str]] = [[] for _ in range(self.kv_slots)]
@@ -2365,6 +2367,64 @@ def evaluate_gate(
         "checks": checks,
         "baseline_deltas": baseline_deltas,
     }
+
+
+def _format_gate_step_summary(
+    report: Mapping[str, object],
+    summary: Mapping[str, object],
+    *,
+    loopback_slots: int | None = None,
+) -> str:
+    manifest_name = str(report.get("manifest_name") or "baseline-only")
+    loopback = bool(report.get("loopback_mode"))
+    verdict = "PASS" if report.get("ok") else "FAIL"
+    slots_label = f"{loopback_slots}-slot" if (loopback and loopback_slots is not None) else "N/A"
+    raw_harnesses = summary.get("harnesses")
+    harnesses_map = raw_harnesses if isinstance(raw_harnesses, Mapping) else {}
+    raw_targets = report.get("harnesses")
+    targets = [str(h) for h in raw_targets] if isinstance(raw_targets, list) else [str(k) for k in harnesses_map]
+
+    lines = [
+        f"## Harness Regression Gate: {verdict}",
+        "",
+        f"- Manifest: `{manifest_name}`",
+        f"- Mode: `{'loopback (' + slots_label + ')' if loopback else 'live'}`",
+        "",
+        "| Harness | Status | Loopback Slots | Tasks | Steady KV Hit % | Prefix Retention % | Unexpected Busts | Tool Error Rate % | Loop Aborts |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for h in targets:
+        h_raw = harnesses_map.get(h)
+        h_stats = h_raw if isinstance(h_raw, Mapping) else {}
+        total = int(_as_float(h_stats.get("total")) or 0)
+        steady_kv = _as_float(h_stats.get("steady_state_kv_hit_pct"))
+        prefix_ret = _as_float(h_stats.get("steady_state_prefix_retention_pct"))
+        unexpected_busts = int(_as_float(h_stats.get("unexpected_cache_busts")) or 0)
+        tool_calls = int(_as_float(h_stats.get("tool_calls")) or 0)
+        tool_errors = int(_as_float(h_stats.get("tool_errors")) or 0)
+        loop_aborts = int(_as_float(h_stats.get("loop_aborts")) or 0)
+        steady_str = f"{steady_kv:.2f}%" if steady_kv is not None else "N/A"
+        prefix_str = f"{prefix_ret:.2f}%" if prefix_ret is not None else "N/A"
+        if tool_calls > 0:
+            err_rate_str = f"{(100.0 * tool_errors / tool_calls):.2f}%"
+        elif loopback:
+            err_rate_str = "N/A"
+        else:
+            err_rate_str = "0.00%"
+        slots_cell = str(loopback_slots) if (loopback and loopback_slots is not None) else "N/A"
+        lines.append(
+            f"| `{h}` | {verdict} | {slots_cell} | {total} | {steady_str} | {prefix_str} | {unexpected_busts} | {err_rate_str} | {loop_aborts} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _append_step_summary(path: Path, markdown: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(markdown)
+        if not markdown.endswith("\n"):
+            fh.write("\n")
 
 
 def _format_gate_table(report: Mapping[str, object]) -> str:
@@ -3039,6 +3099,8 @@ def run_live(
     use_proxy = bool(getattr(args, "metering_proxy", False))
     enforce_sampling = bool(getattr(args, "enforce_sampling", False))
     loopback_mode = bool(getattr(args, "loopback", False))
+    loopback_slots = int(getattr(args, "loopback_slots", 2))
+    step_summary_raw = str(getattr(args, "step_summary", "") or "")
     record_cassette_raw = str(getattr(args, "record_cassette", "") or "")
     replay_cassette_raw = str(getattr(args, "replay_cassette", "") or "")
     replay_kv_profile = str(getattr(args, "replay_kv_profile", "strata") or "strata")
@@ -3055,6 +3117,9 @@ def run_live(
         return 2
     if record_cassette_raw:
         use_proxy = True
+    if loopback_slots < 1:
+        print(f"Error: --loopback-slots must be >= 1 (got {loopback_slots})", file=sys.stderr)
+        return 2
     if workers < 1:
         print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
         return 2
@@ -3194,13 +3259,14 @@ def run_live(
     loopback_server: _LoopbackGateServer | None = None
     if loopback_mode:
         loopback_model = args.model or "loopback-gate-model"
-        loopback_server = _LoopbackGateServer(model=loopback_model)
+        loopback_server = _LoopbackGateServer(model=loopback_model, kv_slots=loopback_slots)
         loopback_server.__enter__()
         args.base_url = loopback_server.base_url
         args.model = loopback_model
         effective_base_url = loopback_server.base_url
         if not args.api_key:
             args.api_key = "loopback"
+        print(f"[loopback] active at {effective_base_url} ({loopback_slots}-slot LCP KV-cache sim)", flush=True)
 
     replay_server: CassetteReplayServer | None = None
     if replay_cassette_raw:
@@ -3274,6 +3340,7 @@ def run_live(
             "metering_proxy": use_proxy,
             "enforce_sampling": enforce_sampling,
             "loopback_mode": loopback_mode,
+            "loopback_slots": loopback_slots if loopback_mode else None,
             "cassette_record_path": str(cassette_record_path) if cassette_record_path else None,
             "cassette_replay_path": replay_cassette_raw or None,
             "replay_kv_profile": replay_kv_profile if replay_cassette_raw else None,
@@ -3421,8 +3488,19 @@ def run_live(
             loopback_mode=loopback_mode,
             target_harnesses=harnesses if "penna" not in harnesses else ["penna"],
         )
+        if loopback_mode:
+            gate_report["loopback_slots"] = loopback_slots
         gate_path = out_dir / "gate_report.json"
         _atomic_write_text(gate_path, json.dumps(gate_report, indent=2, ensure_ascii=False) + "\n")
+        if step_summary_raw:
+            _append_step_summary(
+                Path(step_summary_raw),
+                _format_gate_step_summary(
+                    gate_report,
+                    summary_obj,
+                    loopback_slots=loopback_slots if loopback_mode else None,
+                ),
+            )
         print(_format_gate_table(gate_report))
         print(f"Gate report written to: {gate_path}")
         return 0 if gate_report["ok"] else 1
@@ -3530,8 +3608,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dest-dir", default="", help="Optional destination directory for --unpack (default: benchmarks/results/<run_name>)")
     p.add_argument("--gate", default="", help="Path to a schema-1 harness gate manifest JSON to enforce thresholds")
     p.add_argument("--compare-baseline", default="", help="Path to a previous summary.json to check regression ceilings")
-    p.add_argument("--loopback", action="store_true", help="Run offline zero-GPU loopback server (2-slot llamacpp LCP KV-cache sim; skips task pass-rate gate)")
+    p.add_argument("--loopback", action="store_true", help="Run offline zero-GPU loopback server (N-slot llamacpp LCP KV-cache sim via --loopback-slots; skips task pass-rate gate)")
+    p.add_argument("--loopback-slots", type=int, default=2, help="KV cache slot count for --loopback server (default: 2, must be >= 1)")
+    p.add_argument("--step-summary", default="", help="Optional path to append a Markdown gate summary table (e.g. $GITHUB_STEP_SUMMARY)")
     args = p.parse_args(argv)
+    if args.loopback_slots < 1:
+        raise ValueError(f"--loopback-slots must be >= 1 (got {args.loopback_slots})")
     if args.gate:
         gate_manifest = load_gate_manifest(Path(args.gate))
         if args.track is None:

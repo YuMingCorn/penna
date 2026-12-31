@@ -56,6 +56,10 @@ jobs:
       - name: Protocol hardening, failover invariants and mid-stream retry
         run: uv run --python 3.13 pytest -p no:cov -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
 
+      - name: Run offline KV-cache harness regression gate (loopback)
+        shell: bash
+        run: uv run --python 3.13 python benchmarks/run_bench.py --gate benchmarks/manifests/harness_gate_v1.json --loopback --loopback-slots 1 --results-dir "${{ runner.temp }}/harness-gate" --step-summary "$GITHUB_STEP_SUMMARY"
+
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 10

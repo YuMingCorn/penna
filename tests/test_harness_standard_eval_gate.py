@@ -418,3 +418,56 @@ def test_run_bench_gate_loopback_end_to_end(tmp_path: Path) -> None:
         c for c in gate_report["checks"] if c.get("name") == "min_pass_rate_pct"
     ]
     assert pass_rate_checks and pass_rate_checks[0]["skipped"] is True
+
+
+def test_run_bench_loopback_slots_rejects_non_positive() -> None:
+    import pytest
+
+    assert run_bench.main(["--loopback", "--loopback-slots", "0"]) == 2
+    assert run_bench.main(["--loopback", "--loopback-slots", "-2"]) == 2
+    with pytest.raises(ValueError, match="kv_slots must be >= 1"):
+        run_bench._LoopbackGateServer(kv_slots=0)
+
+
+def test_run_bench_gate_loopback_slots_and_step_summary(tmp_path: Path) -> None:
+    out_dir = tmp_path / "gate_slots_out"
+    summary_md = tmp_path / "nested" / "summary.md"
+    summary_md.parent.mkdir(parents=True, exist_ok=True)
+    summary_md.write_text("# Existing Header\n\n", encoding="utf-8")
+
+    rc = run_bench.main([
+        "--gate",
+        str(REPO_ROOT / "benchmarks" / "manifests" / "harness_gate_v1.json"),
+        "--loopback",
+        "--loopback-slots",
+        "1",
+        "--limit",
+        "1",
+        "--results-dir",
+        str(out_dir),
+        "--step-summary",
+        str(summary_md),
+    ])
+    assert rc == 0, f"gate loopback-slots=1 failed with rc={rc}"
+
+    meta = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta["loopback_mode"] is True
+    assert meta["loopback_slots"] == 1
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    penna_stats = summary["harnesses"]["penna"]
+    assert penna_stats["total"] == 1
+
+    gate_report = json.loads((out_dir / "gate_report.json").read_text(encoding="utf-8"))
+    assert gate_report["ok"] is True
+    assert gate_report["loopback_slots"] == 1
+
+    md_text = summary_md.read_text(encoding="utf-8")
+    assert md_text.startswith("# Existing Header\n\n")
+    assert "## Harness Regression Gate: PASS" in md_text
+    assert "loopback (1-slot)" in md_text
+    assert f"{penna_stats['steady_state_kv_hit_pct']:.2f}%" in md_text
+    assert f"{penna_stats['steady_state_prefix_retention_pct']:.2f}%" in md_text
+    assert f"| `penna` | PASS | 1 | 1 |" in md_text
+    assert f"| {int(penna_stats['unexpected_cache_busts'])} |" in md_text
+    assert f"| {int(penna_stats['loop_aborts'])} |" in md_text
