@@ -159,7 +159,7 @@ Explicit `allow`, `deny`, and `ask` rules always evaluate before the mode defaul
 | `default` | Prompts before every state-mutating tool call. |
 | `acceptEdits` | Auto-approves ordinary workspace edits except `.git`, `.penna/`, `~/.penna/`, `.env`, and `AGENTS.md`. Prompts for shell commands and other mutations. |
 | `plan` | Enforces read-only access. Hides mutating tools from the model and blocks all workspace changes. |
-| `auto` | Auto-approves read-only calls and non-sensitive workspace edits backed by checkpoints and Git. Routes `Bash`, network, MCP, and external calls to the fail-closed `PermissionClassifier`. |
+| `auto` | Auto-approves read-only calls, non-sensitive in-workspace file writes, and in-workspace hard-sandboxed `Bash` calls (excluding protected paths, config dirs, secret env vars, and `unsandboxed=true`). Prompts for everything else. |
 | `dontAsk` | Denies any call that would prompt. Read-only and rule-approved calls still run. |
 | `bypassPermissions` | Allows ordinary calls without prompting (alias `--mode bypass`). Hard deny rules, protected control paths, opaque shell wrappers, and worktree merges still require confirmation. |
 

@@ -43,7 +43,7 @@ npm run build       # tsc --noEmit && vite build -> ../src/penna/web/static/
 ```bash
 # 與 CI 一致的統一驗證閘門
 uv run python scripts/verify.py --tier fast       # Ruff（含 ANN401）、AST 護欄、codemap、mypy-core、mypy-guard-scripts
-uv run python scripts/verify.py --tier precommit  # + mypy-cli 上限、決定性啟動預算探針、H1 至 H8 稽核
+uv run python scripts/verify.py --tier precommit  # + mypy-cli 上限、決定性啟動預算探針、H1 至 H11 稽核
 uv run python scripts/verify.py --tier full       # + 啟動耗時探針、完整稽核、全量離線 pytest
 uv run python scripts/verify.py --tighten         # 重建 codemap 並調降 scripts/arch_baseline.json 上限
 
@@ -66,7 +66,7 @@ uv run pytest -n auto tests/terminal
 
 - **靜態與型別檢查（`scripts/verify.py`）。** 執行 `ruff`（含禁止函式註記裸 `Any` 的 `ANN401`）與 11 個非 CLI 子套件的 `mypy --strict`。
 - **AST 與基線護欄（`scripts/guard.py`）。** 強制檢查 12 個子套件的無循環 DAG、零執行期循環、零裸 `Any`（`quality.bare_any`）、圈複雜度上限 `40`、`scripts/arch_baseline.json` 只降不升上限，以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則。
-- **啟動預算與稽核探針。** `scripts/startup_probe.py` 檢查冷啟動模組與記憶體預算。`scripts/harness_audit.py` 驗證 WAL、Trace、TUI 靜止、渲染快取、CI、延遲 barrel 與跨 OS 行為（H1 至 H8）。
+- **啟動預算與稽核探針。** `scripts/startup_probe.py` 檢查冷啟動模組與記憶體預算。`scripts/harness_audit.py` 驗證 WAL、Trace、TUI 靜止、渲染快取、CI、測試確定性、延遲 barrel、跨 OS 行為、PyInstaller 打包一致性、啟動預載序列化與 KV-Cache／單槽壓縮不變量（H1 至 H11）。
 - **性質與證明測試。** Hypothesis 套件（`tests/test_props_*.py`）與不變量測試（`tests/test_prove_*.py`）驗證權限、密鑰遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、plugins、Web UI 協定與設定檔。
 
 ## 執行發布前實機 Dogfooding

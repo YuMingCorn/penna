@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Only the latest `0.12.x` release receives security fixes.
+Only the latest `0.15.x` release receives security fixes.
 
 | Version | Supported |
 |---|---|
-| `0.12.x` | Yes |
-| `< 0.12.0` | No |
+| `0.15.x` | Yes |
+| `< 0.15.0` | No |
 
 ## Deployment model
 

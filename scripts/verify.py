@@ -359,7 +359,7 @@ def run_tier(
     # 2. Single-pass AST guard + CODEMAP freshness (+ CLI mypy ratchet in precommit/full)
     results.extend(_run_ast_and_codemap_step(root, with_mypy_cli=(tier in ("precommit", "full"))))
 
-    # 3. Strict mypy on all 10 clean subpackages + package root (from pyproject.toml)
+    # 3. Strict mypy on all 11 clean subpackages + package root (from pyproject.toml)
     results.append(_run_step("mypy-core", [sys.executable, "-m", "mypy"], cwd=root))
     mypy_path = str(root / "src")
     if existing_mypy_path := os.environ.get("MYPYPATH"):
@@ -381,7 +381,7 @@ def run_tier(
         )
     )
 
-    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing) + harness audit (H1-H7)
+    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing) + harness audit (H1-H11)
     if tier == "precommit":
         results.append(_run_startup_step(root, mode="deterministic", runs=timing_runs))
         results.append(_run_harness_audit_step(root, fast=True))

@@ -159,7 +159,7 @@ penna -p "Inspect build logs" --output-format stream-json
 | `default` | 每次改動狀態的工具呼叫前都詢問確認。 |
 | `acceptEdits` | 自動核准一般工作區檔案編輯，但排除 `.git`、`.penna/`、`~/.penna/`、`.env` 與 `AGENTS.md`。Shell 指令與其他改動仍會詢問。 |
 | `plan` | 強制唯讀存取。向模型隱藏改動型工具並阻擋一切工作區變更。 |
-| `auto` | 自動核准唯讀呼叫與具檢查點及 Git 保護的一般工作區編輯。將 `Bash`、網路、MCP 與工作區外呼叫交由 fail-closed 的 `PermissionClassifier` 審核。 |
+| `auto` | 自動核准唯讀呼叫、工作區內一般檔案寫入，以及工作區內的硬沙盒 `Bash` 指令（排除受保護路徑、設定目錄、機密環境變數與 `unsandboxed=true`）。其餘操作一律詢問使用者。 |
 | `dontAsk` | 拒絕所有需要詢問確認的呼叫。唯讀與規則允許的呼叫照常執行。 |
 | `bypassPermissions` | 一般呼叫不詢問直接執行（別名 `--mode bypass`）。硬拒絕規則、受保護控制路徑、不透明 shell 包裝與 worktree 合併仍須確認。 |
 
