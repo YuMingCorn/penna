@@ -43,7 +43,7 @@ Offline tests run without a live model server. On Windows consoles with non-UTF-
 ```bash
 # Unified verification gate matching CI
 uv run python scripts/verify.py --tier fast       # Ruff (incl. ANN401), AST guard, codemap, mypy-core, mypy-guard-scripts
-uv run python scripts/verify.py --tier precommit  # + mypy-cli caps, deterministic startup probes, H1-H8 harness audit
+uv run python scripts/verify.py --tier precommit  # + mypy-cli caps, deterministic startup probes, H1-H11 harness audit
 uv run python scripts/verify.py --tier full       # + startup timing probes, full harness audit, full offline pytest
 uv run python scripts/verify.py --tighten         # Regenerate codemap and lower arch_baseline.json ceilings
 
@@ -66,7 +66,7 @@ CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 
 
 - **Static and layer checks (`scripts/verify.py`).** Runs `ruff` (including `ANN401` banning bare `Any` in annotations) and `mypy --strict` across all 11 non-CLI subpackages.
 - **AST and baseline guard (`scripts/guard.py`).** Enforces the 12-package acyclic DAG, zero runtime cycles, zero bare `Any` (`quality.bare_any`), a complexity cap of `40`, non-increasing ceilings in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`.
-- **Startup and audit probes.** `scripts/startup_probe.py` enforces cold-start module and memory budgets. `scripts/harness_audit.py` checks H1 through H8 invariants across WAL, trace, TUI quiescence, render caches, CI, lazy barrels, and cross-OS behavior.
+- **Startup and audit probes.** `scripts/startup_probe.py` enforces cold-start module and memory budgets. `scripts/harness_audit.py` checks H1 through H11 invariants across WAL, trace, TUI quiescence, render caches, CI, test determinism, lazy barrels, cross-OS behavior, PyInstaller packaging parity, startup preload serialization, and KV-cache / single-slot compaction.
 - **Property and proof suites.** Hypothesis suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) test permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, Web UI protocols, and settings.
 
 ## Run live pre-release dogfooding

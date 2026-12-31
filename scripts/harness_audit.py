@@ -1,6 +1,6 @@
 """Deterministic harness audit encoding recurring CI, WAL, trace, TUI, and test-hygiene failure modes.
 
-Checks H1-H10 turn concrete regressions caught during PR #18, PR #20, PR #30, PR #44, #61, and #62 into fast, rerunnable probes:
+Checks H1-H11 turn concrete regressions caught during PR #18, PR #20, PR #30, PR #44, #61, and #62 into fast, rerunnable probes:
   H1  wal-first-write        Fresh Session.append() creates .jsonl synchronously inside an event loop.
   H2  trace-seq-reconcile    Trace batched writes stay monotonic and gap-free across external appends.
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
@@ -11,6 +11,7 @@ Checks H1-H10 turn concrete regressions caught during PR #18, PR #20, PR #30, PR
   H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
   H9  pyinstaller-packaging-parity  packaging/penna.spec, packaging/penna_entry.py, and pyproject.toml keep bundled datas, collect_submodules("penna"), and frozen PYZ snapshotting aligned.
   H10 startup-preload-serialization   src/penna/cli/launch.py serializes background preload importlib.import_module calls behind _ensure_import_lock().
+  H11 kv-and-single-slot-invariants   Enforces >=90% KV gate floor, local shared-KV dialect flags, and 1-slot Cache-Safe Fork compaction (blocks Sidecar, sync pre_compact LLM, and cold auto summary).
 
 Usage:
     uv run python scripts/harness_audit.py [--fast] [--json] [--check-rulesets] [--root PATH]
