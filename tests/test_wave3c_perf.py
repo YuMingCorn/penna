@@ -38,17 +38,19 @@ from tests.agent_factory import make_agent
 
 
 class _FakeSSEResponse:
+    encoding = "utf-8"
+
     def __init__(self, chunks: list[str | tuple[float, str]]) -> None:
         self._chunks = chunks
 
-    async def aiter_text(self) -> AsyncIterator[str]:
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
         for item in self._chunks:
             if isinstance(item, tuple):
                 delay, text = item
                 await asyncio.sleep(delay)
-                yield text
+                yield text.encode("utf-8")
             else:
-                yield item
+                yield item.encode("utf-8")
 
 
 @pytest.mark.asyncio

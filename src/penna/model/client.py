@@ -248,16 +248,6 @@ _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
 async def _iter_response_text(resp: httpx.Response) -> AsyncIterator[str]:
-    resp_obj: object = resp
-    if not isinstance(resp_obj, httpx.Response):
-        text_iter = resp.aiter_text()
-        try:
-            async for text in text_iter:
-                yield text
-        finally:
-            if isinstance(text_iter, AsyncGenerator):
-                await text_iter.aclose()
-        return
     decoder = codecs.getincrementaldecoder(resp.encoding or "utf-8")(errors="replace")
     byte_iter = resp.aiter_bytes()
     try:

@@ -317,6 +317,17 @@ class SettingsPanel:
     def close_panel(self) -> None:
         self._close()
 
+    async def aclose_panel(self) -> None:
+        """Close the panel, cancel all pending probes (including form probes), and await their exit."""
+        pending: list[asyncio.Task[None]] = [t for t in self._probe_tasks if isinstance(t, asyncio.Task)]
+        if self.form is not None:
+            form_task = self.form.pending_probe_task()
+            if form_task is not None:
+                pending.append(form_task)
+        self._close()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     def enter_toolbar(self) -> None:
         self._enter_toolbar()
 

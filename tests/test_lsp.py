@@ -632,4 +632,3 @@ async def test_close_all_active_managers_sync_terminates_live_server_and_clears_
     finally:
         await manager.close()
         unregister_active_manager(workspace, manager)
-        await asyncio.sleep(0)

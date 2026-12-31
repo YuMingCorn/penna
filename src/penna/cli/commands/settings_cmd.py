@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shlex
 from collections.abc import Callable
@@ -949,10 +948,7 @@ async def open_settings(app: App, tab: str) -> bool:
     try:
         opened = await opener(panel)
     finally:
-        probe_tasks = [t for t in panel._probe_tasks if isinstance(t, asyncio.Task)]
-        panel.close_panel()
-        if probe_tasks:
-            await asyncio.gather(*probe_tasks, return_exceptions=True)
+        await panel.aclose_panel()
     if not opened:
         return False
     if changes:

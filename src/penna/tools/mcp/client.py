@@ -705,10 +705,12 @@ class MCPHttpClient(_MCPBaseClient):
                     continue
                 return self._unpack_response(rpc_msg)
         finally:
-            if isinstance(msgs, AsyncGenerator):
-                await msgs.aclose()
-            if isinstance(raw_lines, AsyncGenerator):
-                await raw_lines.aclose()
+            try:
+                if isinstance(msgs, AsyncGenerator):
+                    await msgs.aclose()
+            finally:
+                if isinstance(raw_lines, AsyncGenerator):
+                    await raw_lines.aclose()
         raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
 
     async def _send_request_once(

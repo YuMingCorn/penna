@@ -70,9 +70,12 @@ def assert_no_leaked_wal_threads(before: set[tuple[int | None, str]]) -> None:
 def assert_no_leaked_asyncio_tasks(
     loop: asyncio.AbstractEventLoop,
     current: asyncio.Task[object] | None = None,
+    *,
+    ignore: set[asyncio.Task[object]] | None = None,
 ) -> None:
-    """Assert no pending asyncio tasks remain on loop other than current, cancelling any leaked tasks."""
-    leaked = [t for t in asyncio.all_tasks(loop) if not t.done() and t is not current]
+    """Assert no pending asyncio tasks remain on loop other than current/ignore, cancelling any leaked tasks."""
+    ignored = ignore or set()
+    leaked = [t for t in asyncio.all_tasks(loop) if not t.done() and t is not current and t not in ignored]
     if not leaked:
         return
     names = [f"{t.get_name()} ({t.get_coro()!r})" for t in leaked]
@@ -102,7 +105,7 @@ _PYTEST_ASYNCIO_RUNNER_FIXTURES = (
 
 @pytest.fixture(autouse=True)
 def _assert_no_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Fail async tests that leave pending asyncio tasks before pytest-asyncio closes the loop."""
+    """Fail async tests that leave newly spawned pending asyncio tasks before pytest-asyncio closes the loop."""
     runner: asyncio.Runner | None = None
     for name in _PYTEST_ASYNCIO_RUNNER_FIXTURES:
         if name in request.fixturenames:
@@ -110,10 +113,15 @@ def _assert_no_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Iterator[
             if isinstance(candidate, asyncio.Runner):
                 runner = candidate
                 break
+    before: set[asyncio.Task[object]] = set()
+    if runner is not None:
+        loop = runner.get_loop()
+        if not loop.is_closed():
+            before = {t for t in asyncio.all_tasks(loop) if not t.done()}
     yield
     if runner is None:
         return
     loop = runner.get_loop()
     if loop.is_closed():
         return
-    assert_no_leaked_asyncio_tasks(loop)
+    assert_no_leaked_asyncio_tasks(loop, ignore=before)

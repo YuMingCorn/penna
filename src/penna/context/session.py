@@ -475,7 +475,7 @@ class Session(SessionControllerMixin, SessionInboxMixin):
         self._fsync_cond = threading.Condition(self._fsync_lock)
         self._fsync_dirty = False
         self._fsync_in_flight = False
-        self._fsync_active = False
+        self._fsync_owner: threading.Thread | None = None
         self._fsync_closed = False
         self._fsync_threads: list[threading.Thread] = []
         self._sanitized_messages: list[dict[str, object]] = []
@@ -984,7 +984,7 @@ class Session(SessionControllerMixin, SessionInboxMixin):
         deadline = time.monotonic() + max(0.0, timeout)
         self.flush(timeout=max(0.0, deadline - time.monotonic()))
         if self.persist:
-            self.flush_pending_disk(timeout=max(0.0, deadline - time.monotonic()))
+            self._flush_pending_disk_records(timeout=max(0.0, deadline - time.monotonic()))
         with self._wal_cond:
             self._wal_closed = True
             self._wal_stop_requested = True
@@ -1039,13 +1039,13 @@ class Session(SessionControllerMixin, SessionInboxMixin):
             else:
                 self._fsync_dirty = True
                 self._fsync_threads = [t for t in self._fsync_threads if t.is_alive()]
-                if not self._fsync_active:
+                if self._fsync_owner is None:
                     t = threading.Thread(
                         target=self._bg_fsync_worker,
                         name=f"penna-wal-fsync-{self.id[:24]}",
                         daemon=True,
                     )
-                    self._fsync_active = True
+                    self._fsync_owner = t
                     self._fsync_threads.append(t)
                     t.start()
                 self._fsync_cond.notify_all()
@@ -1053,11 +1053,13 @@ class Session(SessionControllerMixin, SessionInboxMixin):
             _fsync_path(self.path)
 
     def _bg_fsync_worker(self) -> None:
+        me = threading.current_thread()
         try:
             while True:
                 with self._fsync_cond:
                     if not self._fsync_dirty:
-                        self._fsync_active = False
+                        if self._fsync_owner is me:
+                            self._fsync_owner = None
                         self._fsync_cond.notify_all()
                         return
                     self._fsync_dirty = False
@@ -1069,14 +1071,16 @@ class Session(SessionControllerMixin, SessionInboxMixin):
                 with self._fsync_cond:
                     self._fsync_in_flight = False
                     if not self._fsync_dirty:
-                        self._fsync_active = False
+                        if self._fsync_owner is me:
+                            self._fsync_owner = None
                         self._fsync_cond.notify_all()
                         return
         finally:
             with self._fsync_cond:
-                self._fsync_in_flight = False
-                self._fsync_active = False
-                self._fsync_cond.notify_all()
+                if self._fsync_owner is me:
+                    self._fsync_in_flight = False
+                    self._fsync_owner = None
+                    self._fsync_cond.notify_all()
 
     def _wait_bg_fsync(self, timeout: float = 5.0, *, join_threads: bool = False) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -1100,14 +1104,18 @@ class Session(SessionControllerMixin, SessionInboxMixin):
                 still_busy = self._fsync_dirty or self._fsync_in_flight
                 if not pending and not still_busy:
                     return True
+                if not pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        _warn_session_io(self.path, TimeoutError("Timed out waiting for background WAL fsync"))
+                        return False
+                    self._fsync_cond.wait(timeout=rem)
+                    continue
             for t in pending:
                 rem = max(0.0, deadline - time.monotonic())
                 t.join(timeout=rem)
             if any(t.is_alive() for t in pending):
                 _warn_session_io(self.path, TimeoutError("Timed out joining background WAL fsync thread"))
-                return False
-            if not pending and time.monotonic() >= deadline:
-                _warn_session_io(self.path, TimeoutError("Timed out waiting for background WAL fsync"))
                 return False
 
     def _write_record_locked(self, rec: dict[str, object], *, force_sync: bool = False) -> bool:
@@ -1124,16 +1132,19 @@ class Session(SessionControllerMixin, SessionInboxMixin):
         if drained:
             del pending[:drained]
 
-    def flush_pending_disk(self, timeout: float = 5.0) -> None:
-        if not self.persist:
-            return
-        deadline = time.monotonic() + max(0.0, timeout)
-        self.flush(timeout=max(0.0, deadline - time.monotonic()))
+    def _flush_pending_disk_records(self, timeout: float = 5.0) -> None:
+        self.flush(timeout=timeout)
         try:
             with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key), self._io_lock:
                 self._flush_pending_locked(force_sync=True)
         except OSError as exc:
             self._disable_persistence(exc)
+
+    def flush_pending_disk(self, timeout: float = 5.0) -> None:
+        if not self.persist:
+            return
+        deadline = time.monotonic() + max(0.0, timeout)
+        self._flush_pending_disk_records(timeout=max(0.0, deadline - time.monotonic()))
         self._wait_bg_fsync(timeout=max(0.0, deadline - time.monotonic()))
 
     def _commit(self, rec: dict[str, object]) -> None:
