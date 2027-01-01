@@ -99,6 +99,36 @@ def _kept_options(raw: str) -> tuple[str, ...]:
     return tuple(str(o) for o in data) if isinstance(data, list) else ()
 
 
+def _record_assistant_calls(calls: dict[str, tuple[str, dict[str, object]]], raw_tool_calls: object) -> None:
+    """Index assistant tool_calls by call id for pairing with subsequent tool results."""
+    for tc in tool_call_list(raw_tool_calls):
+        raw_fn = tc.get("function")
+        fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, Mapping) else {}
+        calls[str(tc.get("id") or "")] = (str(fn.get("name") or ""), tool_args(fn.get("arguments")))
+
+
+def _kept_from_tool_result(call_id: str, name: str, args: Mapping[str, object], content: str) -> KeptItem | None:
+    """Build a KeptItem from a Skill or AskUser tool result, or None if not kept."""
+    if name == "Skill" and not content.startswith("Error:"):
+        return KeptItem("skill", str(args.get("name") or "").strip() or call_id, content, call_id=call_id)
+    if name == "AskUser":
+        qs = [q for q in _as_list(args.get("questions")) if isinstance(q, dict)]
+        return KeptItem(
+            "ask",
+            call_id,
+            content,
+            question="\n".join(str(q.get("question") or "") for q in qs),
+            options=tuple(
+                str(o.get("label") or "")
+                for q in qs
+                for o in _as_list(q.get("options"))
+                if isinstance(o, dict)
+            ),
+            call_id=call_id,
+        )
+    return None
+
+
 def collect_kept(messages: Sequence[Mapping[str, object]]) -> list[KeptItem]:
     """Collect Skill bodies and AskUser answers from conversation messages."""
     calls: dict[str, tuple[str, dict[str, object]]] = {}
@@ -111,32 +141,13 @@ def collect_kept(messages: Sequence[Mapping[str, object]]) -> list[KeptItem]:
     for m in messages:
         role, content = m.get("role"), m.get("content")
         if role == "assistant":
-            for tc in tool_call_list(m.get("tool_calls")):
-                raw_fn = tc.get("function")
-                fn: Mapping[str, object] = raw_fn if isinstance(raw_fn, Mapping) else {}
-                calls[str(tc.get("id") or "")] = (str(fn.get("name") or ""), tool_args(fn.get("arguments")))
+            _record_assistant_calls(calls, m.get("tool_calls"))
         elif role == "tool" and isinstance(content, str):
             call_id = str(m.get("tool_call_id") or "")
             name, args = calls.get(call_id, ("", {}))
-            if name == "Skill" and not content.startswith("Error:"):
-                put(KeptItem("skill", str(args.get("name") or "").strip() or call_id, content, call_id=call_id))
-            elif name == "AskUser":
-                qs = [q for q in _as_list(args.get("questions")) if isinstance(q, dict)]
-                put(
-                    KeptItem(
-                        "ask",
-                        call_id,
-                        content,
-                        question="\n".join(str(q.get("question") or "") for q in qs),
-                        options=tuple(
-                            str(o.get("label") or "")
-                            for q in qs
-                            for o in _as_list(q.get("options"))
-                            if isinstance(o, dict)
-                        ),
-                        call_id=call_id,
-                    )
-                )
+            item = _kept_from_tool_result(call_id, name, args, content)
+            if item is not None:
+                put(item)
         elif role == "user":
             text = extract_text_from_content(content)
             if _COMMAND_MARK in text:
