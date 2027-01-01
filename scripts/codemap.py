@@ -389,6 +389,9 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         (
             "trace/recorder.py",
             "trace/observability.py",
+            "trace/models.py",
+            "trace/cache_attribution.py",
+            "trace/html_report.py",
             "trace/diagnostics.py",
             "trace/export.py",
             "trace/_redaction.py",

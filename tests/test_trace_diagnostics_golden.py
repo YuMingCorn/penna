@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 from pathlib import Path
 
-from penna.trace.diagnostics import analyze_cache, diff_traces
+from penna.trace.cache_attribution import analyze_cache_run
+from penna.trace.diagnostics import analyze_cache, diff_traces, load_trace_run
+from penna.trace.html_report import render_html_document
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "golden" / "trace_cache_attribution.golden.json"
 
@@ -177,3 +180,119 @@ def test_trace_cache_attribution_matches_golden_fixture(tmp_path: Path) -> None:
     expected = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
     actual = _build_snapshot(tmp_path)
     assert actual == expected
+
+
+def test_cache_attribution_module_has_zero_disk_or_async_io_imports() -> None:
+    module_path = Path(__file__).resolve().parents[1] / "src" / "penna" / "trace" / "cache_attribution.py"
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    forbidden = {"pathlib", "os", "asyncio", "io", "shutil", "subprocess"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint(forbidden), f"Pure cache_attribution imported forbidden modules: {imported & forbidden}"
+
+
+def test_pure_analyze_cache_run_matches_disk_facade(tmp_path: Path) -> None:
+    events, tool_files = _build_comprehensive_events()
+    run_dir = _write_trace_run(tmp_path / "run_diff", run_id="diff-check", events=events, tool_files=tool_files)
+    disk_report = analyze_cache(run_dir, redact=False).to_dict()
+    run = load_trace_run(run_dir, redact=False)
+    pure_report = analyze_cache_run(run, tool_names_for_sha=None).to_dict()
+
+    for key in (
+        "run_id",
+        "root",
+        "total_prompt_tokens",
+        "total_cached_tokens",
+        "overall_hit_rate",
+        "total_turns",
+        "busted_turns",
+        "steady_state_prompt_tokens",
+        "steady_state_cached_tokens",
+        "steady_state_hit_rate",
+        "steady_state_prev_total_tokens",
+        "steady_state_retained_tokens",
+        "steady_state_prefix_retention_rate",
+        "unexpected_busts",
+        "compaction_cold_prefills",
+        "compaction_reprefilled_tokens",
+        "cause_counts",
+    ):
+        assert pure_report[key] == disk_report[key], f"Mismatch on top-level field {key}"
+
+    disk_entries = disk_report["entries"]
+    pure_entries = pure_report["entries"]
+    assert isinstance(disk_entries, tuple) and isinstance(pure_entries, tuple)
+    assert len(pure_entries) == len(disk_entries)
+    for pure_e, disk_e in zip(pure_entries, disk_entries, strict=True):
+        assert isinstance(pure_e, dict) and isinstance(disk_e, dict)
+        for field_name in (
+            "seq",
+            "agent",
+            "turn_index",
+            "model",
+            "prompt_tokens",
+            "cached_tokens",
+            "cache_hit_rate",
+            "prompt_sha",
+            "tools_sha",
+            "message_count",
+            "common_prefix_len",
+            "prev_message_count",
+            "prompt_changed",
+            "tools_changed",
+            "prefix_broken",
+            "intervening_events",
+            "prev_total_tokens",
+            "retained_prefix_tokens",
+            "prefix_retention_rate",
+        ):
+            assert pure_e[field_name] == disk_e[field_name], f"Mismatch on seq={disk_e['seq']} field={field_name}"
+        pure_causes = [c["kind"] for c in pure_e["causes"]]
+        disk_causes = [c["kind"] for c in disk_e["causes"]]
+        assert pure_causes == disk_causes
+
+
+def test_render_html_document_redacts_secrets_when_called_directly(tmp_path: Path) -> None:
+    secret = "SUPER_SECRET_TOKEN_987654321"
+    events: list[dict[str, object]] = [
+        {"seq": 1, "ts": 1.0, "type": "request", "agent": "lead", "engine": {"name": f"eng-{secret}"}},
+        {
+            "seq": 2,
+            "ts": 2.0,
+            "type": "tool_result",
+            "agent": "lead",
+            "name": "Bash",
+            "is_error": True,
+            "exit_code": 1,
+            "content": f"failed with token={secret}",
+        },
+        {
+            "seq": 3,
+            "ts": 3.0,
+            "type": "model_call",
+            "agent": "lead",
+            "role": "turn",
+            "model": f"model-{secret}",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "prompt_sha": _sha("p1"),
+            "tools_sha": _sha("t1"),
+            "message_shas": [_sha("m1")],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cached_tokens": 0},
+            "duration_s": 0.2,
+        },
+        {"seq": 4, "ts": 4.0, "type": "done", "agent": "lead", "stop_reason": f"stop-{secret}", "turns": 1, "duration_s": 3.0},
+    ]
+    run_dir = _write_trace_run(tmp_path / "run_secret", run_id=f"run-{secret}", events=events)
+    unredacted_run = load_trace_run(run_dir, redact=False)
+    unredacted_cache = analyze_cache_run(unredacted_run)
+
+    html_doc = render_html_document(unredacted_run, unredacted_cache, redact=True, secrets=(secret,))
+    assert secret not in html_doc
+    assert "run-***" in html_doc
+    assert "eng-***" in html_doc
+    assert "stop-***" in html_doc

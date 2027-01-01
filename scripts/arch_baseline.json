@@ -121,7 +121,6 @@
     "tools/mcp/client.py::MCPManager._build_client": 31,
     "tools/schema.py::_coerce_lossless": 31,
     "tools/tasks.py::_list_tasks": 26,
-    "trace/diagnostics.py::analyze_cache": 39,
     "trace/export.py::_build_agent_trajectory": 27,
     "trace/export.py::samples": 27,
     "trace/export.py::trajectories": 26,
