@@ -26,10 +26,12 @@ from benchmarks.core.io import (
     unpack_bundle,
 )
 from benchmarks.core.stats import (
+    MannWhitneyResult,
     aggregate_multi_trial,
     check_paired_power,
     cluster_adjusted_ci,
     latency_percentiles,
+    mann_whitney_u_test,
     mcnemar_exact_p,
     paired_bootstrap_ci,
     pareto_frontier,
@@ -637,3 +639,103 @@ def test_aggregate_multi_trial_invariants() -> None:
     assert agg.pass_hat_k == pytest.approx((1.0 + 0.0 + 0.0) / 3.0, abs=1e-12)
     assert agg.pass_hat_k <= agg.pass_at_1 <= agg.pass_at_k
     assert agg.cluster_ci.low <= agg.pass_at_1 <= agg.cluster_ci.high
+
+
+def test_mann_whitney_u_exact_reference_values() -> None:
+    sep_low = mann_whitney_u_test([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    assert isinstance(sep_low, MannWhitneyResult)
+    assert sep_low.method == "exact"
+    assert sep_low.n_a == 3 and sep_low.n_b == 3
+    assert sep_low.u_statistic == pytest.approx(0.0, abs=1e-12)
+    assert sep_low.p_value == pytest.approx(2.0 / 20.0, abs=1e-12)
+    assert sep_low.rank_biserial == pytest.approx(-1.0, abs=1e-12)
+
+    sep_high = mann_whitney_u_test([4.0, 5.0, 6.0], [1.0, 2.0, 3.0])
+    assert sep_high.method == "exact"
+    assert sep_high.u_statistic == pytest.approx(9.0, abs=1e-12)
+    assert sep_high.p_value == pytest.approx(sep_low.p_value, abs=1e-12)
+    assert sep_high.rank_biserial == pytest.approx(1.0, abs=1e-12)
+
+    interleaved = mann_whitney_u_test([1.0, 3.0, 5.0], [2.0, 4.0, 6.0])
+    assert interleaved.method == "exact"
+    assert interleaved.u_statistic == pytest.approx(3.0, abs=1e-12)
+    assert interleaved.p_value == pytest.approx(14.0 / 20.0, abs=1e-12)
+    assert interleaved.rank_biserial == pytest.approx(-1.0 / 3.0, abs=1e-12)
+
+    tiny_sep = mann_whitney_u_test([1.0, 2.0], [3.0, 4.0])
+    assert tiny_sep.method == "exact"
+    assert tiny_sep.p_value == pytest.approx(2.0 / 6.0, abs=1e-12)
+
+    midpoint = mann_whitney_u_test([1.0, 4.0], [2.0, 3.0])
+    assert midpoint.method == "exact"
+    assert midpoint.u_statistic == pytest.approx(2.0, abs=1e-12)
+    assert midpoint.p_value == pytest.approx(1.0, abs=1e-12)
+    assert midpoint.rank_biserial == pytest.approx(0.0, abs=1e-12)
+
+    asym_exact = mann_whitney_u_test([1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0, 8.0])
+    assert asym_exact.method == "exact"
+    assert asym_exact.n_a == 3 and asym_exact.n_b == 5
+    assert asym_exact.u_statistic == pytest.approx(0.0, abs=1e-12)
+    assert asym_exact.p_value == pytest.approx(2.0 / 56.0, abs=1e-12)
+    assert asym_exact.rank_biserial == pytest.approx(-1.0, abs=1e-12)
+    assert asym_exact.z_score < 0.0
+
+
+def test_mann_whitney_u_asymptotic_ties_and_identical() -> None:
+    sample_a = [1.0, 2.0, 2.0, 3.0]
+    sample_b = [2.0, 3.0, 4.0, 4.0]
+    res = mann_whitney_u_test(sample_a, sample_b)
+    expected_sigma = math.sqrt(78.0 / 7.0)
+    expected_z_mag = 5.0 / expected_sigma
+    expected_p = math.erfc(expected_z_mag / math.sqrt(2.0))
+    assert res.method == "asymptotic"
+    assert res.u_statistic == pytest.approx(2.5, abs=1e-12)
+    assert res.z_score == pytest.approx(-expected_z_mag, abs=1e-12)
+    assert res.p_value == pytest.approx(expected_p, abs=1e-12)
+    assert res.rank_biserial == pytest.approx(-0.6875, abs=1e-12)
+
+    small_diff = mann_whitney_u_test([1.0, 4.0, 6.0], [2.0, 3.0, 5.0], exact_threshold=0)
+    assert small_diff.method == "asymptotic"
+    assert small_diff.u_statistic == pytest.approx(5.0, abs=1e-12)
+    assert small_diff.z_score == 0.0
+    assert small_diff.p_value == 1.0
+
+    identical = mann_whitney_u_test([5.0] * 6, [5.0] * 4)
+    assert identical.method == "asymptotic"
+    assert identical.u_statistic == pytest.approx(12.0, abs=1e-12)
+    assert identical.z_score == 0.0
+    assert identical.p_value == 1.0
+    assert identical.rank_biserial == 0.0
+
+
+def test_mann_whitney_u_large_threshold_symmetry_and_errors() -> None:
+    large_a = [float(i) for i in range(20)]
+    large_b = [float(i + 15) for i in range(20)]
+    res_ab = mann_whitney_u_test(large_a, large_b)
+    res_ba = mann_whitney_u_test(large_b, large_a)
+    assert res_ab.method == "asymptotic"
+    assert res_ab.u_statistic + res_ba.u_statistic == pytest.approx(400.0, abs=1e-12)
+    assert res_ab.p_value == pytest.approx(res_ba.p_value, abs=1e-12)
+    assert res_ab.z_score == pytest.approx(-res_ba.z_score, abs=1e-12)
+    assert res_ab.rank_biserial == pytest.approx(-res_ba.rank_biserial, abs=1e-12)
+    assert res_ab.rank_biserial < 0.0
+    assert res_ab.z_score < 0.0
+    assert res_ab.p_value < 1e-4
+
+    forced_asym = mann_whitney_u_test([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], exact_threshold=2)
+    assert forced_asym.method == "asymptotic"
+    assert 0.0 < forced_asym.p_value < 0.1
+
+    with pytest.raises(ValueError):
+        mann_whitney_u_test([], [1.0, 2.0])
+    with pytest.raises(ValueError):
+        mann_whitney_u_test([1.0, 2.0], [])
+    with pytest.raises(ValueError):
+        mann_whitney_u_test([], [])
+    with pytest.raises(ValueError):
+        mann_whitney_u_test([1.0], [2.0], exact_threshold=-1)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            mann_whitney_u_test([1.0, bad], [2.0, 3.0])
+        with pytest.raises(ValueError, match="finite"):
+            mann_whitney_u_test([1.0, 2.0], [bad, 3.0])
