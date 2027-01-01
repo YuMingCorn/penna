@@ -24,9 +24,13 @@ from penna.context.memory.store import (
 )
 from penna.task import worktree as wt_mod
 from penna.task.worktree import WorktreeError, WorktreeManager
+from penna.trace.cache_attribution import (
+    index_events_by_seq as _index_events_by_seq,
+)
+from penna.trace.cache_attribution import (
+    intervening_events as _intervening_events,
+)
 from penna.trace.diagnostics import (
-    _index_events_by_seq,
-    _intervening_events,
     analyze_cache,
     is_loop_guard_text,
     safe_int,
