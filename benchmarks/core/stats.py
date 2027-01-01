@@ -6,6 +6,7 @@ import math
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 _DEFAULT_Z_95 = 1.959963984540054
 _Z_POWER_80 = 0.8416212335729143
@@ -13,12 +14,14 @@ _Z_POWER_80 = 0.8416212335729143
 __all__ = [
     "ConfidenceInterval",
     "LatencyStats",
+    "MannWhitneyResult",
     "MultiTrialMetrics",
     "PowerCheck",
     "aggregate_multi_trial",
     "check_paired_power",
     "cluster_adjusted_ci",
     "latency_percentiles",
+    "mann_whitney_u_test",
     "mcnemar_exact_p",
     "paired_bootstrap_ci",
     "pareto_frontier",
@@ -58,6 +61,24 @@ class MultiTrialMetrics:
     pass_hat_k: float
     k: int
     cluster_ci: ConfidenceInterval
+
+
+@dataclass(frozen=True, slots=True)
+class MannWhitneyResult:
+    """Two-sided Mann-Whitney U-test result with rank-biserial effect size.
+
+    ``z_score`` is the signed, tie- and continuity-corrected asymptotic z-score
+    matching the sign of ``rank_biserial`` (computed even when ``method == "exact"``
+    for reporting convenience).
+    """
+
+    u_statistic: float
+    p_value: float
+    z_score: float
+    rank_biserial: float
+    n_a: int
+    n_b: int
+    method: Literal["exact", "asymptotic"]
 
 
 @dataclass(frozen=True)
@@ -266,6 +287,140 @@ def mcnemar_exact_p(b: int, c: int) -> float:
             for i in range(k + 1)
         )
     return min(1.0, 2.0 * tail)
+
+
+def _average_ranks(
+    sample_a: Sequence[float],
+    sample_b: Sequence[float],
+) -> tuple[float, float, bool]:
+    """Return (rank_sum_a, tie_sum_t3_minus_t, has_ties) using average midranks."""
+    tagged: list[tuple[float, int]] = [(float(v), 0) for v in sample_a]
+    tagged.extend((float(v), 1) for v in sample_b)
+    tagged.sort(key=lambda item: item[0])
+
+    rank_sum_a = 0.0
+    tie_sum = 0.0
+    has_ties = False
+    n_total = len(tagged)
+    i = 0
+    while i < n_total:
+        val = tagged[i][0]
+        j = i + 1
+        while j < n_total and tagged[j][0] == val:
+            j += 1
+        midrank = 0.5 * (i + 1 + j)
+        for k in range(i, j):
+            if tagged[k][1] == 0:
+                rank_sum_a += midrank
+        tie_len = j - i
+        if tie_len > 1:
+            has_ties = True
+            tie_sum += float(tie_len * tie_len * tie_len - tie_len)
+        i = j
+    return rank_sum_a, tie_sum, has_ties
+
+
+def _exact_u_cdf(n_a: int, n_b: int, u_obs: int) -> float:
+    """Compute exact P(U <= u_obs) under the null hypothesis with no ties."""
+    if u_obs < 0:
+        return 0.0
+    n_prod = n_a * n_b
+    if u_obs >= n_prod:
+        return 1.0
+    u_cap = u_obs
+    n_total = n_a + n_b
+    dp = [[0] * (u_cap + 1) for _ in range(n_a + 1)]
+    dp[0][0] = 1
+    for i in range(n_total):
+        hi_k = min(n_a, i + 1)
+        lo_k = max(1, i + 1 - n_b)
+        for k in range(hi_k, lo_k - 1, -1):
+            add = i + 1 - k
+            if add > u_cap:
+                continue
+            row_dst = dp[k]
+            row_src = dp[k - 1]
+            for u in range(u_cap, add - 1, -1):
+                row_dst[u] += row_src[u - add]
+    return sum(dp[n_a]) / float(math.comb(n_total, n_a))
+
+
+def _coerce_finite(values: Sequence[float], name: str) -> list[float]:
+    coerced = [float(v) for v in values]
+    for v in coerced:
+        if not math.isfinite(v):
+            raise ValueError(f"{name} must contain only finite values, got {v!r}")
+    return coerced
+
+
+def mann_whitney_u_test(
+    sample_a: Sequence[float],
+    sample_b: Sequence[float],
+    *,
+    exact_threshold: int = 8,
+) -> MannWhitneyResult:
+    """Compute a two-sided Mann-Whitney U-test with rank-biserial correlation.
+
+    Reports ``u_statistic`` as ``U_a`` (matching ``scipy.stats.mannwhitneyu``).
+    A positive ``rank_biserial`` indicates ``sample_a`` tends to exceed ``sample_b``.
+    ``z_score`` is the signed, tie- and continuity-corrected asymptotic z-score
+    matching the sign of ``rank_biserial`` (computed even when ``method == "exact"``
+    for reporting convenience). Uses the exact DP distribution when both samples
+    have size at most ``exact_threshold`` and contain no ties; otherwise uses the
+    tie-corrected normal approximation with a 0.5 continuity correction.
+    """
+    n_a = len(sample_a)
+    n_b = len(sample_b)
+    if n_a == 0 or n_b == 0:
+        raise ValueError(f"Both samples must be non-empty: n_a={n_a}, n_b={n_b}")
+    if exact_threshold < 0:
+        raise ValueError(f"exact_threshold must be non-negative, got {exact_threshold}")
+
+    vals_a = _coerce_finite(sample_a, "sample_a")
+    vals_b = _coerce_finite(sample_b, "sample_b")
+    rank_sum_a, tie_sum, has_ties = _average_ranks(vals_a, vals_b)
+    n_total = n_a + n_b
+    n_prod = float(n_a * n_b)
+    u_a = rank_sum_a - (n_a * (n_a + 1)) / 2.0
+    u_b = n_prod - u_a
+    mu = n_prod / 2.0
+
+    tie_correction = tie_sum / float(n_total * (n_total - 1)) if n_total > 1 else 0.0
+    sigma_sq = (n_prod / 12.0) * (n_total + 1.0 - tie_correction)
+    if sigma_sq <= 0.0:
+        return MannWhitneyResult(
+            u_statistic=u_a,
+            p_value=1.0,
+            z_score=0.0,
+            rank_biserial=0.0,
+            n_a=n_a,
+            n_b=n_b,
+            method="asymptotic",
+        )
+
+    sigma = math.sqrt(sigma_sq)
+    diff = u_a - mu
+    z_mag = max(0.0, (abs(diff) - 0.5) / sigma)
+    z_score = math.copysign(z_mag, diff) if z_mag > 0.0 else 0.0
+    rank_biserial = (2.0 * u_a) / n_prod - 1.0
+
+    if not has_ties and n_a <= exact_threshold and n_b <= exact_threshold:
+        u_min = int(round(min(u_a, u_b)))
+        p_value = min(1.0, 2.0 * _exact_u_cdf(n_a, n_b, u_min))
+        method: Literal["exact", "asymptotic"] = "exact"
+    else:
+        p_value = min(1.0, math.erfc(z_mag / math.sqrt(2.0)))
+        method = "asymptotic"
+
+    return MannWhitneyResult(
+        u_statistic=u_a,
+        p_value=p_value,
+        z_score=z_score,
+        rank_biserial=rank_biserial,
+        n_a=n_a,
+        n_b=n_b,
+        method=method,
+    )
 
 
 def check_paired_power(
