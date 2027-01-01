@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +14,22 @@ _WIN_RESERVED_DEVICE_NAMES = frozenset({
     *(f"lpt{i}" for i in range(1, 10)),
 })
 
+_MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?\Z", re.S)
+
 ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")
+
+
+def normalize_msys_drive_path(path: str, *, is_windows: bool | None = None) -> str:
+    """Convert a single-leading-slash MSYS drive path (e.g. /c/Users/...) to C:/Users/... on Windows."""
+    win = os.name == "nt" if is_windows is None else is_windows
+    if not win:
+        return path
+    match = _MSYS_DRIVE_RE.match(path)
+    if match is None:
+        return path
+    drive = match.group(1).upper()
+    rest = match.group(2) or ""
+    return f"{drive}:/{rest}"
 
 
 def expand_home(path: str) -> Path:
@@ -55,7 +71,7 @@ def validate_path_input(path: str) -> str | None:
 def resolve_path(workdir: Path, path: str) -> Path:
     if "\x00" in path:
         raise ValueError("path contains an embedded NUL character")
-    p = expand_home(path)
+    p = expand_home(normalize_msys_drive_path(path))
     return (p if p.is_absolute() else workdir / p).resolve()
 
 

@@ -23,6 +23,7 @@ from penna.context.frontmatter import (
     read_frontmatter_head,
 )
 from penna.utils.gitroot import git_repo_root
+from penna.utils.path_safety import normalize_msys_drive_path
 from penna.utils.redact import redact_secrets
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
@@ -475,7 +476,7 @@ def validate_memory_path(candidate: str | Path, root: Path, *, root_real: str | 
 def memory_target(raw: object, base: Path | str, root: Path) -> Path | None:
     if not isinstance(raw, str):
         return None
-    text = raw
+    text = normalize_msys_drive_path(raw)
     if text == "~" or text.startswith(("~/", "~\\") if os.name == "nt" else "~/"):
         text = os.path.expanduser(text)
     try:

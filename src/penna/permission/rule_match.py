@@ -42,7 +42,7 @@ from penna.permission.read_filters import (
 )
 from penna.tools.base import Tool
 from penna.tools.web import url_host
-from penna.utils.path_safety import expand_home
+from penna.utils.path_safety import expand_home, normalize_msys_drive_path
 from penna.utils.remote import (
     normalize_remote_posix,
     remote_is_relative_to,
@@ -111,7 +111,7 @@ class CheckScope:
     remote_repo_root: str | None = None
     remote_platform: str | None = None
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False, compare=False, hash=False)
-    _raw_targets: dict[str, Path] = field(default_factory=dict, init=False, repr=False, compare=False, hash=False)
+    _raw_targets: dict[tuple[str, bool], Path] = field(default_factory=dict, init=False, repr=False, compare=False, hash=False)
     _fn_targets: dict[tuple[object, tuple[tuple[str, object], ...]], Path | None] = field(
         default_factory=dict,
         init=False,
@@ -173,7 +173,7 @@ class CheckScope:
                         return None
         return base
 
-    def target(self, tool: Tool, args: Mapping[str, object]) -> Path | None:
+    def target(self, tool: Tool, args: Mapping[str, object], *, normalize_msys: bool = True) -> Path | None:
         """Resolve and canonicalize tool's target path once per CheckScope."""
         if tool.target_path_fn is None:
             if not tool.path_arg:
@@ -181,9 +181,12 @@ class CheckScope:
             raw = str(args.get(tool.path_arg) or ".")
             if "\x00" in raw:
                 return None
+            if normalize_msys:
+                raw = normalize_msys_drive_path(raw)
             drive_rel = len(raw) >= 2 and raw[1] == ":" and (len(raw) == 2 or raw[2] not in "/\\")
             if self.workdir.is_absolute() and not raw.startswith("~") and not drive_rel:
-                hit = self._raw_targets.get(raw)
+                raw_key = (raw, normalize_msys)
+                hit = self._raw_targets.get(raw_key)
                 if hit is not None:
                     return hit
                 try:
@@ -191,7 +194,7 @@ class CheckScope:
                     resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
                 except (OSError, ValueError):
                     return None
-                hit = self._raw_targets[raw] = canonical_target(resolved)
+                hit = self._raw_targets[raw_key] = canonical_target(resolved)
                 return hit
             try:
                 p = expand_home(raw)
@@ -519,6 +522,8 @@ def _find_matching_in_applicable(
     applicable: Sequence[Rule],
     tool: Tool,
     args: Mapping[str, object],
+    *,
+    normalize_msys: bool = True,
 ) -> Rule | None:
     if not applicable:
         return None
@@ -553,7 +558,7 @@ def _find_matching_in_applicable(
             if r.spec is None:
                 return r
             if not path_loaded:
-                path = at.target(tool, args)
+                path = at.target(tool, args, normalize_msys=normalize_msys)
                 path_loaded = True
                 if path is None:
                     continue
@@ -640,7 +645,13 @@ def bash_file_deny(at: CheckScope, deny_index: RuleIndex, command: str) -> tuple
                 checked.add((probe.name, path))
                 probe_path = path if at.is_remote else shell_drive_path(path)
                 try:
-                    rule = _find_matching_in_applicable(at, rules, probe, {"file_path": probe_path})
+                    rule = _find_matching_in_applicable(
+                        at,
+                        rules,
+                        probe,
+                        {"file_path": probe_path},
+                        normalize_msys=False,
+                    )
                 except (OSError, ValueError):
                     continue
                 if rule is not None:
