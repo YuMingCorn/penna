@@ -1,0 +1,573 @@
+{
+  "aging_beats_affinity_trace": {
+    "events": [
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_old_cold"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "p2_fresh_warm"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_old_cold"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_old_cold"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p2_fresh_warm"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p2_fresh_warm"
+      }
+    ],
+    "order": [
+      "p2_old_cold",
+      "p2_fresh_warm"
+    ]
+  },
+  "endpoint_keys": [
+    {
+      "input": "",
+      "key": ""
+    },
+    {
+      "input": "   ",
+      "key": ""
+    },
+    {
+      "input": "http://localhost:8080/v1",
+      "key": "http://127.0.0.1:8080"
+    },
+    {
+      "input": "HTTP://127.0.0.1:8080/v1/chat/completions",
+      "key": "http://127.0.0.1:8080"
+    },
+    {
+      "input": "http://[::1]:8080/v1",
+      "key": "http://127.0.0.1:8080"
+    },
+    {
+      "input": "http://0.0.0.0:8080",
+      "key": "http://127.0.0.1:8080"
+    },
+    {
+      "input": "http://localhost/v1",
+      "key": "http://127.0.0.1:80"
+    },
+    {
+      "input": "https://Example.COM/v1",
+      "key": "https://example.com:443"
+    },
+    {
+      "input": "https://example.com:8443/v1",
+      "key": "https://example.com:8443"
+    },
+    {
+      "input": "127.0.0.1:11434",
+      "key": "http://127.0.0.1:11434"
+    },
+    {
+      "input": "example.org/api",
+      "key": "http://example.org:80"
+    },
+    {
+      "input": "http://[2001:db8::1]:9000/v1",
+      "key": "http://[2001:db8::1]:9000"
+    },
+    {
+      "input": "custom://host.internal/v1",
+      "key": "custom://host.internal"
+    },
+    {
+      "input": "http://localhost:badport/v1",
+      "key": "http://127.0.0.1:80"
+    }
+  ],
+  "prefix_affinity_beats_fifo_trace": {
+    "events": [
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_cold"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p2_cold"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p2_cold"
+      }
+    ],
+    "order": [
+      "p2_warm",
+      "p2_cold"
+    ]
+  },
+  "priority_and_affinity_trace": {
+    "events": [
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P3",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p3_bound"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "p2_cold"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 3,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P1",
+        "queue_depth": 4,
+        "resumed": false,
+        "task_id": "p1_first"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P0",
+        "queue_depth": 5,
+        "resumed": false,
+        "task_id": "p0_first"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P0",
+        "queue_depth": 6,
+        "resumed": false,
+        "task_id": "p0_second"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 6,
+        "resumed": false,
+        "task_id": "holder"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 5,
+        "resumed": false,
+        "task_id": "p0_first"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 5,
+        "resumed": false,
+        "task_id": "p0_first"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 4,
+        "resumed": false,
+        "task_id": "p0_second"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 4,
+        "resumed": false,
+        "task_id": "p0_second"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P1",
+        "queue_depth": 3,
+        "resumed": false,
+        "task_id": "p1_first"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P1",
+        "queue_depth": 3,
+        "resumed": false,
+        "task_id": "p1_first"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "p2_cold"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "p2_cold"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "p2_warm"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P3",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p3_bound"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P3",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "p3_bound"
+      }
+    ],
+    "order": [
+      "p0_first",
+      "p0_second",
+      "p1_first",
+      "p2_cold",
+      "p2_warm",
+      "p3_bound"
+    ]
+  },
+  "reacquire_and_switch_trace": {
+    "events": [
+      {
+        "endpoint_key": "http://127.0.0.1:8082",
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "b_hold"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "a_bg"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "a_bg"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_enqueued",
+        "priority": "P0",
+        "queue_depth": 1,
+        "resumed": true,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "a_bg"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8081",
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8082",
+        "kind": "queue_enqueued",
+        "priority": "P0",
+        "queue_depth": 1,
+        "resumed": true,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8082",
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "b_hold"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8082",
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "lead"
+      },
+      {
+        "endpoint_key": "http://127.0.0.1:8082",
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "lead"
+      }
+    ],
+    "timeline": [
+      "lead:a_acquired",
+      "lead:human_released",
+      "lead:a_reacquired",
+      "lead:b_switched"
+    ]
+  },
+  "selection_keys": [
+    {
+      "case": "resumed_beats_all",
+      "key": [
+        0,
+        5
+      ]
+    },
+    {
+      "case": "aged_exact_boundary",
+      "key": [
+        1,
+        4
+      ]
+    },
+    {
+      "case": "just_below_aging_prefix_match",
+      "key": [
+        2,
+        3
+      ]
+    },
+    {
+      "case": "just_below_aging_other",
+      "key": [
+        3,
+        2
+      ]
+    },
+    {
+      "case": "empty_prefix_no_match",
+      "key": [
+        3,
+        1
+      ]
+    },
+    {
+      "case": "empty_last_prefix_no_match",
+      "key": [
+        3,
+        6
+      ]
+    }
+  ],
+  "soft_yield_and_cancel_trace": {
+    "events": [
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": false,
+        "task_id": "bg1"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P0",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "lead"
+      },
+      {
+        "kind": "queue_yielded",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": false,
+        "task_id": "bg1"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 1,
+        "resumed": true,
+        "task_id": "bg1"
+      },
+      {
+        "kind": "queue_enqueued",
+        "priority": "P2",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "bg_cancel"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P0",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "lead"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P0",
+        "queue_depth": 2,
+        "resumed": false,
+        "task_id": "lead"
+      },
+      {
+        "kind": "queue_acquired",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "bg1"
+      },
+      {
+        "kind": "queue_released",
+        "priority": "P2",
+        "queue_depth": 0,
+        "resumed": true,
+        "task_id": "bg1"
+      }
+    ],
+    "timeline": [
+      "bg1:turn1",
+      "bg1:yield",
+      "lead:run",
+      "bg1:resume",
+      "bg1:turn2",
+      "bg_cancel:cancelled"
+    ]
+  }
+}

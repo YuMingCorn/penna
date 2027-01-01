@@ -44,12 +44,15 @@ from tests.fake import FakeModel
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "golden" / "loop_turn_inputs.golden.json"
 
 
-def _normalize_text(text: str, root: Path) -> str:
-    norm = (
-        text.replace(str(root), "<ROOT>")
-        .replace(str(root).replace("\\", "/"), "<ROOT>")
-        .replace("\\", "/")
-    )
+def _normalize_text(text: str, root: Path, raw_root: Path | None = None) -> str:
+    norm = text
+    candidates = [root]
+    if raw_root is not None and raw_root != root:
+        candidates.append(raw_root)
+    for cand in candidates:
+        s = str(cand)
+        norm = norm.replace(s, "<ROOT>").replace(s.replace("\\", "/"), "<ROOT>")
+    norm = norm.replace("\\", "/")
     norm = re.sub(r"Current date: \d{4}-\d{2}-\d{2}", "Current date: <DATE>", norm)
     norm = re.sub(r'modified="\d{4}-\d{2}-\d{2}"', 'modified="<DATE>"', norm)
     return norm
@@ -113,7 +116,8 @@ def _outcome_summary(outcome: object) -> dict[str, object]:
 
 async def _collect_golden_snapshot() -> dict[str, object]:
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
+        raw_root = Path(td)
+        root = raw_root.resolve()
         mem_dir = root / "mem"
         mem_dir.mkdir()
         (mem_dir / "pytest.md").write_text(
@@ -130,7 +134,7 @@ async def _collect_golden_snapshot() -> dict[str, object]:
         # 1. _render_memories
         block, rendered = render_memories(headers, [store])
         render_snap = {
-            "block": _normalize_text(block, root),
+            "block": _normalize_text(block, root, raw_root),
             "rendered_rels": sorted(m.rel for m in rendered),
         }
 
@@ -199,12 +203,12 @@ async def _collect_golden_snapshot() -> dict[str, object]:
         inject_snap = {
             "turn0_events": [_event_summary(e) for e in ev_t0],
             "turn0_messages": [
-                {k: _normalize_text(v, root) if isinstance(v, str) else v for k, v in m.items()}
+                {k: _normalize_text(v, root, raw_root) if isinstance(v, str) else v for k, v in m.items()}
                 for m in inj_agent.scope.session.messages[:1]
             ],
             "turn1_events": [_event_summary(e) for e in ev_t1],
             "turn1_messages": [
-                {k: _normalize_text(v, root) if isinstance(v, str) else v for k, v in m.items()}
+                {k: _normalize_text(v, root, raw_root) if isinstance(v, str) else v for k, v in m.items()}
                 for m in inj_agent.scope.session.messages[1:]
             ],
         }
