@@ -31,7 +31,7 @@ from penna.context.config import Config
 from penna.context.memory.extract import (
     MAX_CONSOLIDATION_CHARS,
     MemoryExtractor,
-    _build_consolidation_prompt,
+    build_consolidation_prompt,
 )
 from penna.context.memory.store import FileMemoryStore, write_memory_checked
 from penna.context.settings import Settings
@@ -196,13 +196,13 @@ def test_q2_twenty_plus_memories() -> list[str]:
             write_memory_checked(store, f"topic_{i:02d}.md", body, patch_index=True)
 
         topic_files = [(f"topic_{i:02d}.md", root / f"topic_{i:02d}.md") for i in range(1, 26)]
-        msgs, snapshots, _hashes, _idx, total_chars, omitted = _build_consolidation_prompt(
+        msgs, snapshots, _hashes, _idx, total_chars, omitted = build_consolidation_prompt(
             store, topic_files, root, "2026-12-28"
         )
         prompt_text = str(msgs[-1].get("content", "")) if msgs else ""
         if omitted or len(snapshots) < 25:
             failures.append(
-                f"Q2.1: _build_consolidation_prompt() omitted {len(omitted)} topics "
+                f"Q2.1: build_consolidation_prompt() omitted {len(omitted)} topics "
                 f"(included {len(snapshots)}/25, prompt={len(prompt_text)} chars, limit={MAX_CONSOLIDATION_CHARS})"
             )
         print(

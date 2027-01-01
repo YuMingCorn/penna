@@ -392,7 +392,7 @@ async def test_consolidate_error_paths_finalize_failed_and_stay_silent(
     def _boom(*_args: object, **_kwargs: object) -> ConsolidationResult:
         raise OSError("disk full")
 
-    monkeypatch.setattr("penna.context.memory.extract._apply_consolidation_ops", _boom)
+    monkeypatch.setattr("penna.context.memory.consolidation.apply_consolidation_ops", _boom)
     with pytest.raises(OSError, match="disk full"):
         await consolidate_project_store(
             store,
