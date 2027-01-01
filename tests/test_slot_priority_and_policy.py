@@ -38,7 +38,8 @@ from penna.model.pool import (
 from penna.model.providers.anthropic import AnthropicModel
 from penna.runtime.agent.agent import Agent
 from penna.runtime.agent.config import RunConfig, enforce_single_slot_memory_policy
-from penna.runtime.core.loop import _select_memories, query
+from penna.runtime.core.loop import query
+from penna.runtime.core.turn_inputs import select_memories
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, text
 
@@ -361,11 +362,11 @@ async def test_loop_select_memories_blocks_llm_recall_on_single_slot_pool(
         seen_models.append(model)
         return MemorySelection(headers=[header], method="keyword")
 
-    import penna.runtime.core.loop as loop_mod
+    import penna.runtime.core.turn_inputs as turn_inputs_mod
 
-    monkeypatch.setattr(loop_mod, "select_relevant_memories", fake_select)
+    monkeypatch.setattr(turn_inputs_mod, "select_relevant_memories", fake_select)
 
-    block, events = await _select_memories(agent, "tell me about alpha")
+    block, events = await select_memories(agent, "tell me about alpha")
     # Single-slot degrades llm -> zero-slot keyword (model=None), never invoking an LLM slot.
     assert seen_models == [None]
     assert "Important alpha note." in block

@@ -50,10 +50,10 @@ from penna.runtime.core.compaction import (
     compact_now,
 )
 from penna.runtime.core.compaction_sidecar import start_sidecar, update_refill_thrash
-from penna.runtime.core.loop import (
-    TurnRunner,
-    _render_memories,
-    _select_memories,
+from penna.runtime.core.loop import TurnRunner
+from penna.runtime.core.turn_inputs import (
+    render_memories,
+    select_memories,
 )
 from penna.utils import events as ev
 from tests.agent_factory import make_agent
@@ -507,7 +507,7 @@ def test_select_memories_releases_reservation_on_failover_error(tmp_path: Path) 
     agent.services.project = _FakeProject()  # type: ignore[assignment]
     agent.services.model_pool = pool  # type: ignore[assignment]
     with pytest.raises(RuntimeError, match="failover boom"):
-        asyncio.run(_select_memories(agent, "tell me about alpha"))
+        asyncio.run(select_memories(agent, "tell me about alpha"))
     assert res.released == 1
 
 
@@ -661,7 +661,7 @@ def test_render_memories_excludes_path_only_footer_entries(tmp_path: Path) -> No
     by_rel = {h.rel: h for h in store.headers()}
     picked = [by_rel["first.md"], by_rel["second.md"]]
 
-    block, rendered = _render_memories(picked, [store])
+    block, rendered = render_memories(picked, [store])
     assert display_path(store, "first.md") in block
     assert display_path(store, "second.md") in block  # present in path-only footer
     assert [m.rel for m in rendered] == ["first.md"]
@@ -680,7 +680,7 @@ def test_render_memories_returns_empty_list_when_all_path_only(tmp_path: Path) -
     by_rel = {h.rel: h for h in store.headers()}
     picked = [by_rel["a.md"], by_rel["b.md"]]
 
-    block, rendered = _render_memories(picked, [store])
+    block, rendered = render_memories(picked, [store])
     if '<memory scope="project"' not in block:
         assert rendered == []
     else:
@@ -702,7 +702,7 @@ def test_render_memories_all_path_only_never_falls_back_to_readable(
         "penna.context.memory.store.int_constant",
         lambda name: 650 if name == "MEMORY_RECALL_MAX_CHARS" else int_constant(name),
     )
-    block, rendered = _render_memories(picked, [store])
+    block, rendered = render_memories(picked, [store])
     assert block
     assert '<memory scope="project"' not in block
     assert rendered == []

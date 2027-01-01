@@ -10,7 +10,8 @@ import pytest
 from penna.context.memory.store import FileMemoryStore, load_consolidation_state
 from penna.context.session import Session
 from penna.runtime.agent.agent import Agent
-from penna.runtime.core.loop import _background_task_text, query
+from penna.runtime.core.loop import query
+from penna.runtime.core.turn_inputs import background_task_text
 from penna.runtime.subagent.runner import (
     build_partial_handoff,
     escape_subagent_control_tags,
@@ -357,7 +358,7 @@ async def test_background_report_has_no_duplicate_header_and_no_runtimeerror_wra
 
     records = runner.drain(parent.scope.task_owner)
     assert len(records) == 1
-    rendered = _background_task_text(records)
+    rendered = background_task_text(records)
     assert 'state="failed"' in rendered
     assert "RuntimeError:" not in rendered
     assert rendered.count("[subagent sub1 finished:") == 1

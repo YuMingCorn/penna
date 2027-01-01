@@ -254,7 +254,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Turn Execution Loop, Streaming Tools & Budgets",
         "TurnRunner state machine, query() SDK stream, prefix-gated read early-launch, serialized writes, RunLimits & UsageTracker",
-        ("runtime/core/loop.py", "runtime/core/steering.py", "runtime/core/turn_lease.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
+        ("runtime/core/loop.py", "runtime/core/turn_io.py", "runtime/core/turn_inputs.py", "runtime/core/steering.py", "runtime/core/turn_lease.py", "runtime/core/executor.py", "runtime/limits.py", "runtime/usage.py"),
     ),
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",

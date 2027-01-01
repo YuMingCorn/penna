@@ -12,10 +12,8 @@ import pytest
 from penna.context.compact import CompactionConfig, estimate_tokens
 from penna.context.session import Session
 from penna.runtime.core.compaction import _recovery_header
-from penna.runtime.core.loop import (
-    _background_task_text,
-    query,
-)
+from penna.runtime.core.loop import query
+from penna.runtime.core.turn_inputs import background_task_text
 from penna.runtime.core.steering import MAX_BG_NOTICE_BATCH_CHARS
 from penna.runtime.subagent.policy import SubagentReport, format_subagent_report
 from penna.runtime.subagent.runner import _abort_spawn
@@ -370,7 +368,7 @@ async def test_eight_40k_bg_subagents_fit_budget_and_preserve_all_pointers(tmp_p
             expected[tid] = (head_c, mid_c, tail_c)
             records.append(TaskRecord(id=tid, name=f"Agent sub{i}: worker {i}", state="completed", result=SubagentReport(body)))
 
-        rendered = _background_task_text(records, session=session)
+        rendered = background_task_text(records, session=session)
         assert len(rendered) <= MAX_BG_NOTICE_BATCH_CHARS
 
         blocks = re.findall(r'<background-task-done id="(task_\d+)" state="completed">(.*?)</background-task-done>', rendered, re.S)
@@ -397,7 +395,7 @@ async def test_eight_40k_bg_subagents_fit_budget_and_preserve_all_pointers(tmp_p
             state="completed",
             result=SubagentReport(big_full[:100_000] + "\n…(truncated)", full_output_path=big_path),
         )
-        big_rendered = _background_task_text([big_rec], session=session)
+        big_rendered = background_task_text([big_rec], session=session)
         assert str(big_path) in big_rendered
         assert "150000 chars" in big_rendered
         assert big_canary in big_path.read_text(encoding="utf-8")

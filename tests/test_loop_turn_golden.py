@@ -15,22 +15,26 @@ from penna.context.memory.store import FileMemoryStore
 from penna.model.dialect import WindowFact
 from penna.runtime.core.executor import EventQueue, StreamingToolExecutor, ToolCallState
 from penna.runtime.core.loop import (
+    ModelTurn,
+    TurnDecision,
+    TurnRunner,
+    inject_turn_inputs,
+    suspected_engine_truncation_notice,
+)
+from penna.runtime.core.turn_inputs import (
+    background_task_text,
+    late_notices,
+    render_memories,
+    select_memories,
+)
+from penna.runtime.core.turn_io import (
     Answered,
     FirstTurn,
     ModelFailed,
-    ModelTurn,
     NextTurn,
     RepetitionCut,
     Stop,
     ToolsRan,
-    TurnDecision,
-    TurnRunner,
-    _background_task_text,
-    _late_notices,
-    _render_memories,
-    _select_memories,
-    inject_turn_inputs,
-    suspected_engine_truncation_notice,
 )
 from penna.task.runner import TaskRecord
 from penna.utils import events as ev
@@ -124,7 +128,7 @@ async def _collect_golden_snapshot() -> dict[str, object]:
         headers = store.headers()
 
         # 1. _render_memories
-        block, rendered = _render_memories(headers, [store])
+        block, rendered = render_memories(headers, [store])
         render_snap = {
             "block": _normalize_text(block, root),
             "rendered_rels": sorted(m.rel for m in rendered),
@@ -137,8 +141,8 @@ async def _collect_golden_snapshot() -> dict[str, object]:
             memory_stores=[store],
             rescan_memories=store.headers,
         )
-        sel_block, sel_events = await _select_memories(agent, "how should I run pytest tests?")
-        sel_block_dup, sel_events_dup = await _select_memories(agent, "how should I run pytest tests?")
+        sel_block, sel_events = await select_memories(agent, "how should I run pytest tests?")
+        sel_block_dup, sel_events_dup = await select_memories(agent, "how should I run pytest tests?")
         select_snap = {
             "first_block_nonempty": bool(sel_block),
             "first_events": [_event_summary(e) for e in sel_events],
@@ -166,14 +170,14 @@ async def _collect_golden_snapshot() -> dict[str, object]:
             TaskRecord(id="t1", name="scan", description="scan files", state="completed", result="done ok"),
             TaskRecord(id="t2", name="build", description="build wheel", state="failed", error="boom"),
         ]
-        bg_snap = _background_task_text(records)
+        bg_snap = background_task_text(records)
 
         # 5. _late_notices
         late_agent = make_agent(root, FakeModel(), max_turns=4)
         late_agent.services.model_pool = SimpleNamespace(
             drain_notices=lambda: [ev.Notice(text="late pool notice")]
         )
-        late_snap = [_event_summary(e) for e in _late_notices(late_agent)]
+        late_snap = [_event_summary(e) for e in late_notices(late_agent)]
 
         # 6. inject_turn_inputs (turn 0 with memory + turn 1 with steer)
         steer_items = ["focus on unit tests"]
