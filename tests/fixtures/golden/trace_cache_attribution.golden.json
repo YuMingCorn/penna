@@ -1,0 +1,845 @@
+{
+  "cache_attribution": {
+    "busted_turns": 11,
+    "cause_counts": {
+      "aborted_no_usage": 1,
+      "aux_slot_eviction": 1,
+      "compaction": 2,
+      "message_divergence": 1,
+      "model_changed": 1,
+      "prompt_mutation": 3,
+      "subagent_slot_eviction": 2,
+      "tool_search": 1,
+      "unexpected_cache_drop": 1,
+      "workspace_rewound": 1
+    },
+    "compaction_cold_prefills": 1,
+    "compaction_reprefilled_tokens": 700,
+    "entries": [
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "first turn for agent",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "initial",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 0,
+        "intervening_events": [],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 0,
+        "prev_total_tokens": 0,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 1000,
+        "retained_prefix_tokens": 0,
+        "seq": 2,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 1
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.9583,
+        "cached_tokens": 1150,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 2,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 1.0,
+        "prev_message_count": 2,
+        "prev_total_tokens": 1100,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 1200,
+        "retained_prefix_tokens": 1100,
+        "seq": 3,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 2
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "stream aborted before backend emitted usage",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "aborted_no_usage",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 3,
+        "prev_total_tokens": 0,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 0,
+        "retained_prefix_tokens": 0,
+        "seq": 4,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 3
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.8929,
+        "cached_tokens": 1250,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [
+          "seq 4: model_call"
+        ],
+        "message_count": 4,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.9615,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1300,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 1400,
+        "retained_prefix_tokens": 1250,
+        "seq": 5,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 4
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0667,
+        "cached_tokens": 100,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prompt_sha changed after setting_changed (permission_mode)",
+            "event_seq": 8,
+            "event_type": "setting_changed",
+            "kind": "prompt_mutation",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 4,
+        "intervening_events": [
+          "seq 8: setting_changed",
+          "seq 9: tool_call",
+          "seq 10: tool_call",
+          "seq 11: tool_call",
+          "seq 12: tool_call",
+          "seq 13: tool_call",
+          "seq 14: tool_call",
+          "seq 15: tool_call",
+          "seq 16: tool_call",
+          "seq 17: tool_call",
+          "seq 18: tool_call",
+          "seq 19: tool_call"
+        ],
+        "message_count": 5,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0667,
+        "prev_message_count": 4,
+        "prev_total_tokens": 1500,
+        "prompt_changed": true,
+        "prompt_sha": "4d52c7740359",
+        "prompt_tokens": 1500,
+        "retained_prefix_tokens": 100,
+        "seq": 25,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 5
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.125,
+        "cached_tokens": 200,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prompt_sha changed after memory_selected",
+            "event_seq": 26,
+            "event_type": "memory_selected",
+            "kind": "prompt_mutation",
+            "removed_tools": []
+          },
+          {
+            "added_tools": [
+              "Bash",
+              "Grep"
+            ],
+            "detail": "tools_sha changed after ToolSearch (+Bash,Grep -Edit)",
+            "event_seq": 27,
+            "event_type": "tool_call",
+            "kind": "tool_search",
+            "removed_tools": [
+              "Edit"
+            ]
+          }
+        ],
+        "common_prefix_len": 5,
+        "intervening_events": [
+          "seq 26: memory_selected",
+          "seq 27: tool_call",
+          "seq 26: notice"
+        ],
+        "message_count": 6,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.125,
+        "prev_message_count": 5,
+        "prev_total_tokens": 1600,
+        "prompt_changed": true,
+        "prompt_sha": "5dd22c482d74",
+        "prompt_tokens": 1600,
+        "retained_prefix_tokens": 200,
+        "seq": 28,
+        "tools_changed": true,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 6
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.2222,
+        "cached_tokens": 200,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prompt_sha changed after skill_loaded (demo-skill)",
+            "event_seq": 29,
+            "event_type": "skill_loaded",
+            "kind": "prompt_mutation",
+            "removed_tools": []
+          },
+          {
+            "added_tools": [],
+            "detail": "message prefix diverged at index 1/6 after compaction_done",
+            "event_seq": 30,
+            "event_type": "compaction_done",
+            "kind": "compaction",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [
+          "seq 29: skill_loaded",
+          "seq 30: compaction_done"
+        ],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": true,
+        "prefix_retention_rate": 0.1176,
+        "prev_message_count": 6,
+        "prev_total_tokens": 1700,
+        "prompt_changed": true,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 900,
+        "retained_prefix_tokens": 200,
+        "seq": 31,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 7
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 1.0,
+        "cached_tokens": 950,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "message prefix diverged at index 1/2 after compaction_cleared",
+            "event_seq": 32,
+            "event_type": "compaction_cleared",
+            "kind": "compaction",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [
+          "seq 32: compaction_cleared"
+        ],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": true,
+        "prefix_retention_rate": 0.95,
+        "prev_message_count": 2,
+        "prev_total_tokens": 1000,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 950,
+        "retained_prefix_tokens": 950,
+        "seq": 33,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 8
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.9,
+        "cached_tokens": 900,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "message prefix diverged at index 1/2 after workspace_rewound (checkpoint #7)",
+            "event_seq": 34,
+            "event_type": "workspace_rewound",
+            "kind": "workspace_rewound",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [
+          "seq 34: workspace_rewound"
+        ],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": true,
+        "prefix_retention_rate": 0.9,
+        "prev_message_count": 2,
+        "prev_total_tokens": 1000,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1000,
+        "retained_prefix_tokens": 900,
+        "seq": 35,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 9
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.8,
+        "cached_tokens": 800,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "message prefix diverged at index 1/2",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "message_divergence",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": true,
+        "prefix_retention_rate": 0.7273,
+        "prev_message_count": 2,
+        "prev_total_tokens": 1100,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1000,
+        "retained_prefix_tokens": 800,
+        "seq": 36,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 10
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.3636,
+        "cached_tokens": 400,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 2,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.3636,
+        "prev_message_count": 2,
+        "prev_total_tokens": 1100,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 400,
+        "seq": 37,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 11
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0909,
+        "cached_tokens": 100,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "interleaved/overlapping summary call on shared endpoint (400 -> 100)",
+            "event_seq": 38,
+            "event_type": "summary",
+            "kind": "aux_slot_eviction",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [
+          "seq 38: model_call"
+        ],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0833,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 100,
+        "seq": 40,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 12
+      },
+      {
+        "agent": "sub_shared",
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "first turn for agent",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "initial",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 0,
+        "intervening_events": [],
+        "message_count": 1,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 0,
+        "prev_total_tokens": 0,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 500,
+        "retained_prefix_tokens": 0,
+        "seq": 41,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 1
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.1164,
+        "cached_tokens": 128,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "interleaved/overlapping subagent (sub_shared) turn on shared endpoint (100 -> 128)",
+            "event_seq": 39,
+            "event_type": "sub_shared",
+            "kind": "subagent_slot_eviction",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.1067,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 128,
+        "seq": 42,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 13
+      },
+      {
+        "agent": "sub_shared",
+        "cache_hit_rate": 0.8333,
+        "cached_tokens": 500,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.9091,
+        "prev_message_count": 1,
+        "prev_total_tokens": 550,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 600,
+        "retained_prefix_tokens": 500,
+        "seq": 43,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 2
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.4545,
+        "cached_tokens": 500,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "interleaved/overlapping subagent (sub_shared) turn on shared endpoint (128 -> 500)",
+            "event_seq": 41,
+            "event_type": "sub_shared",
+            "kind": "subagent_slot_eviction",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.4167,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 500,
+        "seq": 44,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 14
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.4545,
+        "cached_tokens": 500,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.4167,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 500,
+        "seq": 45,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 15
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0909,
+        "cached_tokens": 100,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "hashes unchanged but cached_tokens dropped 500 -> 100",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "unexpected_cache_drop",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0833,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 100,
+        "seq": 46,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 16
+      },
+      {
+        "agent": "lead",
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "model switched qwen-test -> qwen-test",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "model_changed",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 3,
+        "intervening_events": [],
+        "message_count": 3,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 3,
+        "prev_total_tokens": 1200,
+        "prompt_changed": false,
+        "prompt_sha": "4914a4311b38",
+        "prompt_tokens": 1100,
+        "retained_prefix_tokens": 0,
+        "seq": 47,
+        "tools_changed": false,
+        "tools_sha": "37098d6d9b14",
+        "turn_index": 17
+      },
+      {
+        "agent": "empty_first",
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "first turn for agent",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "initial",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 0,
+        "intervening_events": [],
+        "message_count": 1,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 0,
+        "prev_total_tokens": 0,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 0,
+        "retained_prefix_tokens": 0,
+        "seq": 48,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 1
+      },
+      {
+        "agent": "empty_first",
+        "cache_hit_rate": 0.8,
+        "cached_tokens": 400,
+        "causes": [
+          {
+            "added_tools": [],
+            "detail": "prefix preserved",
+            "event_seq": null,
+            "event_type": "",
+            "kind": "none",
+            "removed_tools": []
+          }
+        ],
+        "common_prefix_len": 1,
+        "intervening_events": [],
+        "message_count": 2,
+        "model": "qwen-test",
+        "prefix_broken": false,
+        "prefix_retention_rate": 0.0,
+        "prev_message_count": 1,
+        "prev_total_tokens": 0,
+        "prompt_changed": false,
+        "prompt_sha": "fc9eb607c918",
+        "prompt_tokens": 500,
+        "retained_prefix_tokens": 0,
+        "seq": 49,
+        "tools_changed": false,
+        "tools_sha": "33911decb9d5",
+        "turn_index": 2
+      }
+    ],
+    "overall_hit_rate": 0.412,
+    "root": "<RUN_ROOT>",
+    "run_id": "golden-run-a",
+    "steady_state_cached_tokens": 8178,
+    "steady_state_hit_rate": 0.4457,
+    "steady_state_prefix_retention_rate": 0.4036,
+    "steady_state_prev_total_tokens": 19150,
+    "steady_state_prompt_tokens": 18350,
+    "steady_state_retained_tokens": 7728,
+    "total_cached_tokens": 8178,
+    "total_prompt_tokens": 19850,
+    "total_turns": 21,
+    "unexpected_busts": 9
+  },
+  "trace_diff": {
+    "engine_diff": {
+      "changed": false,
+      "run_a": {
+        "name": "llamacpp"
+      },
+      "run_b": {
+        "name": "llamacpp"
+      }
+    },
+    "guard_diffs": [],
+    "metric_diffs": [
+      {
+        "delta": 0,
+        "field": "lead_turns",
+        "run_a": 16,
+        "run_b": 16
+      },
+      {
+        "delta": 0,
+        "field": "total_turns",
+        "run_a": 21,
+        "run_b": 21
+      },
+      {
+        "delta": 0,
+        "field": "tool_calls",
+        "run_a": 0,
+        "run_b": 0
+      },
+      {
+        "delta": 0,
+        "field": "tool_errors",
+        "run_a": 0,
+        "run_b": 0
+      },
+      {
+        "delta": 0.0,
+        "field": "tool_error_rate",
+        "run_a": 0.0,
+        "run_b": 0.0
+      },
+      {
+        "delta": -1100,
+        "field": "prompt_tokens",
+        "run_a": 20350,
+        "run_b": 19250
+      },
+      {
+        "delta": -100,
+        "field": "completion_tokens",
+        "run_a": 1900,
+        "run_b": 1800
+      },
+      {
+        "delta": -100,
+        "field": "cached_tokens",
+        "run_a": 8178,
+        "run_b": 8078
+      },
+      {
+        "delta": 0.0177,
+        "field": "cache_hit_rate",
+        "run_a": 0.4019,
+        "run_b": 0.4196
+      },
+      {
+        "delta": 0.0,
+        "field": "duration_s",
+        "run_a": 19.0,
+        "run_b": 19.0
+      },
+      {
+        "delta": 0,
+        "field": "loop_guard_events",
+        "run_a": 0,
+        "run_b": 0
+      },
+      {
+        "delta": 0,
+        "field": "compaction_events",
+        "run_a": 2,
+        "run_b": 2
+      },
+      {
+        "delta": 0,
+        "field": "resource_anomalies",
+        "run_a": 0,
+        "run_b": 0
+      }
+    ],
+    "model_diffs": {
+      "changed": false,
+      "run_a": [
+        "qwen-test"
+      ],
+      "run_b": [
+        "qwen-test"
+      ]
+    },
+    "run_a_id": "golden-run-a",
+    "run_a_root": "<RUN_A_ROOT>",
+    "run_b_id": "golden-run-b",
+    "run_b_root": "<RUN_B_ROOT>",
+    "stop_reason_diff": {
+      "delta": "same",
+      "field": "lead_stop_reason",
+      "run_a": "end_turn",
+      "run_b": "end_turn"
+    }
+  }
+}
