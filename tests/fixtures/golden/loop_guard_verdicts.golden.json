@@ -1,0 +1,971 @@
+{
+  "persistence": {
+    "exported": {
+      "bools": {
+        "prog_comp": false,
+        "ran_judge": false,
+        "turn_prog": true
+      },
+      "canonical_read_cache": [
+        [
+          "Read",
+          "581cf6a41aeac4052b48cd69e2aa51fdc59f7f31001d3a7ed26f38ce273995c6",
+          "3b93a561743798580b66e52260b73a2ac4492f77d88cf00d1644d7d56122c084",
+          "1 c",
+          "c.py"
+        ]
+      ],
+      "error_window": [
+        [
+          "Bash",
+          "64775f896189440d9b1509648b59fcc1ba6cc2dda72a2a62aca6f3ddc84eb48b",
+          "82979aa5c2ae5654a582cb428c57f4ae28fa5de3580da64422ed0f20927c056a",
+          3,
+          "failed exit 1"
+        ]
+      ],
+      "ints": {
+        "comp_noprogress": 0,
+        "consec_novel": 1,
+        "format_errors": 1,
+        "hook_denials": 1,
+        "intercepts": 0,
+        "novel": 1,
+        "step": 5,
+        "turns_judge": 0,
+        "turns_noprogress": 0
+      },
+      "read_intervals": {
+        "c.py": [
+          [
+            1,
+            1
+          ]
+        ]
+      },
+      "recent_steps": [
+        [
+          1,
+          "Read",
+          "file_path=a.py, limit=20, offset=1",
+          "ok",
+          "1 alpha 20 omega",
+          true,
+          false,
+          false,
+          "a.py",
+          null,
+          "d0c8fbd34ae2b5b98cc3bd8e22735c195ffafe164a1e497942033364e2c3c1ab"
+        ],
+        [
+          2,
+          "Grep",
+          "path=b.py, pattern=helper",
+          "ok",
+          "b.py:5:def helper():",
+          true,
+          false,
+          false,
+          "b.py",
+          [
+            "Grep",
+            "b.py",
+            "helper"
+          ],
+          "ef860000d229ab153947711fdf63d2c31f4467b27f61bbffb83ace29e3e9f356"
+        ],
+        [
+          3,
+          "Bash",
+          "command=pytest",
+          "error",
+          "failed exit 1",
+          false,
+          true,
+          false,
+          "",
+          null,
+          "82979aa5c2ae5654a582cb428c57f4ae28fa5de3580da64422ed0f20927c056a"
+        ],
+        [
+          4,
+          "Read",
+          "file_path=a.py, limit=10, offset=5",
+          "ok",
+          "5 mid 14 end",
+          false,
+          true,
+          false,
+          "a.py",
+          null,
+          "07db3a0c527f5cf24b29b7db5566c3bbcf5ceec06346bae64c8518df81855657"
+        ],
+        [
+          5,
+          "Read",
+          "file_path=c.py, limit=10, offset=1",
+          "ok",
+          "1 c",
+          true,
+          false,
+          false,
+          "c.py",
+          null,
+          "3b93a561743798580b66e52260b73a2ac4492f77d88cf00d1644d7d56122c084"
+        ],
+        [
+          6,
+          "Bash",
+          "denied:hook",
+          "denied",
+          "permission denied by hook (1 consecutive)",
+          false,
+          true,
+          false,
+          "",
+          null,
+          ""
+        ],
+        [
+          6,
+          "Edit",
+          "format_error",
+          "format_error",
+          "missing new_string",
+          false,
+          true,
+          false,
+          "",
+          null,
+          ""
+        ]
+      ],
+      "search_seen": [],
+      "seen_fingerprints": [
+        [
+          "Read",
+          "581cf6a41aeac4052b48cd69e2aa51fdc59f7f31001d3a7ed26f38ce273995c6",
+          "3b93a561743798580b66e52260b73a2ac4492f77d88cf00d1644d7d56122c084"
+        ]
+      ],
+      "state_window": [
+        [
+          5,
+          "Read",
+          "file_path=c.py, limit=10, offset=1",
+          "ok",
+          "1 c",
+          true,
+          false,
+          false,
+          "c.py",
+          null,
+          "3b93a561743798580b66e52260b73a2ac4492f77d88cf00d1644d7d56122c084"
+        ]
+      ],
+      "window": [
+        [
+          "Read",
+          "{\"file_path\":\"c.py\",\"limit\":10,\"offset\":1}",
+          "581cf6a41aeac4052b48cd69e2aa51fdc59f7f31001d3a7ed26f38ce273995c6",
+          "3b93a561743798580b66e52260b73a2ac4492f77d88cf00d1644d7d56122c084",
+          5,
+          "1 c",
+          "c.py"
+        ]
+      ]
+    },
+    "roundtrip_equal": true
+  },
+  "tier1": {
+    "format_error": {
+      "after_reset": null,
+      "step_1": null,
+      "step_2": {
+        "consecutive_intercepts": 2,
+        "notice": "工具 Read 連續 2 次參數解析／驗證失敗，已提醒模型簡化並修正格式。",
+        "should_stop": false,
+        "strategy_note": "<loop-guard-strategy>\nYour tool arguments failed parsing or validation 2 times in a row (latest: Read). Simplify the JSON payload, verify required parameter names/types, and ensure argument values are valid. Another consecutive format/validation error will stop the run.\n</loop-guard-strategy>",
+        "tool_name": "Read"
+      },
+      "step_3": {
+        "consecutive_intercepts": 3,
+        "notice": "工具呼叫連續 3 次發生參數解析／驗證失敗（最後一次：Read），已停止執行以避免空轉；請調整指示或參數後再試。",
+        "should_stop": true,
+        "strategy_note": "",
+        "tool_name": "Read"
+      }
+    },
+    "identical_repeat": {
+      "before_1": null,
+      "before_2": null,
+      "before_3_boundary": null,
+      "before_4_trigger": {
+        "cached_summary": "1 alpha 2 beta",
+        "kind": "identical_repeat",
+        "message": "Error: [loop_guard] Blocked identical repeat of Read (already executed 3 times at steps [1, 2, 3] with identical arguments and output). Cached output summary: 1 alpha 2 beta\nDo NOT repeat this identical call. Use the cached summary above, change arguments/approach, or conclude.",
+        "repeat_count": 3,
+        "steps": [
+          1,
+          2,
+          3
+        ],
+        "tier": "rule",
+        "tool_name": "Read"
+      },
+      "diff_output_non_trigger": null,
+      "rules_disabled": null
+    },
+    "permission_denial": {
+      "after_allowed": {
+        "action": "none",
+        "notice": ""
+      },
+      "hook_1": {
+        "action": "none",
+        "notice": ""
+      },
+      "hook_2": {
+        "action": "none",
+        "notice": ""
+      },
+      "hook_3": {
+        "action": "stop",
+        "notice": "before_tool hook 連續拒絕了 3 次工具呼叫（最後一次：Bash），已停止執行以避免空轉；請調整權限設定、hook 或指示下一步。"
+      },
+      "mode": {
+        "action": "none",
+        "notice": ""
+      }
+    },
+    "record_circuit_open": [
+      {
+        "consecutive_intercepts": 1,
+        "notice": "工具 Bash 的相同失敗呼叫已觸發斷路器（第 1 次攔截）。",
+        "should_stop": false,
+        "strategy_note": "<loop-guard-strategy>\nThe identical Bash call failed 3 times and was blocked by the failure circuit. Do NOT repeat the same command or arguments. Inspect the error, change your approach, or report the blocker. Repeating it again moves toward halting the run.\n</loop-guard-strategy>",
+        "tool_name": "Bash"
+      },
+      {
+        "consecutive_intercepts": 2,
+        "notice": "工具 Bash 的相同失敗呼叫已觸發斷路器（第 2 次攔截）。",
+        "should_stop": false,
+        "strategy_note": "<loop-guard-strategy>\nThe identical Bash call failed 4 times and was blocked by the failure circuit. Do NOT repeat the same command or arguments. Inspect the error, change your approach, or report the blocker. Repeating it again will halt the run.\n</loop-guard-strategy>",
+        "tool_name": "Bash"
+      },
+      {
+        "consecutive_intercepts": 3,
+        "notice": "工具 Bash 同一失敗呼叫連續觸發斷路器 3 次（累計失敗 5 次），已停止執行以避免空轉；請指示下一步或調整做法。",
+        "should_stop": true,
+        "strategy_note": "",
+        "tool_name": "Bash"
+      }
+    ],
+    "record_intercept": {
+      "rule_escalation": [
+        {
+          "consecutive_intercepts": 1,
+          "notice": "已攔截 Bash 的重複呼叫（連續第 1 次），要求模型換方法。",
+          "should_stop": false,
+          "strategy_note": "<loop-guard-strategy>\nSwitch strategy now: you have repeated Bash with identical arguments and output. Use the cached result, try a different tool or different arguments, or report the blocker. Another identical repeat moves toward a hard stop.\n</loop-guard-strategy>",
+          "tool_name": "Bash"
+        },
+        {
+          "consecutive_intercepts": 2,
+          "notice": "已攔截 Bash 的重複呼叫（連續第 2 次），要求模型換方法。",
+          "should_stop": false,
+          "strategy_note": "<loop-guard-strategy>\nSwitch strategy now: you have repeated Bash with identical arguments and output. Use the cached result, try a different tool or different arguments, or report the blocker. Another identical repeat will stop the run.\n</loop-guard-strategy>",
+          "tool_name": "Bash"
+        },
+        {
+          "consecutive_intercepts": 3,
+          "notice": "工具 Bash 連續 3 次觸發迴圈守衛且沒有任何進展（loop guard / rule），已停止執行以避免空轉；請指示下一步或調整做法。",
+          "should_stop": true,
+          "strategy_note": "",
+          "tool_name": "Bash"
+        }
+      ],
+      "state_escalation": [
+        {
+          "consecutive_intercepts": 1,
+          "notice": "偵測到交錯重讀／重複搜尋飽和（狀態層第 1 次引導），要求模型換方法或直接彙整。",
+          "should_stop": false,
+          "strategy_note": "<loop-steer source=\"state_guard\" kind=\"state_read_saturation\">\noverlap\nStop re-reading the same ranges or repeating the same searches. Synthesize the evidence you already have, inspect a new file/line range, edit code, or report the blocker.\nAnother saturation burst moves toward a hard stop.\n</loop-steer>",
+          "tool_name": "Read"
+        },
+        {
+          "consecutive_intercepts": 2,
+          "notice": "偵測到交錯重讀／重複搜尋飽和（狀態層第 2 次引導），要求模型換方法或直接彙整。",
+          "should_stop": false,
+          "strategy_note": "<loop-steer source=\"state_guard\" kind=\"state_read_saturation\">\noverlap\nStop re-reading the same ranges or repeating the same searches. Synthesize the evidence you already have, inspect a new file/line range, edit code, or report the blocker.\nAnother saturation burst will stop the run.\n</loop-steer>",
+          "tool_name": "Read"
+        },
+        {
+          "consecutive_intercepts": 3,
+          "notice": "工具 Read 連續 3 次觸發迴圈守衛且沒有任何進展（loop guard / state），已停止執行以避免空轉；請指示下一步或調整做法。",
+          "should_stop": true,
+          "strategy_note": "",
+          "tool_name": "Read"
+        }
+      ]
+    },
+    "repeated_error": {
+      "before_steps": [
+        null,
+        null,
+        null
+      ],
+      "trigger": {
+        "cached_summary": "exit 1: boom",
+        "kind": "repeated_error",
+        "message": "Error: [loop_guard] Blocked repeated failing call Bash (failed 3 times at steps [1, 2, 3] with identical error). Last error: exit 1: boom\nDo NOT repeat the same failing call. Fix the root cause, change arguments, or report the blocker.",
+        "repeat_count": 3,
+        "steps": [
+          1,
+          2,
+          3
+        ],
+        "tier": "rule",
+        "tool_name": "Bash"
+      }
+    },
+    "suffix_cycle": {
+      "period_2_non_trigger": null,
+      "period_2_trigger": {
+        "cached_summary": "1 a",
+        "kind": "ping_pong",
+        "message": "Error: [loop_guard] Blocked ping-pong loop alternating Read and Read (steps [1, 2, 3, 4] produced identical outputs).\nDo NOT keep alternating between the same two calls. Change strategy or report the blocker.",
+        "repeat_count": 2,
+        "steps": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "tier": "rule",
+        "tool_name": "Read"
+      },
+      "period_3_non_trigger": null,
+      "period_3_trigger": {
+        "cached_summary": "1 a",
+        "kind": "cycle_3",
+        "message": "Error: [loop_guard] Blocked period-3 cycle (Read -> Read -> Read) (steps [1, 2, 3, 4, 5, 6] repeated with identical outputs).\nDo NOT repeat this cycle. Change strategy, synthesize what you know, or report the blocker.",
+        "repeat_count": 2,
+        "steps": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "tier": "rule",
+        "tool_name": "Read"
+      }
+    }
+  },
+  "tier2": {
+    "compaction": {
+      "clear": null,
+      "intervals_after_micro": {},
+      "inv_after_clear": {
+        "bools": {
+          "prog_comp": false,
+          "ran_judge": false,
+          "turn_prog": true
+        },
+        "canonical_read_cache": [],
+        "error_window": [
+          [
+            "Bash",
+            "a8f5a80e243db29b1d6cad05f3cda8dfe75007d8031cdad3534f28ee4eef379f",
+            "d9eb253e06987fa74a5d3189f73d9f7a8104cca786fafbb52bc9555972f5477f",
+            3,
+            "err"
+          ]
+        ],
+        "ints": {
+          "comp_noprogress": 0,
+          "consec_novel": 1,
+          "format_errors": 0,
+          "hook_denials": 0,
+          "intercepts": 0,
+          "novel": 3,
+          "step": 4,
+          "turns_judge": 0,
+          "turns_noprogress": 0
+        },
+        "read_intervals": {},
+        "recent_steps": [
+          [
+            1,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ],
+          [
+            2,
+            "Bash",
+            "command=pwd",
+            "ok",
+            "repo",
+            true,
+            false,
+            false,
+            "",
+            null,
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+          ],
+          [
+            3,
+            "Bash",
+            "command=bad",
+            "error",
+            "err",
+            false,
+            true,
+            false,
+            "",
+            null,
+            "d9eb253e06987fa74a5d3189f73d9f7a8104cca786fafbb52bc9555972f5477f"
+          ],
+          [
+            4,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ]
+        ],
+        "search_seen": [],
+        "seen_fingerprints": [
+          [
+            "Bash",
+            "d66a53fedbf412beeadb3868ece33ec9e7e20e9aa0224b75a70c5655b8ca2e2c",
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+          ]
+        ],
+        "state_window": [],
+        "window": [
+          [
+            "Bash",
+            "{\"command\":\"pwd\"}",
+            "d66a53fedbf412beeadb3868ece33ec9e7e20e9aa0224b75a70c5655b8ca2e2c",
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e",
+            2,
+            "repo",
+            ""
+          ]
+        ]
+      },
+      "inv_after_micro": {
+        "bools": {
+          "prog_comp": false,
+          "ran_judge": false,
+          "turn_prog": true
+        },
+        "canonical_read_cache": [],
+        "error_window": [
+          [
+            "Bash",
+            "a8f5a80e243db29b1d6cad05f3cda8dfe75007d8031cdad3534f28ee4eef379f",
+            "d9eb253e06987fa74a5d3189f73d9f7a8104cca786fafbb52bc9555972f5477f",
+            3,
+            "err"
+          ]
+        ],
+        "ints": {
+          "comp_noprogress": 0,
+          "consec_novel": 0,
+          "format_errors": 0,
+          "hook_denials": 0,
+          "intercepts": 0,
+          "novel": 2,
+          "step": 3,
+          "turns_judge": 0,
+          "turns_noprogress": 0
+        },
+        "read_intervals": {},
+        "recent_steps": [
+          [
+            1,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ],
+          [
+            2,
+            "Bash",
+            "command=pwd",
+            "ok",
+            "repo",
+            true,
+            false,
+            false,
+            "",
+            null,
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+          ],
+          [
+            3,
+            "Bash",
+            "command=bad",
+            "error",
+            "err",
+            false,
+            true,
+            false,
+            "",
+            null,
+            "d9eb253e06987fa74a5d3189f73d9f7a8104cca786fafbb52bc9555972f5477f"
+          ]
+        ],
+        "search_seen": [],
+        "seen_fingerprints": [
+          [
+            "Bash",
+            "d66a53fedbf412beeadb3868ece33ec9e7e20e9aa0224b75a70c5655b8ca2e2c",
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+          ]
+        ],
+        "state_window": [],
+        "window": [
+          [
+            "Bash",
+            "{\"command\":\"pwd\"}",
+            "d66a53fedbf412beeadb3868ece33ec9e7e20e9aa0224b75a70c5655b8ca2e2c",
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e",
+            2,
+            "repo",
+            ""
+          ]
+        ]
+      },
+      "inv_after_summary": {
+        "bools": {
+          "prog_comp": false,
+          "ran_judge": false,
+          "turn_prog": true
+        },
+        "canonical_read_cache": [],
+        "error_window": [],
+        "ints": {
+          "comp_noprogress": 0,
+          "consec_novel": 1,
+          "format_errors": 0,
+          "hook_denials": 0,
+          "intercepts": 0,
+          "novel": 3,
+          "step": 4,
+          "turns_judge": 0,
+          "turns_noprogress": 0
+        },
+        "read_intervals": {},
+        "recent_steps": [
+          [
+            1,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ],
+          [
+            2,
+            "Bash",
+            "command=pwd",
+            "ok",
+            "repo",
+            true,
+            false,
+            false,
+            "",
+            null,
+            "071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+          ],
+          [
+            3,
+            "Bash",
+            "command=bad",
+            "error",
+            "err",
+            false,
+            true,
+            false,
+            "",
+            null,
+            "d9eb253e06987fa74a5d3189f73d9f7a8104cca786fafbb52bc9555972f5477f"
+          ],
+          [
+            4,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ]
+        ],
+        "search_seen": [],
+        "seen_fingerprints": [],
+        "state_window": [],
+        "window": []
+      },
+      "micro": null,
+      "summary_1": null,
+      "summary_2": null,
+      "summary_3": {
+        "consecutive_compactions": 3,
+        "convergence_note": "<loop-guard-warning>\nCompaction has triggered repeatedly without novel tool progress. Stop repeating commands or re-reading unchanged files. Summarize what you already know, complete any remaining step directly, or explain the blocker to the user.\n</loop-guard-warning>",
+        "notice": "偵測到連續 3 次摘要壓縮皆無實質進展，已注入收斂提示要求模型直接收尾。",
+        "should_stop": false
+      },
+      "summary_4": {
+        "consecutive_compactions": 4,
+        "convergence_note": "<loop-guard-warning>\nCompaction has triggered repeatedly without novel tool progress. Stop repeating commands or re-reading unchanged files. Summarize what you already know, complete any remaining step directly, or explain the blocker to the user.\n</loop-guard-warning>",
+        "notice": "偵測到連續 4 次摘要壓縮皆無實質進展（compaction thrashing），已停止以避免空轉；請指示下一步或縮小任務範圍。",
+        "should_stop": true
+      }
+    },
+    "mutation_invalidation": {
+      "after_bash": {},
+      "after_edit_a": {
+        "b.py": [
+          [
+            1,
+            30
+          ]
+        ]
+      },
+      "before_edit": {
+        "a.py": [
+          [
+            1,
+            30
+          ]
+        ],
+        "b.py": [
+          [
+            1,
+            30
+          ]
+        ]
+      }
+    },
+    "read_saturation": {
+      "after_steer": null,
+      "boundary_2_redundant": null,
+      "consume_steer": {
+        "consecutive_intercepts": 1,
+        "notice": "偵測到交錯重讀／重複搜尋飽和（狀態層第 1 次引導），要求模型換方法或直接彙整。",
+        "should_stop": false,
+        "strategy_note": "<loop-steer source=\"state_guard\" kind=\"state_read_saturation\">\nRedundant reads of a.py occurred 3 times (steps [5, 6, 7]) covering already-read line ranges without workspace changes.\nStop re-reading the same ranges or repeating the same searches. Synthesize the evidence you already have, inspect a new file/line range, edit code, or report the blocker.\nAnother saturation burst moves toward a hard stop.\n</loop-steer>",
+        "tool_name": "Read"
+      },
+      "non_overlap_sat": null,
+      "trigger_3_redundant": {
+        "cached_summary": "20 e 49 f",
+        "kind": "state_read_saturation",
+        "message": "Redundant reads of a.py occurred 3 times (steps [5, 6, 7]) covering already-read line ranges without workspace changes.",
+        "repeat_count": 3,
+        "steps": [
+          5,
+          6,
+          7
+        ],
+        "tier": "state",
+        "tool_name": "Read"
+      }
+    },
+    "readonly_density": {
+      "boundary_3": null,
+      "trigger_4": {
+        "cached_summary": "b.py:1:p1",
+        "kind": "state_readonly_density",
+        "message": "Last 4 calls were all read-only and 2/4 (50%) were redundant reads or unchanged repeated searches.",
+        "repeat_count": 2,
+        "steps": [
+          3,
+          4
+        ],
+        "tier": "state",
+        "tool_name": "Read"
+      }
+    },
+    "reset_steering": {
+      "after_full_reset": {
+        "bools": {
+          "prog_comp": true,
+          "ran_judge": false,
+          "turn_prog": false
+        },
+        "canonical_read_cache": [],
+        "error_window": [],
+        "ints": {
+          "comp_noprogress": 0,
+          "consec_novel": 0,
+          "format_errors": 0,
+          "hook_denials": 0,
+          "intercepts": 0,
+          "novel": 0,
+          "step": 1,
+          "turns_judge": 0,
+          "turns_noprogress": 0
+        },
+        "read_intervals": {},
+        "recent_steps": [],
+        "search_seen": [],
+        "seen_fingerprints": [],
+        "state_window": [],
+        "window": []
+      },
+      "after_preserve": {
+        "bools": {
+          "prog_comp": false,
+          "ran_judge": false,
+          "turn_prog": true
+        },
+        "canonical_read_cache": [
+          [
+            "Read",
+            "7d7d18ff55959b79e8c3772bfcce688aedf1c2eaa29617db5f1ca99a380286c1",
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0",
+            "1 a 20 b",
+            "a.py"
+          ]
+        ],
+        "error_window": [],
+        "ints": {
+          "comp_noprogress": 0,
+          "consec_novel": 1,
+          "format_errors": 1,
+          "hook_denials": 0,
+          "intercepts": 0,
+          "novel": 1,
+          "step": 1,
+          "turns_judge": 0,
+          "turns_noprogress": 0
+        },
+        "read_intervals": {
+          "a.py": [
+            [
+              1,
+              20
+            ]
+          ]
+        },
+        "recent_steps": [
+          [
+            1,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ],
+          [
+            2,
+            "Read",
+            "format_error",
+            "format_error",
+            "oops",
+            false,
+            true,
+            false,
+            "",
+            null,
+            ""
+          ]
+        ],
+        "search_seen": [],
+        "seen_fingerprints": [
+          [
+            "Read",
+            "7d7d18ff55959b79e8c3772bfcce688aedf1c2eaa29617db5f1ca99a380286c1",
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ]
+        ],
+        "state_window": [
+          [
+            1,
+            "Read",
+            "file_path=a.py, limit=20, offset=1",
+            "ok",
+            "1 a 20 b",
+            true,
+            false,
+            false,
+            "a.py",
+            null,
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0"
+          ]
+        ],
+        "window": [
+          [
+            "Read",
+            "{\"file_path\":\"a.py\",\"limit\":20,\"offset\":1}",
+            "7d7d18ff55959b79e8c3772bfcce688aedf1c2eaa29617db5f1ca99a380286c1",
+            "ac3326fc2006b17fcc6443dfd61aaa7b6cebefd6d7b5a4f232fa8110cab67ba0",
+            1,
+            "1 a 20 b",
+            "a.py"
+          ]
+        ]
+      }
+    },
+    "search_saturation": {
+      "boundary_2": null,
+      "trigger_3": {
+        "cached_summary": "a.py:1:needle",
+        "kind": "state_search_saturation",
+        "message": "Repeated Grep search for 'needle' in a.py occurred 3 times (steps [1, 2, 3]) without workspace changes.",
+        "repeat_count": 3,
+        "steps": [
+          1,
+          2,
+          3
+        ],
+        "tier": "state",
+        "tool_name": "Grep"
+      }
+    }
+  },
+  "tier3": {
+    "after_judge_run_multi": false,
+    "method_prompt": [
+      {
+        "content": "You are a concise loop detector for an autonomous coding agent. Decide whether the recent tool steps show the agent is stuck in a semantic or repetitive loop without meaningful progress toward the user's goal. Respond with STRICT JSON ONLY: {\"stuck\": true|false, \"confidence\": 0.0-1.0, \"reason\": \"short explanation\", \"suggested_pivot\": \"concrete next action\"}",
+        "role": "system"
+      },
+      {
+        "content": "Goal: Investigate a.py\n\nRecent steps:\nstep | tool(args) | status | digest | progress\n1 | Read(file_path=a.py, limit=10, offset=1) | ok | 1 x | novel",
+        "role": "user"
+      }
+    ],
+    "parse_cases": {
+      "bool_confidence": null,
+      "empty": null,
+      "fenced_json": {
+        "confidence": 0.4,
+        "reason": "ok",
+        "stuck": false,
+        "suggested_pivot": ""
+      },
+      "malformed": null,
+      "nan_confidence": null,
+      "non_str_reason": null,
+      "out_of_range": null,
+      "plain_json": {
+        "confidence": 0.9,
+        "reason": "looping",
+        "stuck": true,
+        "suggested_pivot": "edit a.py"
+      }
+    },
+    "should_run_standalone": {
+      "cooldown_blocked": false,
+      "cooldown_elapsed": true,
+      "multi_at": true,
+      "multi_below": false,
+      "peeled_single_cap_10": true,
+      "single_at": true,
+      "single_below": false,
+      "zero_turns": false
+    },
+    "standalone_prompt": [
+      {
+        "content": "You are a concise loop detector for an autonomous coding agent. Decide whether the recent tool steps show the agent is stuck in a semantic or repetitive loop without meaningful progress toward the user's goal. Respond with STRICT JSON ONLY: {\"stuck\": true|false, \"confidence\": 0.0-1.0, \"reason\": \"short explanation\", \"suggested_pivot\": \"concrete next action\"}",
+        "role": "system"
+      },
+      {
+        "content": "Goal: Fix bug in a.py\n\nRecent steps:\nstep | tool(args) | status | digest | progress\n1 | Read(file_path=a.py) | ok | 1 alpha | novel\n2 | Grep(pattern=foo, path=a.py) | ok | a.py:1:foo | redundant",
+        "role": "user"
+      }
+    ],
+    "turn_progression": [
+      {
+        "multi": false,
+        "single": false,
+        "turn": 1,
+        "turns_without_progress": 1
+      },
+      {
+        "multi": false,
+        "single": false,
+        "turn": 2,
+        "turns_without_progress": 2
+      },
+      {
+        "multi": true,
+        "single": false,
+        "turn": 3,
+        "turns_without_progress": 3
+      },
+      {
+        "multi": true,
+        "single": false,
+        "turn": 4,
+        "turns_without_progress": 4
+      }
+    ],
+    "verdict_decisions": {
+      "low_confidence": null,
+      "non_stuck": null,
+      "stuck_break_3": {
+        "consecutive_intercepts": 3,
+        "notice": "語意迴圈裁判判定連續無實質進展（信心 0.88，第 3 次攔截）：repeating reads；已停止執行以避免空轉，請指示下一步。",
+        "should_stop": true,
+        "strategy_note": "",
+        "tool_name": "LoopGuard"
+      },
+      "stuck_warn_1": {
+        "consecutive_intercepts": 1,
+        "notice": "語意迴圈裁判偵測到停滯（信心 0.88，第 1 次引導），已注入轉向建議。",
+        "should_stop": false,
+        "strategy_note": "<loop-steer source=\"llm_judge\" confidence=\"0.88\">\nReason: repeating reads\nSuggested pivot: edit a.py\nChange strategy now to make concrete progress.\n</loop-steer>",
+        "tool_name": "LoopGuard"
+      },
+      "stuck_warn_2": {
+        "consecutive_intercepts": 2,
+        "notice": "語意迴圈裁判偵測到停滯（信心 0.88，第 2 次引導），已注入轉向建議。",
+        "should_stop": false,
+        "strategy_note": "<loop-steer source=\"llm_judge\" confidence=\"0.88\">\nReason: repeating reads\nSuggested pivot: edit a.py\nAnother stuck verdict will stop the run.\n</loop-steer>",
+        "tool_name": "LoopGuard"
+      }
+    }
+  }
+}
