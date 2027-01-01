@@ -360,6 +360,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/tiers.py",
             "model/endpoint.py",
             "model/scheduler.py",
+            "model/scheduler_core.py",
+            "model/scheduler_queue.py",
             "model/dialect.py",
             "model/capabilities.py",
             "model/pricing.py",
