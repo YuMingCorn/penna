@@ -28,10 +28,10 @@ from penna.context.memory.extract import (
     MEMORY_OUTPUT_RESERVE_TOKENS,
     MemoryCandidate,
     MemoryExtractor,
-    _acquire_extraction_model,
-    _merge_with_existing,
+    acquire_extraction_model,
     consolidate_project_store,
     maybe_consolidate_project_store,
+    merge_with_existing,
 )
 from penna.context.memory.store import (
     INDEX_NAME,
@@ -444,7 +444,7 @@ def test_merge_with_existing_bounds_large_body_for_small_context_window() -> Non
         window_tokens=small_ctx,
     )
 
-    merged = asyncio.run(_merge_with_existing(model, huge_existing, cand, timeout_s=5.0))
+    merged = asyncio.run(merge_with_existing(model, huge_existing, cand, timeout_s=5.0))
     assert merged.body == "Merged concise body."
     assert len(model.calls) == 1
     sent_messages = model.calls[0][0]
@@ -456,7 +456,7 @@ def test_acquire_extraction_model_checks_lead_context_window() -> None:
     pool_tiny = _FakePool(model=None, lead_model=tiny_lead, slots=1)
     # Single-slot pre_compact defers off Lead KV slots; session_end enforces lead context window.
     model_pc, res_pc, err_pc = asyncio.run(
-        _acquire_extraction_model(
+        acquire_extraction_model(
             pool_tiny, boundary="pre_compact", min_context_tokens=8192, model_override=None
         )
     )
@@ -465,7 +465,7 @@ def test_acquire_extraction_model_checks_lead_context_window() -> None:
     assert err_pc == "single_slot_limited"
 
     model, res, err = asyncio.run(
-        _acquire_extraction_model(
+        acquire_extraction_model(
             pool_tiny, boundary="session_end", min_context_tokens=8192, model_override=None
         )
     )
@@ -476,7 +476,7 @@ def test_acquire_extraction_model_checks_lead_context_window() -> None:
     big_lead = _RecordingModel("{}", window_tokens=32768)
     pool_big = _FakePool(model=None, lead_model=big_lead, slots=1)
     model2, res2, err2 = asyncio.run(
-        _acquire_extraction_model(
+        acquire_extraction_model(
             pool_big, boundary="session_end", min_context_tokens=8192, model_override=None
         )
     )

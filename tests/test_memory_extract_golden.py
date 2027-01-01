@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import os
@@ -15,11 +16,11 @@ from penna.context.memory.extract import (
     CONSOLIDATION_MIN_SESSIONS,
     MemoryCandidate,
     MemoryExtractor,
-    _apply_consolidation_ops,
-    _merge_with_existing,
+    apply_consolidation_ops,
     build_extraction_messages,
     consolidate_project_store,
     format_topic_markdown,
+    merge_with_existing,
     parse_extraction_ops,
     sanitize_topic_filename,
     should_consolidate,
@@ -205,7 +206,7 @@ def _build_snapshot(tmp_path: Path) -> dict[str, object]:
     # Mutate conflict.md after snapshot to trigger conflict detection.
     p_conflict.write_text("externally modified\n", encoding="utf-8")
     rel_by_lower = {k: k for k in pre_hashes}
-    apply_res = _apply_consolidation_ops(
+    apply_res = apply_consolidation_ops(
         apply_store,
         {
             "updates": [
@@ -309,7 +310,7 @@ def _build_snapshot(tmp_path: Path) -> dict[str, object]:
             kind="project",
             body="New fact B.",
         )
-        merged = await _merge_with_existing(
+        merged = await merge_with_existing(
             _FakeModel(error=TimeoutError("merge timeout")),
             existing_md,
             new_cand,
@@ -390,3 +391,21 @@ def test_memory_extract_golden(tmp_path: Path) -> None:
     expected = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
     assert snapshot == expected
     assert hasattr(extract_mod, "MemoryExtractor")
+
+
+def test_parsing_module_has_no_asyncio_or_httpx_imports() -> None:
+    """Confirm parsing.py stays pure with zero asyncio or httpx imports."""
+    parsing_path = Path(__file__).resolve().parents[1] / "src" / "penna" / "context" / "memory" / "parsing.py"
+    tree = ast.parse(parsing_path.read_text(encoding="utf-8"), filename=str(parsing_path))
+    forbidden: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in {"asyncio", "httpx"}:
+                    forbidden.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            root = node.module.split(".", 1)[0]
+            if root in {"asyncio", "httpx"}:
+                forbidden.append(node.module)
+    assert forbidden == []
