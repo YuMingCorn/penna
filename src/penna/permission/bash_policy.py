@@ -950,52 +950,51 @@ def _file_targets_cached(view: str, redirects: bool, is_windows: bool) -> tuple[
     return _file_targets_uncached(view, redirects, is_windows)
 
 
-def _file_targets_uncached(view: str, redirects: bool, is_windows: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    try:
-        split_fn = _split_redirects_cached if len(view) <= _CACHED_TEXT_MAX_CHARS else _split_redirects_uncached
-        tokens = [piece for t in shlex.split(view, posix=False) for piece in split_fn(t)]   # 保留引號：'>x' 是字串
-    except ValueError:
-        return (), ()
-    reads: list[str] = []
-    writes: list[str] = []
-    words: list[str] = []
+def _extract_redirects(tokens: list[str], redirects: bool, is_windows: bool) -> tuple[list[str], list[str], list[str]]:
+    reads, writes, words = list[str](), list[str](), list[str]()
     i = 0
     while i < len(tokens):
         match = _REDIRECT.fullmatch(tokens[i])
         if match is None:
             words.append(_unquote(tokens[i]))
         else:
-            op = match.group(1)
-            target = _unquote(tokens[i + 1]) if i + 1 < len(tokens) else ""
-            if op in ("<<", "<<<", ">&", "<&"):
-                pass    # 下一個詞是 heredoc 的結束字串、here-string 的內容或檔案描述符，不是檔案
-            elif redirects and target and not _discarded(target, is_windows):
+            op, target = match.group(1), (_unquote(tokens[i + 1]) if i + 1 < len(tokens) else "")
+            if op not in ("<<", "<<<", ">&", "<&") and redirects and target and not _discarded(target, is_windows):
                 (reads if op == "<" else writes).append(target)
             i += 1
         i += 1
+    return words, reads, writes
+
+
+def _command_file_targets(head: str, args: list[str]) -> tuple[list[str], list[str]]:
+    if head in FILE_READERS:
+        outputs, args = _take_option(args, "o", "output", "kotST") if head == "sort" else ([], args)
+        return _file_operands(args, _VALUE_OPTIONS.get(head, set())), outputs
+    if head in PATTERN_READERS:
+        return _pattern_reader_targets(head, args)
+    if head in FILE_WRITERS:
+        return [], _file_operands(args, _VALUE_OPTIONS.get(head, set()))
+    if head in FILE_COPIERS | FILE_MOVERS:
+        into, args = _take_option(args, "t", "target-directory", "tS") if head in ("cp", "mv") else ([], args)
+        operands = _file_operands(args)
+        sources, destination = (operands, into) if into else (operands[:-1], operands[-1:])
+        return sources, destination + (sources if head in FILE_MOVERS else [])
+    return [], []
+
+
+def _file_targets_uncached(view: str, redirects: bool, is_windows: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    try:
+        split_fn = _split_redirects_cached if len(view) <= _CACHED_TEXT_MAX_CHARS else _split_redirects_uncached
+        tokens = [piece for t in shlex.split(view, posix=False) for piece in split_fn(t)]   # 保留引號：'>x' 是字串
+    except ValueError:
+        return (), ()
+    words, reads, writes = _extract_redirects(tokens, redirects, is_windows)
     while words and _ASSIGNMENT.match(words[0]):
         del words[0]
     if not words:
         return tuple(reads), tuple(writes)
-    head, args = _command_name(words[0]), words[1:]
-    if head in FILE_READERS:
-        if head == "sort":    # sort -o OUT IN：OUT 是寫入，不是運算元
-            outputs, args = _take_option(args, "o", "output", "kotST")
-            writes += outputs
-        reads += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
-    elif head in PATTERN_READERS:
-        more_reads, more_writes = _pattern_reader_targets(head, args)
-        reads += more_reads
-        writes += more_writes
-    elif head in FILE_WRITERS:
-        writes += _file_operands(args, _VALUE_OPTIONS.get(head, set()))
-    elif head in FILE_COPIERS | FILE_MOVERS:
-        into, args = _take_option(args, "t", "target-directory", "tS") if head in ("cp", "mv") else ([], args)
-        operands = _file_operands(args)
-        sources, destination = (operands, into) if into else (operands[:-1], operands[-1:])   # cp -t DIR A B：A、B 都是來源
-        reads += sources
-        writes += destination + (sources if head in FILE_MOVERS else [])
-    return tuple(reads), tuple(path for path in writes if not _discarded(path, is_windows))    # tee /dev/null 這類丟掉輸出的運算元不是檔案
+    more_reads, more_writes = _command_file_targets(_command_name(words[0]), words[1:])
+    return tuple(reads + more_reads), tuple(p for p in writes + more_writes if not _discarded(p, is_windows))
 
 
 def _file_targets_tuple(
