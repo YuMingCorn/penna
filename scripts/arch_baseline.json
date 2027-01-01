@@ -96,7 +96,6 @@
     "runtime/core/compaction_sidecar.py::run_sidecar_stage": 27,
     "runtime/core/compaction_summary.py::execute_summary_call": 32,
     "runtime/core/executor.py::StreamingToolExecutor._gate_and_resolve_permissions": 28,
-    "runtime/core/loop.py::_select_memories": 35,
     "runtime/core/replay.py::_replay_agent_calls": 37,
     "runtime/subagent/cold_wake.py::_run_cold_wake_body": 27,
     "runtime/subagent/messaging.py::subagent_stop_handle": 26,
@@ -239,7 +238,6 @@
     "cli/commands/settings_cmd.py": 20,
     "cli/interactive.py": 19,
     "model/pool.py": 17,
-    "runtime/core/loop.py": 19,
     "runtime/subagent/cold_wake.py": 16,
     "runtime/subagent/runner.py": 16,
     "web/session_wiring.py": 17

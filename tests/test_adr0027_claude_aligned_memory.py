@@ -64,7 +64,8 @@ from penna.model.pool import (
 )
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.core.compaction import compact_now
-from penna.runtime.core.loop import _select_memories, query
+from penna.runtime.core.loop import query
+from penna.runtime.core.turn_inputs import select_memories
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
 from penna.tools.files.edit import edit_file, write_file
@@ -627,7 +628,7 @@ async def test_single_slot_recall_uses_keyword_with_staleness_and_session_dedup(
     for mode in ("auto", "llm"):
         agent.scope.injected_memories.clear()
         agent.reconfigure(memory_recall=mode, memory_select=True)
-        block, events = await _select_memories(agent, "how does the deploy canary pipeline work?")
+        block, events = await select_memories(agent, "how does the deploy canary pipeline work?")
         assert lead_model.recorded_calls == []  # 0 GPU slots / 0 LLM selector calls
         assert len(events) == 1 and events[0].method == "keyword"
         assert 'modified="2026-12-18"' in block
@@ -637,7 +638,7 @@ async def test_single_slot_recall_uses_keyword_with_staleness_and_session_dedup(
         assert "Run canary.sh." in block
 
         # Session deduplication prevents re-injecting the same topic twice
-        block2, events2 = await _select_memories(agent, "deploy canary pipeline again")
+        block2, events2 = await select_memories(agent, "deploy canary pipeline again")
         assert block2 == "" and events2 == []
 
 
@@ -664,7 +665,7 @@ async def test_tier2_recall_auto_routes_to_auxiliary_without_contending_with_lea
     proj = ProjectContext.load(tmp_path, memory_stores=[store])
     agent.use_project(proj)
 
-    block, events = await _select_memories(agent, "explain storage internals")
+    block, events = await select_memories(agent, "explain storage internals")
     assert len(lead_model.recorded_calls) == 0  # MUST NOT contend with 1-slot lead
     assert len(aux_model.recorded_calls) == 1   # Routed to tier2 auxiliary node
     assert len(events) == 1 and events[0].method == "model"

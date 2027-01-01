@@ -21,7 +21,7 @@ from penna.context.memory.store import (
     save_consolidation_state,
 )
 from penna.context.session import Session, session_turn_lock, sessions_dir
-from penna.runtime.core.loop import _inject_user_note
+from penna.runtime.core.turn_inputs import inject_user_note
 from penna.trace.recorder import Trace
 from penna.utils import events as ev
 from penna.utils.file_lock import file_lock
@@ -120,9 +120,9 @@ def test_inject_user_note_uses_incremental_append_user_note_and_replays(tmp_path
     s.append({"role": "user", "content": "first"})
     epoch_before = s.prefix_epoch
 
-    _inject_user_note(s, "note one")
-    _inject_user_note(s, "note two")
-    _inject_user_note(s, "   ")  # ignored whitespace
+    inject_user_note(s, "note one")
+    inject_user_note(s, "note two")
+    inject_user_note(s, "   ")  # ignored whitespace
     s.record(ev.Done(stop_reason="end_turn", turns=1, final_text=""))
     s.close()
 
