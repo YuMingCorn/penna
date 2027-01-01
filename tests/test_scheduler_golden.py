@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from dataclasses import dataclass
@@ -11,8 +12,17 @@ from penna.model.scheduler import (
     EndpointScheduler,
     Priority,
     SchedulerEvent,
-    _p2_p3_selection_key,
     scheduler_endpoint_key,
+)
+from penna.model.scheduler_core import (
+    QueueCapacityState,
+    can_accept_non_lead,
+    can_acquire_immediately,
+    can_acquire_slot,
+    is_idle_eligible,
+    p2_p3_selection_key,
+    pick_next_waiter,
+    soonest_idle_delay_s,
 )
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "golden" / "scheduler_ordering.golden.json"
@@ -70,7 +80,7 @@ def _capture_selection_keys() -> list[dict[str, object]]:
     ]
     out: list[dict[str, object]] = []
     for label, resumed, enqueued_at, prefix_hash, seq, now, aging_s, last_px in cases:
-        bucket, out_seq = _p2_p3_selection_key(
+        bucket, out_seq = p2_p3_selection_key(
             resumed=resumed,
             enqueued_at=enqueued_at,
             prefix_hash=prefix_hash,
@@ -334,3 +344,68 @@ def test_scheduler_matches_golden_fixture() -> None:
     expected = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
     actual = _build_snapshot()
     assert actual == expected
+
+
+@dataclass(frozen=True)
+class _PureWaiter:
+    name: str
+    priority: Priority
+    seq: int
+    enqueued_at: float
+    prefix_hash: str = ""
+    resumed: bool = False
+    session_boundary: bool = False
+    idle_threshold_s: float = 300.0
+
+
+def test_scheduler_core_has_zero_async_or_io_imports() -> None:
+    core_path = Path(__file__).resolve().parents[1] / "src" / "penna" / "model" / "scheduler_core.py"
+    tree = ast.parse(core_path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not (imported & {"asyncio", "contextvars", "time", "logging", "penna"})
+
+
+def test_scheduler_core_pure_idle_none_vs_zero_and_selection() -> None:
+    never_active = QueueCapacityState(
+        capacity=1, active_total=0, active_non_lead=0, active_foreground_count=0, last_activity_at=None
+    )
+    active_at_zero = QueueCapacityState(
+        capacity=1, active_total=0, active_non_lead=0, active_foreground_count=0, last_activity_at=0.0
+    )
+    assert is_idle_eligible(0, None, now=10.0, session_boundary=False, idle_threshold_s=300.0) is True
+    assert is_idle_eligible(0, 0.0, now=10.0, session_boundary=False, idle_threshold_s=300.0) is False
+    assert is_idle_eligible(0, 0.0, now=300.0, session_boundary=False, idle_threshold_s=300.0) is True
+    assert can_acquire_slot(Priority.P3, never_active, now=10.0, idle_threshold_s=300.0) is True
+    assert can_acquire_slot(Priority.P3, active_at_zero, now=10.0, idle_threshold_s=300.0) is False
+    assert can_accept_non_lead(capacity=3, active_total=2, active_non_lead=2) is False
+    assert can_accept_non_lead(capacity=3, active_total=2, active_non_lead=1) is True
+
+    p3_regular = _PureWaiter("p3_reg", Priority.P3, seq=1, enqueued_at=5.0, idle_threshold_s=300.0)
+    p3_boundary = _PureWaiter("p3_bnd", Priority.P3, seq=2, enqueued_at=6.0, session_boundary=True)
+    assert soonest_idle_delay_s([p3_regular], never_active, now=10.0) is None
+    assert soonest_idle_delay_s([p3_regular], active_at_zero, now=10.0) == 290.0
+    assert soonest_idle_delay_s([p3_regular, p3_boundary], active_at_zero, now=10.0) == 0.0
+
+    p2_resumed = _PureWaiter("p2_res", Priority.P2, seq=4, enqueued_at=99.0, prefix_hash="x", resumed=True)
+    p2_aged = _PureWaiter("p2_aged", Priority.P2, seq=1, enqueued_at=80.0, prefix_hash="x")
+    p2_warm = _PureWaiter("p2_warm", Priority.P2, seq=2, enqueued_at=95.0, prefix_hash="pxA")
+    p2_cold = _PureWaiter("p2_cold", Priority.P2, seq=3, enqueued_at=95.0, prefix_hash="pxB")
+    assert (
+        pick_next_waiter([p2_cold, p2_warm, p2_aged, p2_resumed], never_active, now=100.0, aging_threshold_s=15.0, last_prefix_hash="pxA")
+        is p2_resumed
+    )
+    assert (
+        pick_next_waiter([p2_cold, p2_warm, p2_aged], never_active, now=100.0, aging_threshold_s=15.0, last_prefix_hash="pxA")
+        is p2_aged
+    )
+    assert (
+        pick_next_waiter([p2_cold, p2_warm], never_active, now=100.0, aging_threshold_s=15.0, last_prefix_hash="pxA")
+        is p2_warm
+    )
+    assert can_acquire_immediately(Priority.P2, never_active, [p2_cold], now=100.0) is False
+    assert can_acquire_immediately(Priority.P0, never_active, [p2_cold], now=100.0) is True
