@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -468,6 +469,26 @@ def test_loop_guard_matches_golden_snapshot() -> None:
 def test_loop_guard_persistence_round_trip() -> None:
     snap = _build_persistence_snapshot()
     assert snap["roundtrip_equal"] is True
+
+
+def test_loop_guard_policy_has_zero_io_or_async_imports() -> None:
+    policy_path = (
+        Path(__file__).resolve().parents[1] / "src" / "penna" / "runtime" / "core" / "loop_guard_policy.py"
+    )
+    tree = ast.parse(policy_path.read_text(encoding="utf-8"), filename=str(policy_path))
+    forbidden = frozenset({"asyncio", "pathlib", "shutil", "subprocess", "httpx", "urllib"})
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in forbidden:
+                    offenders.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in forbidden:
+                offenders.append(f"line {node.lineno}: from {node.module} import ...")
+    assert offenders == [], f"Forbidden I/O or async imports in loop_guard_policy.py: {offenders}"
 
 
 if __name__ == "__main__":

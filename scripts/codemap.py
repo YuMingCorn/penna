@@ -259,7 +259,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",
         "Peelable Rule/State/LLM doom-loop guard, 13-event HookDispatcher (command/http/prompt/python), post-edit checks, offline replay",
-        ("runtime/core/loop_guard.py", "runtime/core/loop_judge.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
+        ("runtime/core/loop_guard_policy.py", "runtime/core/loop_guard.py", "runtime/core/loop_judge.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
         ("Tiered Loop Guard", "Lifecycle Hook"),
     ),
     Capability(
