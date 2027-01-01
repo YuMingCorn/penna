@@ -85,7 +85,6 @@
     "model/providers/gemini.py::GeminiModel.parse_stream": 30,
     "model/structured.py::validate_json_schema": 28,
     "permission/bash_lex.py::lex_shell": 33,
-    "permission/bash_policy.py::_file_targets_uncached": 26,
     "permission/bash_policy.py::_git_read_only": 35,
     "permission/engine.py::PermissionEngine._default": 36,
     "permission/engine.py::PermissionEngine._rule_check": 40,
