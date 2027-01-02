@@ -357,7 +357,10 @@ def test_killed_subprocess_leaves_stale_lease_reclaimed_automatically(
         "from penna.context.session import acquire_controller; "
         "res = acquire_controller(Path(sys.argv[1]), 'cli'); "
         "assert res.acquired and res.lease is not None; "
-        "Path(sys.argv[2]).write_text(json.dumps(res.lease.to_dict()), encoding='utf-8'); "
+        "dst = Path(sys.argv[2]); "
+        "tmp = dst.with_suffix('.tmp'); "
+        "tmp.write_text(json.dumps(res.lease.to_dict()), encoding='utf-8'); "
+        "tmp.replace(dst); "
         "time.sleep(60)"
     )
     proc = subprocess.Popen(
