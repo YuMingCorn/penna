@@ -121,7 +121,7 @@ def test_kv_isolated_bypass_runs_concurrently() -> None:
 
 def test_n1_serialization_and_n_ge_2_lead_headroom() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
 
         order: list[str] = []
@@ -195,7 +195,7 @@ def test_n1_serialization_and_n_ge_2_lead_headroom() -> None:
 def test_priority_order_and_p0_fifo() -> None:
     async def _run() -> None:
         clock = _FakeClock()
-        sched = EndpointScheduler(clock=clock)
+        sched = EndpointScheduler(clock=clock, kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
         order: list[str] = []
         held = asyncio.Event()
@@ -343,7 +343,7 @@ def test_fanout_n1_prefix_affinity_aging_and_n_ge_2_cap() -> None:
 def test_soft_yield_and_resumed_precedence_over_new_p2() -> None:
     async def _run() -> None:
         clock = _FakeClock()
-        sched = EndpointScheduler(clock=clock)
+        sched = EndpointScheduler(clock=clock, kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
         events: list[SchedulerEvent] = []
         sched.add_listener(events.append)
@@ -412,7 +412,7 @@ def test_soft_yield_and_resumed_precedence_over_new_p2() -> None:
 def test_p2_p3_prefix_affinity_and_aging() -> None:
     async def _run() -> None:
         clock = _FakeClock()
-        sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0)
+        sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0, kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
         order: list[str] = []
 
@@ -458,7 +458,7 @@ def test_p2_p3_prefix_affinity_and_aging() -> None:
 
 def test_human_wait_grace_retain_and_expire_reacquire() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
         events: list[str] = []
 
@@ -510,7 +510,7 @@ def test_human_wait_grace_retain_and_expire_reacquire() -> None:
 
 def test_tool_timeout_paused_while_queued() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
         key = "http://127.0.0.1:8080"
         hold_ready = asyncio.Event()
         release_hold = asyncio.Event()

@@ -9,13 +9,21 @@ from typing import Literal, Protocol, runtime_checkable
 
 from penna.model.client import ModelClient, unwrap_model, unwrap_model_endpoint
 from penna.model.dialect import dialect_kv_isolated
+from penna.model.dispatch_ranking import (
+    DispatchSnapshot,
+    filter_local_first,
+    local_node_names,
+    pick_best_aux_node,
+    prefer_cool_for_bg,
+    rank_candidates,
+)
 from penna.model.endpoint import (
     Endpoint,
     SlotReservation,
     endpoint_in_flight,
-    model_latency_ms,
+    model_ttft_ms,
 )
-from penna.model.node_config import ModelNodeConfig, RoleRouting
+from penna.model.node_config import ModelNodeConfig, RoleRouting, is_local_node
 from penna.model.scheduler_core import scheduler_endpoint_key
 from penna.model.tiers import normalize_tier, parse_tier_hint
 
@@ -75,6 +83,14 @@ class _SlotPool(Protocol):
     def total_slots(self) -> int: ...
 
 
+@runtime_checkable
+class SchedulerAwarePool(Protocol):
+    """Optional pool surface exposing scheduler load and P0 KV-hot state."""
+
+    def scheduler_load(self, name: str) -> tuple[int, int]: ...
+    def is_node_p0_kv_hot(self, name: str) -> bool: ...
+
+
 class DispatchPool(Protocol):
     """Minimal read-only surface required by slot-aware dispatch and aggregation helpers."""
 
@@ -119,12 +135,48 @@ def _aux_shares_unsafe_lead_kv(pool: object, workload: str) -> bool:
         return False
     decision = preview(workload, deferrable=True, background=True)
     if decision is None:
+        decision = preview(workload, deferrable=False, background=True)
+    if decision is None:
         return False
     decision_ep = unwrap_model_endpoint(getattr(decision, "model", None))
     if decision_ep is not None:
         return decision_ep is lead_ep
     decision_node = str(getattr(decision, "node_name", "") or "")
     return bool(lead_name and decision_node == lead_name)
+
+
+def _effective_policy_slots(pool: object, *, role: str | None = None) -> int:
+    models = getattr(pool, "models", None)
+    configs = getattr(pool, "configs", None)
+    if isinstance(models, Mapping) and isinstance(configs, Mapping) and models:
+        local_nodes = {n for n in models if n in configs and is_local_node(configs[n])}
+        if local_nodes:
+            routing = getattr(pool, "routing", None)
+            allowed = set(local_nodes)
+            if role is not None and isinstance(routing, RoleRouting):
+                target = routing.get(role)
+                if target and target in models and target not in local_nodes:
+                    allowed.add(target)
+            is_usable = getattr(pool, "is_node_usable", None)
+            for usable_only in (True, False):
+                seen_eps: set[int] = set()
+                total = 0
+                for node_name in allowed:
+                    cfg = configs.get(node_name)
+                    tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+                    if tier not in ("tier1", "tier2"):
+                        continue
+                    if usable_only and callable(is_usable) and not is_usable(node_name):
+                        continue
+                    ep = unwrap_model_endpoint(models[node_name])
+                    if ep is None or id(ep) in seen_eps:
+                        continue
+                    seen_eps.add(id(ep))
+                    sem = getattr(ep, "semaphore", None)
+                    total += max(0, int(getattr(sem, "limit", 0) or 0))
+                if total > 0:
+                    return total
+    return int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
 
 
 def evaluate_slot_memory_policy(
@@ -134,9 +186,11 @@ def evaluate_slot_memory_policy(
     memory_select: bool = True,
     memory_extraction: bool = False,
 ) -> SlotMemoryPolicy:
-    """Evaluate single-slot and shared-KV local endpoint safeguards from `pool.total_slots()` (0 means unconfigured)."""
-    total = int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
+    """Evaluate single-slot and shared-KV local endpoint safeguards from effective local-first pool slots."""
+    total = _effective_policy_slots(pool, role="memory")
+    compact_total = _effective_policy_slots(pool, role="compact")
     limited = 0 < total <= 1
+    compact_limited = 0 < compact_total <= 1
     shared_kv_recall = (not limited and total > 1) and _aux_shares_unsafe_lead_kv(pool, "memory")
     shared_kv_extract = shared_kv_recall
     shared_kv_protected = shared_kv_recall
@@ -171,61 +225,8 @@ def evaluate_slot_memory_policy(
         resolved_recall=resolved_recall,
         disabled_turn_batch_extraction=disabled_turn_batch,
         shared_kv_protected=shared_kv_protected,
-        disabled_llm_compaction=limited,
+        disabled_llm_compaction=compact_limited,
     )
-
-
-@dataclass(slots=True)
-class DispatchSnapshot:
-    """Atomic per-dispatch view of node endpoints, usability, free slots, and lazy telemetry."""
-
-    models: Mapping[str, ModelClient]
-    lead_name: str
-    lead_ep: Endpoint | None
-    order_map: dict[str, int]
-    endpoints: dict[str, Endpoint | None]
-    usable: dict[str, bool]
-    free_slots: dict[str, int]
-    in_flight: dict[str, int]
-    latencies: dict[str, float | None]
-
-    def speed_map_for(self, candidates: Sequence[str], *, skew_ratio: float = 1.5) -> dict[str, float] | None:
-        """Return `{node: latency_ms}` when every candidate has telemetry and skew >= `skew_ratio`."""
-        if len(candidates) < 2:
-            return None
-        lat_map: dict[str, float] = {}
-        for name in candidates:
-            if name in self.latencies:
-                lat = self.latencies[name]
-            else:
-                model = self.models.get(name)
-                lat = model_latency_ms(model, self.endpoints.get(name)) if model is not None else None
-                self.latencies[name] = lat
-            if lat is None:
-                return None
-            lat_map[name] = lat
-        min_lat = min(lat_map.values())
-        max_lat = max(lat_map.values())
-        waits: list[float] = []
-        for name in candidates:
-            if name in self.in_flight:
-                inf = self.in_flight[name]
-            else:
-                inf = endpoint_in_flight(self.endpoints.get(name))
-                self.in_flight[name] = inf
-            waits.append((inf + 1) * lat_map[name])
-        if max_lat >= skew_ratio * min_lat or max(waits) >= skew_ratio * min(waits):
-            return lat_map
-        return None
-
-    def wait_ms(self, name: str, speed_map: Mapping[str, float]) -> float:
-        """Compute atomic estimated wait time from the snapshotted in-flight count and latency."""
-        if name in self.in_flight:
-            inf = self.in_flight[name]
-        else:
-            inf = endpoint_in_flight(self.endpoints.get(name))
-            self.in_flight[name] = inf
-        return (inf + 1) * speed_map[name]
 
 
 def build_dispatch_snapshot(
@@ -233,8 +234,9 @@ def build_dispatch_snapshot(
     *,
     background: bool,
     candidates: Sequence[str] | None = None,
+    prefix_hashes: Sequence[int] | None = None,
 ) -> DispatchSnapshot:
-    """Snapshot endpoint unwraps, usability, and free slots once per candidate in a single pass."""
+    """Snapshot endpoint unwraps, usability, locality, load, prefix match, and TTFT in a single pass."""
     now = pool.clock()
     models = pool.models
     configs = pool.configs
@@ -242,6 +244,8 @@ def build_dispatch_snapshot(
     lead_name = pool.lead_node_name()
     names = list(candidates) if candidates is not None else list(models)
     order_map = {n: idx for idx, n in enumerate(models)}
+    sched_pool: SchedulerAwarePool | None = pool if isinstance(pool, SchedulerAwarePool) else None
+    hashes = prefix_hashes or ()
 
     endpoints: dict[str, Endpoint | None] = {}
     lead_ep: Endpoint | None = None
@@ -255,6 +259,12 @@ def build_dispatch_snapshot(
 
     usable: dict[str, bool] = {}
     free_slots: dict[str, int] = {}
+    in_flight: dict[str, int] = {}
+    is_local: dict[str, bool] = {}
+    p0_kv_hot: dict[str, bool] = {}
+    queued: dict[str, int] = {}
+    ttft_ms: dict[str, float | None] = {}
+    prefix_match: dict[str, float] = {}
     for name in names:
         model = models[name]
         if name in endpoints:
@@ -263,6 +273,19 @@ def build_dispatch_snapshot(
             ep = unwrap_model_endpoint(model)
             endpoints[name] = ep
         usable[name] = is_usable(name)
+        is_local[name] = is_local_node(configs[name]) if name in configs else False
+        if sched_pool is not None:
+            sched_active, sched_queued = sched_pool.scheduler_load(name)
+            p0_kv_hot[name] = bool(sched_pool.is_node_p0_kv_hot(name))
+        else:
+            sched_active, sched_queued = 0, 0
+            p0_kv_hot[name] = False
+        in_flight[name] = max(endpoint_in_flight(ep), sched_active)
+        queued[name] = sched_queued
+        prefix_match[name] = (
+            ep.prefix_index.match_ratio(hashes) if (ep is not None and hashes) else 0.0
+        )
+        ttft_ms[name] = model_ttft_ms(model, ep)
         if ep is not None:
             free_slots[name] = int(
                 ep.free_slots_for_bg(shared_with_lead=(background and lead_ep is not None and ep is lead_ep), now=now)
@@ -281,8 +304,13 @@ def build_dispatch_snapshot(
         endpoints=endpoints,
         usable=usable,
         free_slots=free_slots,
-        in_flight={},
+        in_flight=in_flight,
         latencies={},
+        is_local=is_local,
+        p0_kv_hot=p0_kv_hot,
+        queued=queued,
+        ttft_ms=ttft_ms,
+        prefix_match=prefix_match,
     )
 
 
@@ -330,44 +358,20 @@ def _make_decision(
     )
 
 
-def _pick_best_aux_node(
-    candidates: Sequence[str],
-    snap: DispatchSnapshot,
-    *,
-    prefer_lead: bool = False,
-) -> str:
-    speed_map = snap.speed_map_for(candidates)
-    if speed_map is not None:
-        return min(
-            candidates,
-            key=lambda n: (
-                0 if (prefer_lead and n == snap.lead_name) else 1,
-                snap.wait_ms(n, speed_map),
-                0 if snap.free_slots[n] > 0 else 1,
-                -snap.free_slots[n],
-                snap.order_map[n],
-            ),
-        )
-    return min(
-        candidates,
-        key=lambda n: (
-            0 if snap.free_slots[n] > 0 else 1,
-            0 if (prefer_lead and n == snap.lead_name) else 1,
-            -snap.free_slots[n],
-            snap.order_map[n],
-        ),
-    )
-
-
 def _usable_tier_nodes(
     pool: DispatchPool,
     snap: DispatchSnapshot,
     tier: str,
     min_context_tokens: int,
+    *,
+    allowed: set[str] | None = None,
 ) -> list[str]:
     return [
         n for n in pool.models
-        if pool.configs[n].tier == tier and snap.usable[n] and fits_context(pool, n, min_context_tokens)
+        if (allowed is None or n in allowed)
+        and pool.configs[n].tier == tier
+        and snap.usable[n]
+        and fits_context(pool, n, min_context_tokens)
     ]
 
 
@@ -380,6 +384,7 @@ def _select_explicit_auxiliary(
     deferrable: bool,
     min_context_tokens: int,
     reserve: bool,
+    allow_cloud: bool = False,
 ) -> tuple[bool, DispatchDecision | None]:
     matched = match_node_name(pool.models, target)
     if matched is not None:
@@ -387,49 +392,33 @@ def _select_explicit_auxiliary(
             if deferrable and snap.free_slots[matched] <= 0:
                 return True, None
             return True, _make_decision(
-                pool,
-                snap,
-                matched,
-                role=role,
-                reserve=reserve,
-                pinned=True,
-                overflowed=False,
-                reason="explicit_node",
-                apply_role_sampling=False,
+                pool, snap, matched, role=role, reserve=reserve, pinned=True,
+                overflowed=False, reason="explicit_node", apply_role_sampling=False,
             )
         return False, None
 
     tier_hint = parse_tier_hint(target)
     if tier_hint is not None:
-        tier_nodes = _usable_tier_nodes(pool, snap, tier_hint, min_context_tokens)
+        local_set = set(local_node_names(list(pool.models), snap))
+        has_local_tier = any(pool.configs[n].tier == tier_hint for n in local_set)
+        if not allow_cloud and has_local_tier:
+            tier_nodes = _usable_tier_nodes(pool, snap, tier_hint, min_context_tokens, allowed=local_set)
+        else:
+            tier_nodes = _usable_tier_nodes(pool, snap, tier_hint, min_context_tokens)
         if not tier_nodes:
             return False, None
         free_matches = [n for n in tier_nodes if snap.free_slots[n] > 0]
         if free_matches:
-            chosen = _pick_best_aux_node(free_matches, snap)
+            chosen = pick_best_aux_node(free_matches, snap)
             return True, _make_decision(
-                pool,
-                snap,
-                chosen,
-                role=role,
-                reserve=reserve,
-                pinned=True,
-                overflowed=False,
-                reason=f"explicit:{tier_hint}",
-                apply_role_sampling=False,
+                pool, snap, chosen, role=role, reserve=reserve, pinned=True,
+                overflowed=False, reason=f"explicit:{tier_hint}", apply_role_sampling=False,
             )
         if not deferrable:
-            chosen = _pick_best_aux_node(tier_nodes, snap)
+            chosen = pick_best_aux_node(tier_nodes, snap)
             return True, _make_decision(
-                pool,
-                snap,
-                chosen,
-                role=role,
-                reserve=reserve,
-                pinned=True,
-                overflowed=False,
-                reason=f"explicit:{tier_hint}:queue",
-                apply_role_sampling=False,
+                pool, snap, chosen, role=role, reserve=reserve, pinned=True,
+                overflowed=False, reason=f"explicit:{tier_hint}:queue", apply_role_sampling=False,
             )
         return True, None
 
@@ -437,15 +426,8 @@ def _select_explicit_auxiliary(
         if deferrable and snap.free_slots[snap.lead_name] <= 0:
             return True, None
         return True, _make_decision(
-            pool,
-            snap,
-            snap.lead_name,
-            role=role,
-            reserve=reserve,
-            pinned=False,
-            overflowed=False,
-            reason="explicit_unknown_lead",
-            apply_role_sampling=False,
+            pool, snap, snap.lead_name, role=role, reserve=reserve, pinned=False,
+            overflowed=False, reason="explicit_unknown_lead", apply_role_sampling=False,
         )
     return False, None
 
@@ -478,59 +460,51 @@ def _select_pinned_auxiliary(
     )
 
 
-def _select_tiered_auxiliary(
+def _select_tiered_queue_fallback(
     pool: DispatchPool,
     snap: DispatchSnapshot,
-    workload: str,
     *,
     role: str,
-    deferrable: bool,
-    min_context_tokens: int,
     reserve: bool,
-) -> DispatchDecision | None:
-    prefer_lead = workload == "summary"
-    usable_t1 = _usable_tier_nodes(pool, snap, "tier1", min_context_tokens)
-    if not deferrable and len(usable_t1) >= 2 and snap.speed_map_for(usable_t1) is not None:
-        chosen = _pick_best_aux_node(usable_t1, snap, prefer_lead=prefer_lead)
-        reason = "tier1_free" if snap.free_slots[chosen] > 0 else "tier1_queue"
-        return _make_decision(
-            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason=reason,
-        )
-    free_t1 = [n for n in usable_t1 if snap.free_slots[n] > 0]
-    if free_t1:
-        chosen = _pick_best_aux_node(free_t1, snap, prefer_lead=prefer_lead)
-        return _make_decision(
-            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_free",
-        )
-
-    usable_t2 = _usable_tier_nodes(pool, snap, "tier2", min_context_tokens)
-    free_t2 = [n for n in usable_t2 if snap.free_slots[n] > 0]
-    if free_t2:
-        chosen = _pick_best_aux_node(free_t2, snap)
-        return _make_decision(
-            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_overflow",
-        )
-
-    if deferrable:
-        return None
-
+    prefer_lead: bool,
+    background: bool,
+    use_prefix: bool,
+    allowed: set[str] | None,
+    local_nodes: list[str],
+    local_only: bool,
+    usable_t1: list[str],
+    usable_t2: list[str],
+) -> DispatchDecision:
     if usable_t1:
-        chosen = _pick_best_aux_node(usable_t1, snap, prefer_lead=prefer_lead)
+        chosen = pick_best_aux_node(
+            usable_t1, snap, prefer_lead=prefer_lead, background=background, use_prefix=use_prefix,
+        )
         return _make_decision(
             pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
         )
     if usable_t2:
+        chosen = pick_best_aux_node(usable_t2, snap, background=background, use_prefix=use_prefix)
         return _make_decision(
-            pool, snap, usable_t2[0], role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_queue",
+            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_queue",
         )
-    usable_t1_any = [n for n in pool.models if pool.configs[n].tier == "tier1" and snap.usable[n]]
+    usable_t1_any = [
+        n for n in pool.models
+        if (allowed is None or n in allowed) and pool.configs[n].tier == "tier1" and snap.usable[n]
+    ]
     if usable_t1_any:
-        chosen = _pick_best_aux_node(usable_t1_any, snap, prefer_lead=prefer_lead)
+        chosen = pick_best_aux_node(
+            usable_t1_any, snap, prefer_lead=prefer_lead, background=background, use_prefix=use_prefix,
+        )
         return _make_decision(
             pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
         )
-    usable_any = [n for n in pool.models if snap.usable[n]]
-    chosen = usable_any[0] if usable_any else snap.lead_name
+    usable_any = [n for n in pool.models if (allowed is None or n in allowed) and snap.usable[n]]
+    if usable_any:
+        chosen = usable_any[0]
+    elif local_only:
+        chosen = snap.lead_name if snap.lead_name in local_nodes else local_nodes[0]
+    else:
+        chosen = snap.lead_name
     return _make_decision(
         pool,
         snap,
@@ -543,6 +517,60 @@ def _select_tiered_auxiliary(
     )
 
 
+def _select_tiered_auxiliary(
+    pool: DispatchPool,
+    snap: DispatchSnapshot,
+    workload: str,
+    *,
+    role: str,
+    deferrable: bool,
+    min_context_tokens: int,
+    reserve: bool,
+    background: bool = True,
+    allow_cloud: bool = False,
+    use_prefix: bool = False,
+) -> DispatchDecision | None:
+    prefer_lead = workload == "summary"
+    local_nodes = local_node_names(list(pool.models), snap)
+    local_only = bool(local_nodes) and not allow_cloud
+    allowed: set[str] | None = set(local_nodes) if local_only else None
+
+    usable_t1 = _usable_tier_nodes(pool, snap, "tier1", min_context_tokens, allowed=allowed)
+    if not deferrable and len(usable_t1) >= 2 and snap.speed_map_for(usable_t1) is not None:
+        chosen = pick_best_aux_node(
+            usable_t1, snap, prefer_lead=prefer_lead, background=background, use_prefix=use_prefix,
+        )
+        reason = "tier1_free" if snap.free_slots[chosen] > 0 else "tier1_queue"
+        return _make_decision(
+            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason=reason,
+        )
+    free_t1 = [n for n in usable_t1 if snap.free_slots[n] > 0]
+    if free_t1:
+        chosen = pick_best_aux_node(
+            free_t1, snap, prefer_lead=prefer_lead, background=background, use_prefix=use_prefix,
+        )
+        return _make_decision(
+            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_free",
+        )
+
+    usable_t2 = _usable_tier_nodes(pool, snap, "tier2", min_context_tokens, allowed=allowed)
+    free_t2 = [n for n in usable_t2 if snap.free_slots[n] > 0]
+    if free_t2:
+        chosen = pick_best_aux_node(free_t2, snap, background=background, use_prefix=use_prefix)
+        return _make_decision(
+            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_overflow",
+        )
+
+    if deferrable:
+        return None
+
+    return _select_tiered_queue_fallback(
+        pool, snap, role=role, reserve=reserve, prefer_lead=prefer_lead, background=background,
+        use_prefix=use_prefix, allowed=allowed, local_nodes=local_nodes, local_only=local_only,
+        usable_t1=usable_t1, usable_t2=usable_t2,
+    )
+
+
 def select_and_reserve_auxiliary(
     pool: DispatchPool,
     workload: str,
@@ -552,10 +580,13 @@ def select_and_reserve_auxiliary(
     min_context_tokens: int = 0,
     background: bool = True,
     reserve: bool = True,
+    prefix_hashes: Sequence[int] | None = None,
+    allow_cloud: bool = False,
 ) -> DispatchDecision | None:
     """Phase 2 (strictly synchronous): select a node from an atomic snapshot and reserve its slot."""
     role = WORKLOAD_ROLES.get(workload, "")
-    snap = build_dispatch_snapshot(pool, background=background)
+    hashes = prefix_hashes or ()
+    snap = build_dispatch_snapshot(pool, background=background, prefix_hashes=hashes)
 
     target = (explicit or "").strip()
     if target:
@@ -567,6 +598,7 @@ def select_and_reserve_auxiliary(
             deferrable=deferrable,
             min_context_tokens=min_context_tokens,
             reserve=reserve,
+            allow_cloud=allow_cloud,
         )
         if handled:
             return decision
@@ -591,6 +623,9 @@ def select_and_reserve_auxiliary(
         deferrable=deferrable,
         min_context_tokens=min_context_tokens,
         reserve=reserve,
+        background=background,
+        allow_cloud=allow_cloud,
+        use_prefix=bool(hashes),
     )
 
 
@@ -650,33 +685,68 @@ def pick_subagent_node(
     *,
     preferred_tiers: Sequence[str],
     background: bool,
+    allow_cloud: bool = False,
+    prefix_hashes: Sequence[int] | None = None,
 ) -> str:
     """Choose the best subagent candidate using an atomic dispatch snapshot."""
     tier_order = tuple(dict.fromkeys(normalize_tier(t) for t in preferred_tiers))
-    snap = build_dispatch_snapshot(pool, background=background, candidates=candidates)
-    speed_map = snap.speed_map_for(candidates)
-    if speed_map is not None:
-        return min(
-            candidates,
-            key=lambda n: (
-                0 if snap.usable[n] else 1,
-                tier_order.index(pool.configs[n].tier) if pool.configs[n].tier in tier_order else len(tier_order),
-                snap.wait_ms(n, speed_map),
-                0 if snap.free_slots[n] > 0 else 1,
-                -snap.free_slots[n],
-                snap.order_map[n],
-            ),
-        )
-    return min(
-        candidates,
-        key=lambda n: (
-            0 if snap.usable[n] else 1,
-            0 if snap.free_slots[n] > 0 else 1,
-            tier_order.index(pool.configs[n].tier) if pool.configs[n].tier in tier_order else len(tier_order),
-            -snap.free_slots[n],
-            snap.order_map[n],
-        ),
+    hashes = prefix_hashes or ()
+    snap = build_dispatch_snapshot(
+        pool,
+        background=background,
+        candidates=candidates,
+        prefix_hashes=hashes,
     )
+    filtered = filter_local_first(candidates, snap, allow_cloud=allow_cloud)
+    usable_cands = [n for n in filtered if snap.usable[n]]
+    active_cands = usable_cands if usable_cands else filtered
+    pool_cands = prefer_cool_for_bg(active_cands, snap, background=background)
+    if len(pool_cands) == 1:
+        return pool_cands[0]
+
+    def _tier_rank(name: str) -> int:
+        tier = pool.configs[name].tier
+        return tier_order.index(tier) if tier in tier_order else len(tier_order)
+
+    return rank_candidates(pool_cands, snap, rank_fn=_tier_rank, use_prefix=bool(hashes))
+
+
+def resolve_subagent_model(
+    pool: DispatchPool,
+    *,
+    explicit: str = "",
+    preferred_tiers: Sequence[str] = ("tier1", "tier2"),
+    background: bool = False,
+    allow_cloud: bool = False,
+    prefix_hashes: Sequence[int] | None = None,
+) -> ModelClient:
+    """Select a subagent model via explicit hint, pinned role, or atomic tier/slot ranking."""
+    target = (explicit or "").strip()
+    if target:
+        matched = match_node_name(pool.models, target)
+        if matched is not None:
+            return pool.models[matched]
+        tier_hint = parse_tier_hint(target)
+        if tier_hint is not None:
+            tier_matches = [n for n in pool.models if pool.configs[n].tier == tier_hint]
+            if tier_matches:
+                chosen = pick_subagent_node(
+                    pool, tier_matches, preferred_tiers=preferred_tiers,
+                    background=background, allow_cloud=allow_cloud, prefix_hashes=prefix_hashes,
+                )
+                return pool.models[chosen]
+        return pool.role_model("lead", pool.lead_node_name())
+    pinned = pool.routing.subagent
+    if pinned and pinned in pool.models and pool.is_node_usable(pinned):
+        return pool.role_model("subagent", pinned)
+    if len(pool.models) == 1:
+        node = pinned if pinned and pinned in pool.models else pool.lead_node_name()
+        return pool.role_model("subagent", node)
+    chosen = pick_subagent_node(
+        pool, list(pool.models), preferred_tiers=preferred_tiers,
+        background=background, allow_cloud=allow_cloud, prefix_hashes=prefix_hashes,
+    )
+    return pool.role_model("subagent", chosen)
 
 
 def _sum_endpoint_slots(pool: DispatchPool, *, usable_only: bool) -> int:

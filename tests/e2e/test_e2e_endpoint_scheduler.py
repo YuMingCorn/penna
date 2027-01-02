@@ -305,6 +305,7 @@ def test_e2e_n1_lead_and_background_serialized_and_soft_yield(tmp_path: Path) ->
         lead: Agent | None = None
         bg: Agent | None = None
         try:
+            pool.scheduler._kv_hot_window_s = 0.0
             sched_events: list[SchedulerEvent] = []
             pool.scheduler.add_listener(sched_events.append)
 
@@ -480,6 +481,7 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
         lead: Agent | None = None
         sub: Agent | None = None
         try:
+            pool.scheduler._kv_hot_window_s = 0.0
             lead = _make_lead(tmp_path, pool)
             sub = lead.spawn_child("sub_t", max_turns=2)
             t_lead = asyncio.create_task(_collect_text("TAG:SLOW_LEAD wait", lead))
@@ -650,6 +652,7 @@ def test_e2e_prefix_affinity_and_aging_over_real_endpoint(tmp_path: Path) -> Non
             now = [10.0]
             pool.scheduler._clock = lambda: now[0]
             pool.scheduler._aging_threshold_s = 15.0
+            pool.scheduler._kv_hot_window_s = 0.0
             key = f"http://127.0.0.1:{srv.port}"
             lead = _make_lead(tmp_path, pool)
 

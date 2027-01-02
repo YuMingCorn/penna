@@ -28,7 +28,7 @@ from penna.model.client import (
     bind_retry_callback,
     unwrap_model_endpoint,
 )
-from penna.model.dialect import AUTO, EngineProbe
+from penna.model.dialect import EngineProbe
 from penna.model.dispatch import (
     SINGLE_SLOT_MEMORY_WARNING,
     WORKLOAD_ROLES,
@@ -38,11 +38,11 @@ from penna.model.dispatch import (
     fits_context,
     match_node_name,
     needs_live_slot_probe,
-    pick_subagent_node,
     pool_has_known_slots,
     pool_slot_summary,
     probe_tier1_live_slots,
     resolve_scheduler_target,
+    resolve_subagent_model,
     select_and_reserve_auxiliary,
     total_pool_slots,
 )
@@ -51,7 +51,10 @@ from penna.model.endpoint import (
     PRIORITY_LEAD,
     PRIORITY_LOW,
     Endpoint,
+    StreamAttemptTracker,
+    begin_endpoint_stream,
     bind_slot_priority,
+    compute_prefix_hashes,
     current_slot_priority,
     endpoint_key,
     wire,
@@ -60,21 +63,19 @@ from penna.model.node_config import (
     VALID_ROLES,
     ModelNodeConfig,
     RoleRouting,
+    build_settings_nodes,
     compute_reload_routing,
     default_node_config,
-    endpoint_cli_or_env,
-    entry_url,
     extend_unique,
     format_node_reload_change,
+    is_local_node,
     node_base_url,
-    node_from_entry,
     normalize_node_config,
-    parse_engine_setting,
-    parse_provider,
     parse_reload_nodes,
     parse_role_sampling,
     provider_default,
     resolve_api_key,
+    single_node_config,
 )
 from penna.model.providers import make_model
 from penna.model.repetition import RepetitionConfig
@@ -147,6 +148,17 @@ class NoModelConfiguredError(RuntimeError):
         super().__init__(message)
 
 
+_MODEL_OUTPUT_EVENTS = (
+    ev.TextDelta,
+    ev.ThinkingDelta,
+    ev.ToolCallStart,
+    ev.ToolCallArgsDelta,
+    ev.ToolCall,
+    ev.Usage,
+    ev.StreamDone,
+)
+
+
 def _priority_for_role(role: str) -> int:
     if role == "lead":
         return PRIORITY_LEAD
@@ -194,19 +206,31 @@ async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) 
 
 
 async def _iter_stream_in_context(
-    stream: AsyncIterator[ev.Event], scoped_cb: RetryCallback | None, *, suppress_connect_budget: bool,
+    stream: AsyncIterator[ev.Event],
+    scoped_cb: RetryCallback | None,
+    *,
+    suppress_connect_budget: bool,
+    tracker: StreamAttemptTracker | None = None,
 ) -> AsyncIterator[ev.Event]:
     """Bind retry callback and connect budget strictly around `__anext__`/`aclose`, never across `yield`."""
-    ait, zero_budget = stream.__aiter__(), suppress_connect_budget
+    ait, zero_budget, completed = stream.__aiter__(), suppress_connect_budget, False
     try:
         while True:
             with bind_retry_callback(scoped_cb), bind_connect_retry_budget(0.0) if zero_budget else nullcontext():
                 try:
                     event = await ait.__anext__()
                 except StopAsyncIteration:
+                    completed = True
                     return
+            if tracker is not None:
+                if isinstance(event, _MODEL_OUTPUT_EVENTS):
+                    tracker.on_output_event()
+                if isinstance(event, ev.Usage):
+                    tracker.on_usage(event.prompt_tokens, event.cached_tokens)
             yield event
     finally:
+        if tracker is not None:
+            tracker.finish(succeeded=completed)
         if callable(aclose := getattr(stream, "aclose", None)):
             with bind_retry_callback(scoped_cb), bind_connect_retry_budget(0.0) if zero_budget else nullcontext():
                 await aclose()
@@ -434,24 +458,11 @@ class ModelPool:
         repetition_config: RepetitionConfig | None = None,
         child_env: ChildEnv | None = None,
     ) -> ModelPool:
-        cfg = ModelNodeConfig(
-            name=name,
-            base_url=str(getattr(model, "base_url", "")),
-            model=str(getattr(model, "name", "")),
-            api_key=str(getattr(model, "api_key", "local")),
-            engine=str(getattr(model, "engine", AUTO)),
-            timeout_s=getattr(model, "timeout_s", None),
-            max_concurrency=getattr(model, "concurrency_setting", None),
-            context_tokens=context_tokens,
-            provider=str(getattr(model, "provider", "") or LOCAL_PROVIDER),
-        )
+        cfg = single_node_config(model, name=name, context_tokens=context_tokens)
         return cls(
-            {name: cfg},
-            RoleRouting(lead=name),
-            instances={name: model},
+            {name: cfg}, RoleRouting(lead=name), instances={name: model},
             repetition_config=repetition_config,
-            global_concurrency=getattr(model, "global_concurrency", None),
-            child_env=child_env,
+            global_concurrency=getattr(model, "global_concurrency", None), child_env=child_env,
         )
 
     @classmethod
@@ -465,36 +476,10 @@ class ModelPool:
         inline_tool_calls: bool = True,
         child_env: ChildEnv | None = None,
     ) -> ModelPool:
-        pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
         notes: list[str] = []
         role_sampling = parse_role_sampling(settings.role_sampling, errors)
-        has_default_entry = "default" in settings.nodes
-        for nname, ncfg in settings.nodes.items():
-            if nname == "default":
-                continue
-            where = f"models.nodes.{nname}"
-            raw_url = entry_url(ncfg)
-            provider = parse_provider(where, ncfg.get("provider"), errors)
-            if not raw_url and provider == LOCAL_PROVIDER:
-                continue
-            pool_nodes[nname] = node_from_entry(
-                nname,
-                ncfg,
-                cfg.temperature,
-                errors,
-                base_url=node_base_url(provider, raw_url),
-                model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
-                api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
-                api_key_env=str(ncfg.get("api_key_env") or "").strip(),
-                engine=parse_engine_setting(where, ncfg, errors),
-                provider=provider,
-            )
-        url_explicit, cloud_explicit = endpoint_cli_or_env(cfg)
-        if has_default_entry or url_explicit or cloud_explicit:
-            cand = default_node if default_node is not None else default_node_config(settings, cfg, errors, notes)
-            if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
-                pool_nodes["default"] = cand
+        pool_nodes = build_settings_nodes(settings, cfg, default_node=default_node, errors=errors, notes=notes)
         routing = RoleRouting.from_mapping(settings.routing)
         window_setting = cfg.context_tokens if getattr(cfg, "context_explicit", False) and cfg.context_tokens > 0 else None
         pool = cls(
@@ -568,6 +553,31 @@ class ModelPool:
         last_probe = getattr(m, "last_probe", None)
         return self.breaker(name).usable() and not (last_probe is not None and not last_probe.healthy)
 
+    def is_node_local(self, name: str) -> bool:
+        """Return True when configured node `name` targets a local/private host."""
+        cfg = self.configs.get(name)
+        return is_local_node(cfg) if cfg is not None else False
+
+    def scheduler_load(self, name: str) -> tuple[int, int]:
+        """Return `(active_count, queue_depth)` from the endpoint scheduler for non-bypass nodes."""
+        m = self.models.get(name)
+        if m is None:
+            return (0, 0)
+        ep_key, _cap, kv_isolated = self.scheduler_target_for(m)
+        if kv_isolated or not ep_key:
+            return (0, 0)
+        return (self.scheduler.active_count(ep_key), self.scheduler.queue_depth(ep_key))
+
+    def is_node_p0_kv_hot(self, name: str) -> bool:
+        """Return True when non-bypass node `name` is actively running or cooling from P0."""
+        m = self.models.get(name)
+        if m is None:
+            return False
+        ep_key, _cap, kv_isolated = self.scheduler_target_for(m)
+        if kv_isolated or not ep_key:
+            return False
+        return self.scheduler.is_p0_kv_hot(ep_key)
+
     def node_context_tokens(self, name: str) -> int:
         """Return known context window tokens for `name`, or 0 when unknown."""
         m = self.models.get(name)
@@ -587,36 +597,21 @@ class ModelPool:
         return unwrap_model_endpoint(lead_model) if lead_model is not None else None
 
     def preview_auxiliary(
-        self,
-        workload: str,
-        *,
-        explicit: str = "",
-        deferrable: bool = False,
-        min_context_tokens: int = 0,
-        background: bool = True,
+        self, workload: str, *, explicit: str = "", deferrable: bool = False, min_context_tokens: int = 0,
+        background: bool = True, allow_cloud: bool = False, prefix_hashes: Sequence[int] | None = None,
     ) -> DispatchDecision | None:
         """Read-only preview of auxiliary dispatch without mutating endpoint reservations."""
         if not self.models:
             return None
         return select_and_reserve_auxiliary(
-            self,
-            workload,
-            explicit=explicit,
-            deferrable=deferrable,
-            min_context_tokens=min_context_tokens,
-            background=background,
-            reserve=False,
+            self, workload, explicit=explicit, deferrable=deferrable, min_context_tokens=min_context_tokens,
+            background=background, reserve=False, allow_cloud=allow_cloud, prefix_hashes=prefix_hashes,
         )
 
     async def dispatch_auxiliary(
-        self,
-        workload: str,
-        *,
-        explicit: str = "",
-        deferrable: bool = False,
-        min_context_tokens: int = 0,
-        background: bool = True,
-        probe_slots: bool = True,
+        self, workload: str, *, explicit: str = "", deferrable: bool = False, min_context_tokens: int = 0,
+        background: bool = True, probe_slots: bool = True, allow_cloud: bool = False,
+        prefix_hashes: Sequence[int] | None = None,
     ) -> DispatchDecision | None:
         """Unified two-phase slot-aware auxiliary dispatcher (ADR 0004)."""
         role = WORKLOAD_ROLES.get(workload, "")
@@ -627,43 +622,21 @@ class ModelPool:
         if probe_slots and needs_live_slot_probe(self, workload, explicit=explicit):
             await probe_tier1_live_slots(self)
         return select_and_reserve_auxiliary(
-            self,
-            workload,
-            explicit=explicit,
-            deferrable=deferrable,
-            min_context_tokens=min_context_tokens,
-            background=background,
-            reserve=True,
+            self, workload, explicit=explicit, deferrable=deferrable, min_context_tokens=min_context_tokens,
+            background=background, reserve=True, allow_cloud=allow_cloud, prefix_hashes=prefix_hashes,
         )
 
     def for_subagent(
-        self,
-        *,
-        explicit: str = "",
-        preferred_tiers: Sequence[str] = ("tier1", "tier2"),
-        background: bool = False,
+        self, *, explicit: str = "", preferred_tiers: Sequence[str] = ("tier1", "tier2"),
+        background: bool = False, allow_cloud: bool = False, prefix_hashes: Sequence[int] | None = None,
     ) -> OpenAIModel | RoleModel | ModelClient:
         """Select a subagent model via explicit hint, pinned role, or atomic tier/slot ranking."""
         if not self.models:
             raise NoModelConfiguredError(role="subagent")
-        target = (explicit or "").strip()
-        if target:
-            matched = match_node_name(self.models, target)
-            if matched is not None:
-                return self.models[matched]
-            tier_hint = parse_tier_hint(target)
-            if tier_hint is not None:
-                tier_matches = [n for n in self.models if self.configs[n].tier == tier_hint]
-                if tier_matches:
-                    chosen = pick_subagent_node(self, tier_matches, preferred_tiers=preferred_tiers, background=background)
-                    return self.models[chosen]
-            return self.for_role("lead")
-        if self.routing.subagent and self.routing.subagent in self.models and self.is_node_usable(self.routing.subagent):
-            return self.for_role("subagent")
-        if len(self.models) == 1:
-            return self.for_role("subagent")
-        chosen = pick_subagent_node(self, list(self.models), preferred_tiers=preferred_tiers, background=background)
-        return self.role_model("subagent", chosen)
+        return resolve_subagent_model(
+            self, explicit=explicit, preferred_tiers=preferred_tiers, background=background,
+            allow_cloud=allow_cloud, prefix_hashes=prefix_hashes,
+        )
 
     def for_tier(self, tier: str) -> OpenAIModel | RoleModel | ModelClient:
         raw = (tier or "").strip()
@@ -678,16 +651,21 @@ class ModelPool:
         return self.for_role("lead")
 
     def _commit_node_model(self, norm: ModelNodeConfig, model: OpenAIModel) -> None:
-        old_m = self.models.get(norm.name)
+        old_cfg, old_m = self.configs.get(norm.name), self.models.get(norm.name)
         for key in [k for k in self._role_views if k[1] == norm.name]:
             del self._role_views[key]
-        self.configs[norm.name] = norm
-        self.models[norm.name] = model
-        if isinstance(old_m, OpenAIModel):
-            if endpoint_key(old_m.base_url) == endpoint_key(model.base_url):
-                old_m.endpoint.replace_member(old_m, model)
-            else:
-                old_m.endpoint.detach(old_m)
+        self.configs[norm.name], self.models[norm.name] = norm, model
+        if not isinstance(old_m, OpenAIModel):
+            return
+        if endpoint_key(old_m.base_url) == endpoint_key(model.base_url):
+            old_m.endpoint.replace_member(old_m, model)
+            if old_cfg is not None and old_cfg.model != norm.model:
+                old_m.endpoint.prefix_index.clear()
+            return
+        old_m.endpoint.detach(old_m)
+        if not old_m.endpoint.members:
+            old_m.endpoint.prefix_index.clear()
+        model.endpoint.prefix_index.clear()
 
     def _detach_removed_node(self, name: str) -> ModelNodeConfig | None:
         cfg = self.configs.pop(name, None)
@@ -880,7 +858,9 @@ class ModelPool:
             self.routing.set(role, node_name)
             return node_name
         m = self.models[node_name]
-        m.name = model_name
+        old_name, m.name = m.name, model_name
+        if old_name != model_name and isinstance(m, OpenAIModel):
+            m.endpoint.prefix_index.clear()
         self.configs[node_name] = replace(self.configs[node_name], model=m.name)
         return node_name
 
@@ -992,39 +972,20 @@ class ModelPool:
         return FailoverModel(self, model, role) if self.node_of(model) is not None else model
 
     def stream_role(
-        self,
-        role: str,
-        messages: list[dict[str, object]],
-        tools: list[dict[str, object]],
-        *,
-        served: dict[str, object] | None = None,
-        notify: Callable[[ev.Notice], None] | None = None,
-        on_retry: RetryCallback | None = None,
-        output_schema: OutputSchema | None = None,
+        self, role: str, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
+        served: dict[str, object] | None = None, notify: Callable[[ev.Notice], None] | None = None,
+        on_retry: RetryCallback | None = None, output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
         model = self.for_role(role)
         return self.stream_with_fallback(
-            model,
-            messages,
-            tools,
-            role=role,
-            served=served,
-            notify=notify,
-            on_retry=on_retry,
-            output_schema=output_schema,
+            model, messages, tools, role=role, served=served, notify=notify,
+            on_retry=on_retry, output_schema=output_schema,
         )
 
     def stream_with_fallback(
-        self,
-        model: ModelClient | None,
-        messages: list[dict[str, object]],
-        tools: list[dict[str, object]],
-        *,
-        role: str,
-        served: dict[str, object] | None = None,
-        notify: Callable[[ev.Notice], None] | None = None,
-        on_retry: RetryCallback | None = None,
-        output_schema: OutputSchema | None = None,
+        self, model: ModelClient | None, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
+        role: str, served: dict[str, object] | None = None, notify: Callable[[ev.Notice], None] | None = None,
+        on_retry: RetryCallback | None = None, output_schema: OutputSchema | None = None,
         sampling: Sampling | None = None,
     ) -> AsyncIterator[ev.Event]:
         if model is None:
@@ -1032,23 +993,14 @@ class ModelPool:
         priority, node = _priority_for_role(role), self.node_of(model)
         if node is None:
             return _stream_with_priority(
-                priority,
-                call_stream(model, messages, tools, output_schema=output_schema, sampling=sampling),
+                priority, call_stream(model, messages, tools, output_schema=output_schema, sampling=sampling),
             )
         overrides = getattr(model, "overrides", None)
         eff = sampling.over(overrides) if sampling is not None and isinstance(overrides, Sampling) else (sampling or overrides)
         return _stream_with_priority(
             priority,
             self._stream_chain(
-                node,
-                eff,
-                messages,
-                tools,
-                served,
-                notify,
-                role,
-                on_retry=on_retry,
-                output_schema=output_schema,
+                node, eff, messages, tools, served, notify, role, on_retry=on_retry, output_schema=output_schema,
             ),
         )
 
@@ -1110,7 +1062,9 @@ class ModelPool:
     async def _sleep_releasing_lease(self, delay: float) -> None:
         active_lease = current_task_lease()
         if active_lease is not None and active_lease.holding_slot:
-            async with active_lease.human_wait(grace_s=0.0, reacquire_priority=active_lease.priority):
+            async with active_lease.human_wait(
+                grace_s=0.0, clear_p0_hot=False, reacquire_priority=active_lease.priority
+            ):
                 await self.sleep(delay)
         else:
             await self.sleep(delay)
@@ -1133,6 +1087,30 @@ class ModelPool:
             raise NoModelConfiguredError(role=role)
         return live[0]
 
+    def _start_attempt_stream(
+        self,
+        model: ModelClient,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        *,
+        prefix_hashes: tuple[int, ...],
+        scoped_cb: RetryCallback | None,
+        has_fallback: bool,
+        overrides: Sampling | None,
+        output_schema: OutputSchema | None,
+    ) -> AsyncIterator[ev.Event]:
+        tracker = begin_endpoint_stream(unwrap_model_endpoint(model), prefix_hashes, clock=self.clock)
+        budget_ctx = bind_connect_retry_budget(0.0) if has_fallback else nullcontext()
+        started = False
+        try:
+            with bind_retry_callback(scoped_cb), budget_ctx:
+                stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
+            started = True
+        finally:
+            if not started and tracker is not None:
+                tracker.finish(succeeded=False)
+        return _iter_stream_in_context(stream, scoped_cb, suppress_connect_budget=has_fallback, tracker=tracker)
+
     async def _stream_chain(
         self,
         primary: str,
@@ -1147,8 +1125,7 @@ class ModelPool:
         output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
         chain, all_open = self._build_stream_chain(primary, role)
-        has_fallback = len(chain) > 1
-        retry_cb = on_retry or self.on_retry
+        has_fallback, retry_cb = len(chain) > 1, on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
             notice = ev.Notice(text=text)
@@ -1157,9 +1134,9 @@ class ModelPool:
             notify(notice)
             return []
 
+        prefix_hashes = compute_prefix_hashes(messages)
         tried: list[str] = []
-        retries = 0
-        node_name = chain[0]
+        retries, node_name = 0, chain[0]
         while True:
             node_name = self._pick_live_node(chain, tried, node_name, role)
             tried.append(node_name)
@@ -1174,10 +1151,11 @@ class ModelPool:
             emitted = False
             scoped_cb = self._scoped_retry_cb(retry_cb, node_name, role)
             try:
-                budget_ctx = bind_connect_retry_budget(0.0) if has_fallback else nullcontext()
-                with bind_retry_callback(scoped_cb), budget_ctx:
-                    stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
-                async for event in _iter_stream_in_context(stream, scoped_cb, suppress_connect_budget=has_fallback):
+                attempt = self._start_attempt_stream(
+                    model, messages, tools, prefix_hashes=prefix_hashes, scoped_cb=scoped_cb,
+                    has_fallback=has_fallback, overrides=overrides, output_schema=output_schema,
+                )
+                async for event in attempt:
                     emitted = True
                     yield event
                 outcome_recorded = True

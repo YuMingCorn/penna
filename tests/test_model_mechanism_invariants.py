@@ -417,7 +417,7 @@ def test_scheduler_is_busy_is_strictly_read_only() -> None:
 
 def test_task_lease_maybe_yield_and_human_wait_priority_contract() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
         order: list[str] = []
 
         # Part A: human_wait() defaults to P0 even for a P2 lease, beating a queued P1 waiter.
@@ -486,7 +486,7 @@ def test_task_lease_maybe_yield_and_human_wait_priority_contract() -> None:
 
 def test_task_lease_maybe_yield_survives_generation_advance() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
         order: list[str] = []
         p0_entered = asyncio.Event()
 
@@ -516,7 +516,7 @@ def test_task_lease_maybe_yield_survives_generation_advance() -> None:
 
 def test_task_lease_cross_generation_yield_and_reacquire_preserve_new_capacity() -> None:
     async def _run() -> None:
-        sched = EndpointScheduler()
+        sched = EndpointScheduler(kv_hot_window_s=0.0)
 
         # Part A: Shrink 4 -> 1 across generation advance. Old-gen lease calling maybe_yield()
         # must NOT overwrite new-gen queue capacity back to 4 or wake waiting tasks into oversell.

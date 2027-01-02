@@ -166,6 +166,8 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("SCHEDULER_HUMAN_GRACE_S", 60.0, 0.0, 3600.0, "concurrency", "Wait grace window before releasing a lead lease on user input or permission prompts (seconds)", True),
     _c("SCHEDULER_AGING_THRESHOLD_S", 30.0, 0.0, 3600.0, "concurrency", "Queue wait threshold before P2/P3 and N=1 fan-out waiters beat prefix affinity (seconds)", True),
     _c("SCHEDULER_IDLE_THRESHOLD_S", 300.0, 0.0, 86_400.0, "concurrency", "Idle duration on shared-KV endpoints before P3 background jobs may run (seconds)", True),
+    _c("SCHEDULER_KV_HOT_WINDOW_S", 20.0, 0.0, 600.0, "concurrency", "單一 Slot 本機端點在 P0 回合結束後保護 KV Cache、暫緩背景 P2 任務的秒數（0 為停用）", True),
+    _c("SCHEDULER_FAIR_EVERY_N_HI", 8, 0, 1000, "concurrency", "連續派送高優先權請求達此次數後插排 1 筆等待中 P2 任務以避免排不到（Starvation）（0 為停用）", True),
     # Memory & recap budgets
     _c("MEMORY_MAX_HEADERS", 200, 1, 10_000, "memory", "掃描記憶目錄時最多讀幾份主題檔的標頭"),
     _c("MEMORY_INDEX_MAX_LINES", 200, 10, 100_000, "memory", "載入 MEMORY.md 索引的行數上限"),

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
-from penna.config.defaults import float_constant
+from penna.config.defaults import float_constant, int_constant
 from penna.model.scheduler_core import (
     Priority,
     SchedulerEvent,
@@ -303,11 +303,15 @@ class EndpointScheduler:
         clock: Callable[[], float] = time.monotonic,
         aging_threshold_s: float | None = None,
         idle_threshold_s: float | None = None,
+        kv_hot_window_s: float | None = None,
+        fair_every_n_hi: int | None = None,
         event_sink: SchedulerEventSink | None = None,
     ) -> None:
         self._clock = clock
         self._aging_threshold_s = aging_threshold_s
         self._idle_threshold_s = idle_threshold_s
+        self._kv_hot_window_s = kv_hot_window_s
+        self._fair_every_n_hi = fair_every_n_hi
         self._event_sink = event_sink
         self._listeners: list[SchedulerEventSink] = []
         self._generation = 0
@@ -337,6 +341,18 @@ class EndpointScheduler:
         if self._idle_threshold_s is not None:
             return max(0.0, float(self._idle_threshold_s))
         return max(0.0, float_constant("SCHEDULER_IDLE_THRESHOLD_S"))
+
+    @property
+    def kv_hot_window_s(self) -> float:
+        if self._kv_hot_window_s is not None:
+            return max(0.0, float(self._kv_hot_window_s))
+        return max(0.0, float_constant("SCHEDULER_KV_HOT_WINDOW_S"))
+
+    @property
+    def fair_every_n_hi(self) -> int:
+        if self._fair_every_n_hi is not None:
+            return max(0, int(self._fair_every_n_hi))
+        return max(0, int_constant("SCHEDULER_FAIR_EVERY_N_HI"))
 
     def add_listener(self, cb: SchedulerEventSink) -> None:
         if cb not in self._listeners:
@@ -394,6 +410,24 @@ class EndpointScheduler:
                 self._queues.pop((gen, key), None)
         return next_gen
 
+    def is_p0_kv_hot(self, endpoint_key: str) -> bool:
+        """Return True when a single-slot endpoint is actively running or cooling from P0."""
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key)) if endpoint_key else None
+        return False if q is None else q.is_p0_kv_hot(self._clock())
+
+    def promote_waiter(self, endpoint_key: str, task_id: str, *, priority: Priority = Priority.P0) -> bool:
+        """Monotonically elevate queued waiter(s) matching `task_id` to prevent priority inversion."""
+        if not endpoint_key or not task_id:
+            return False
+        cur_q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
+        if cur_q is not None and cur_q.promote_waiter(task_id, priority=priority):
+            return True
+        matched = False
+        for q in tuple(self._queues.values()):
+            if q.key == endpoint_key and q is not cur_q and q.promote_waiter(task_id, priority=priority):
+                matched = True
+        return matched
+
     def active_count(self, endpoint_key: str) -> int:
         q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         return 0 if q is None else q.active_total
@@ -448,7 +482,8 @@ class EndpointScheduler:
         if q is None:
             return True
         eff_idle = self.idle_threshold_s if idle_threshold_s is None else max(0.0, float(idle_threshold_s))
-        return q.can_accept_non_lead() and q.is_idle_eligible(
+        return q.can_acquire_waiter(
+            Priority.P3,
             now=self._clock(),
             session_boundary=session_boundary,
             idle_threshold_s=eff_idle,

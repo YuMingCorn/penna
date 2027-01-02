@@ -102,7 +102,9 @@ async def _run_ordering_trace(
     release_advance: float = 0.0,
 ) -> dict[str, object]:
     clock = _SeededClock(start=100.0)
-    sched = EndpointScheduler(clock=clock, aging_threshold_s=aging_s, idle_threshold_s=300.0)
+    sched = EndpointScheduler(
+        clock=clock, aging_threshold_s=aging_s, idle_threshold_s=300.0, kv_hot_window_s=0.0
+    )
     events: list[SchedulerEvent] = []
     sched.add_listener(events.append)
     key = "http://127.0.0.1:8080"
@@ -158,7 +160,7 @@ async def _run_ordering_trace(
 
 async def _run_cancel_and_soft_yield_trace() -> dict[str, object]:
     clock = _SeededClock(start=200.0)
-    sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0)
+    sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0, kv_hot_window_s=0.0)
     events: list[SchedulerEvent] = []
     sched.add_listener(events.append)
     key = "http://127.0.0.1:8080"
@@ -234,7 +236,7 @@ async def _run_cancel_and_soft_yield_trace() -> dict[str, object]:
 
 async def _run_reacquire_and_switch_trace() -> dict[str, object]:
     clock = _SeededClock(start=300.0)
-    sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0)
+    sched = EndpointScheduler(clock=clock, aging_threshold_s=10.0, kv_hot_window_s=0.0)
     events: list[SchedulerEvent] = []
     sched.add_listener(events.append)
     key_a = "http://127.0.0.1:8081"
