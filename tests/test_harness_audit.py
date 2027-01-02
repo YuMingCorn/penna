@@ -513,6 +513,10 @@ def test_h11_enforces_fork_only_guard_in_llm_summarizer(tmp_path: Path) -> None:
     target = tmp_path / "src" / "penna" / "runtime" / "core" / "compaction.py"
     target.parent.mkdir(parents=True)
     target.write_text(compact_src, encoding="utf-8")
+    pool_src = (REPO_ROOT / "src" / "penna" / "model" / "pool.py").read_text(encoding="utf-8")
+    pool_target = tmp_path / "src" / "penna" / "model" / "pool.py"
+    pool_target.parent.mkdir(parents=True)
+    pool_target.write_text(pool_src, encoding="utf-8")
 
     res_ok = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
     assert res_ok.ok, res_ok.findings
@@ -523,6 +527,79 @@ def test_h11_enforces_fork_only_guard_in_llm_summarizer(tmp_path: Path) -> None:
     res_bad = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
     assert not res_bad.ok
     assert any("fork_only=True" in f.message for f in res_bad.findings)
+
+
+def _setup_h11_fixture(tmp_path: Path) -> tuple[Path, str]:
+    gate = tmp_path / "benchmarks" / "manifests" / "harness_gate_v1.json"
+    gate.parent.mkdir(parents=True)
+    gate.write_text(
+        '{"thresholds": {"min_steady_state_kv_hit_pct": 90.0, '
+        '"min_steady_state_prefix_retention_pct": 95.0, "max_unexpected_cache_busts": 0}}',
+        encoding="utf-8",
+    )
+    compact_src = (REPO_ROOT / "src" / "penna" / "runtime" / "core" / "compaction.py").read_text(encoding="utf-8")
+    compact_target = tmp_path / "src" / "penna" / "runtime" / "core" / "compaction.py"
+    compact_target.parent.mkdir(parents=True)
+    compact_target.write_text(compact_src, encoding="utf-8")
+    pool_src = (REPO_ROOT / "src" / "penna" / "model" / "pool.py").read_text(encoding="utf-8")
+    pool_target = tmp_path / "src" / "penna" / "model" / "pool.py"
+    pool_target.parent.mkdir(parents=True)
+    pool_target.write_text(pool_src, encoding="utf-8")
+    return pool_target, pool_src
+
+
+def test_h11_enforces_sleep_releasing_lease_clear_p0_hot_false(tmp_path: Path) -> None:
+    pool_target, pool_src = _setup_h11_fixture(tmp_path)
+    assert harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path).ok
+
+    mutated = pool_src.replace("clear_p0_hot=False", "clear_p0_hot=True", 1)
+    assert mutated != pool_src
+    pool_target.write_text(mutated, encoding="utf-8")
+    res_bad = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert not res_bad.ok
+    assert any("clear_p0_hot=False" in f.message for f in res_bad.findings)
+
+    mutated_omitted = pool_src.replace(", clear_p0_hot=False", "", 1)
+    assert mutated_omitted != pool_src
+    pool_target.write_text(mutated_omitted, encoding="utf-8")
+    res_omitted = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert not res_omitted.ok
+    assert any("clear_p0_hot=False" in f.message for f in res_omitted.findings)
+
+
+def test_h11_enforces_stream_aiter_in_try_and_aclosing_in_stream_chain(tmp_path: Path) -> None:
+    pool_target, pool_src = _setup_h11_fixture(tmp_path)
+    assert harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path).ok
+
+    mutated_aiter = pool_src.replace(
+        "    zero_budget, completed = suppress_connect_budget, False\n"
+        "    try:\n"
+        "        ait = stream.__aiter__()\n",
+        "    ait, zero_budget, completed = stream.__aiter__(), suppress_connect_budget, False\n"
+        "    try:\n",
+        1,
+    )
+    assert mutated_aiter != pool_src
+    pool_target.write_text(mutated_aiter, encoding="utf-8")
+    res_aiter = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert not res_aiter.ok
+    assert any("__aiter__()" in f.message and "try block" in f.message for f in res_aiter.findings)
+
+    mutated_aclosing = pool_src.replace(
+        "                async with aclosing(attempt):\n"
+        "                    async for event in attempt:\n"
+        "                        emitted = True\n"
+        "                        yield event\n",
+        "                async for event in attempt:\n"
+        "                    emitted = True\n"
+        "                    yield event\n",
+        1,
+    )
+    assert mutated_aclosing != pool_src
+    pool_target.write_text(mutated_aclosing, encoding="utf-8")
+    res_aclosing = harness_audit.check_h11_kv_and_single_slot_invariants(tmp_path)
+    assert not res_aclosing.ok
+    assert any("aclosing" in f.message for f in res_aclosing.findings)
 
 
 def test_h1_catches_deferred_wal_first_write(monkeypatch: pytest.MonkeyPatch) -> None:

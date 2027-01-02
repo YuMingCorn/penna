@@ -17,6 +17,7 @@ from penna.model.scheduler_core import (
     SchedulerEvent,
     SchedulerEventKind,
     SchedulerEventSink,
+    can_acquire_immediately,
     p2_p3_selection_key,
     scheduler_endpoint_key,
 )
@@ -420,9 +421,7 @@ class EndpointScheduler:
         if not endpoint_key or not task_id:
             return False
         cur_q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
-        if cur_q is not None and cur_q.promote_waiter(task_id, priority=priority):
-            return True
-        matched = False
+        matched = cur_q is not None and cur_q.promote_waiter(task_id, priority=priority)
         for q in tuple(self._queues.values()):
             if q.key == endpoint_key and q is not cur_q and q.promote_waiter(task_id, priority=priority):
                 matched = True
@@ -482,8 +481,11 @@ class EndpointScheduler:
         if q is None:
             return True
         eff_idle = self.idle_threshold_s if idle_threshold_s is None else max(0.0, float(idle_threshold_s))
-        return q.can_acquire_waiter(
+        pending = [w for w in q.waiters if not w.future.done()]
+        return can_acquire_immediately(
             Priority.P3,
+            q._capacity_state(),
+            pending,
             now=self._clock(),
             session_boundary=session_boundary,
             idle_threshold_s=eff_idle,

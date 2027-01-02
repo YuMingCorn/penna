@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -170,8 +170,8 @@ def _priority_for_role(role: str) -> int:
 
 
 async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) -> AsyncIterator[ev.Event]:
-    ait = stream.__aiter__()
     try:
+        ait = stream.__aiter__()
         if current_slot_priority() == priority:
             async for event in ait:
                 yield event
@@ -211,10 +211,11 @@ async def _iter_stream_in_context(
     *,
     suppress_connect_budget: bool,
     tracker: StreamAttemptTracker | None = None,
-) -> AsyncIterator[ev.Event]:
+) -> AsyncGenerator[ev.Event, None]:
     """Bind retry callback and connect budget strictly around `__anext__`/`aclose`, never across `yield`."""
-    ait, zero_budget, completed = stream.__aiter__(), suppress_connect_budget, False
+    zero_budget, completed = suppress_connect_budget, False
     try:
+        ait = stream.__aiter__()
         while True:
             with bind_retry_callback(scoped_cb), bind_connect_retry_budget(0.0) if zero_budget else nullcontext():
                 try:
@@ -1098,7 +1099,7 @@ class ModelPool:
         has_fallback: bool,
         overrides: Sampling | None,
         output_schema: OutputSchema | None,
-    ) -> AsyncIterator[ev.Event]:
+    ) -> AsyncGenerator[ev.Event, None]:
         tracker = begin_endpoint_stream(unwrap_model_endpoint(model), prefix_hashes, clock=self.clock)
         budget_ctx = bind_connect_retry_budget(0.0) if has_fallback else nullcontext()
         started = False
@@ -1155,9 +1156,10 @@ class ModelPool:
                     model, messages, tools, prefix_hashes=prefix_hashes, scoped_cb=scoped_cb,
                     has_fallback=has_fallback, overrides=overrides, output_schema=output_schema,
                 )
-                async for event in attempt:
-                    emitted = True
-                    yield event
+                async with aclosing(attempt):
+                    async for event in attempt:
+                        emitted = True
+                        yield event
                 outcome_recorded = True
                 if br.success(ticket):
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
