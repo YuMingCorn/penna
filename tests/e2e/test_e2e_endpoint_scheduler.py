@@ -16,6 +16,7 @@ from penna.model.pool import ModelPool
 from penna.model.scheduler import (
     Priority,
     SchedulerEvent,
+    bind_scheduler_event_sink,
     bind_tool_timeout,
     current_task_lease,
 )
@@ -484,15 +485,22 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
             t_lead = asyncio.create_task(_collect_text("TAG:SLOW_LEAD wait", lead))
             await lead_entered.wait()
 
+            sub_enqueued = asyncio.Event()
+
+            def _on_event(event: SchedulerEvent) -> None:
+                if event.kind == "queue_enqueued" and event.task_id == "sub_t":
+                    sub_enqueued.set()
+
             async def _release_soon() -> None:
-                await asyncio.sleep(0.75)
+                await sub_enqueued.wait()
+                await asyncio.sleep(2.2)
                 release_lead.set()
 
             rt = asyncio.create_task(_release_soon())
             waited: list[float] = []
 
-            async with asyncio.timeout(0.50) as to_ctx:
-                with bind_tool_timeout(to_ctx):
+            async with asyncio.timeout(2.0) as to_ctx:
+                with bind_tool_timeout(to_ctx), bind_scheduler_event_sink(_on_event):
                     async with pool.scheduler.acquire(
                         f"http://127.0.0.1:{srv.port}",
                         capacity=1,
@@ -504,7 +512,7 @@ def test_e2e_queue_wait_excluded_from_subagent_timeout(tmp_path: Path) -> None:
 
             await asyncio.gather(t_lead, rt)
             assert out == "sub-ok"
-            assert waited and waited[0] > 0.0
+            assert waited and waited[0] >= 2000.0
         finally:
             if sub is not None:
                 sub.scope.session.close()
