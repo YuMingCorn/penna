@@ -5,4 +5,4 @@ h5py>=3.10
 sympy>=1.12
 matplotlib>=3.8
 pandas>=2.1
-syllapy>=0.7
+syllapy>=0.8.0
