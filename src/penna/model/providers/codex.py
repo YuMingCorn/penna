@@ -88,6 +88,12 @@ class CodexModel(ProviderModel):
     def effort_levels(self) -> tuple[str, ...]:
         return CODEX_EFFORT_LEVELS
 
+    @classmethod
+    def capabilities_for(cls, model_name: str) -> tuple[frozenset[str], tuple[str, ...]]:
+        """Return `(supported_decoding_params, effort_levels)` for a Codex model name."""
+        del model_name
+        return frozenset({"max_tokens", "top_p", "effort"}), CODEX_EFFORT_LEVELS
+
     def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         text_cfg = body.setdefault("text", {})
         if isinstance(text_cfg, dict):

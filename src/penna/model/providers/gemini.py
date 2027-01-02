@@ -235,6 +235,22 @@ class GeminiModel(ProviderModel):
             return ()
         return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
 
+    @classmethod
+    def capabilities_for(cls, model_name: str) -> tuple[frozenset[str], tuple[str, ...]]:
+        """Return `(supported_decoding_params, effort_levels)` for a Gemini model name."""
+        params = {"max_tokens", "seed", "presence_penalty"}
+        if not _ignores_sampling(model_name):
+            params.update(("temperature", "top_p", "top_k"))
+        if _supports_thinking(model_name):
+            levels = (
+                GEMINI3_EFFORT_LEVELS
+                if _uses_thinking_level(model_name)
+                else tuple(GEMINI25_EFFORT_BUDGETS)
+            )
+            params.add("effort")
+            return frozenset(params), levels
+        return frozenset(params), ()
+
     def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         gen_cfg = body.setdefault("generationConfig", {})
         if isinstance(gen_cfg, dict):

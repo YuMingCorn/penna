@@ -20,6 +20,7 @@ import httpx
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import FALLBACK_MODEL, mask_url_password
+from penna.model import json_repair as model_json_repair
 from penna.model.dialect import (
     AUTO,
     DIALECTS,
@@ -41,6 +42,7 @@ from penna.model.dialect import (
     slots_from_sglang,
 )
 from penna.model.endpoint import Endpoint, ResizableSemaphore
+from penna.model.json_repair import extract_inline_tool_calls
 from penna.model.repetition import RepetitionConfig, RepetitionDetector
 from penna.model.sampling import Sampling
 from penna.model.structured import (
@@ -409,8 +411,6 @@ async def _sse_chunks(
         if isinstance(lines, AsyncGenerator):
             await lines.aclose()
 
-
-from penna.model.json_repair import extract_inline_tool_calls
 
 TOOL_IMAGES_NOTE = "Images returned by the tool call(s) above:"
 
@@ -1392,4 +1392,5 @@ def _guard_event(detector: RepetitionDetector, event: Event) -> RepetitionAlert 
 
 
 guard_event = _guard_event
+repair_tool_json = model_json_repair.repair_tool_json
 sse_chunks = _sse_chunks

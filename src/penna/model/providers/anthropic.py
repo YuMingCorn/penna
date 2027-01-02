@@ -610,6 +610,18 @@ class AnthropicModel(ProviderModel):
     def effort_levels(self) -> tuple[str, ...]:
         return ANTHROPIC_EFFORT_LEVELS if _has_prefix(_model_key(self.name), _EFFORT_PREFIXES) else ()
 
+    @classmethod
+    def capabilities_for(cls, model_name: str) -> tuple[frozenset[str], tuple[str, ...]]:
+        """Return `(supported_decoding_params, effort_levels)` for an Anthropic model name."""
+        key = _model_key(model_name)
+        params = {"max_tokens"}
+        if _has_prefix(key, _SAMPLING_PREFIXES):
+            params.update(("temperature", "top_p", "top_k"))
+        if _has_prefix(key, _EFFORT_PREFIXES):
+            params.add("effort")
+            return frozenset(params), ANTHROPIC_EFFORT_LEVELS
+        return frozenset(params), ()
+
     def supports_structured_outputs(self) -> bool:
         return False
 

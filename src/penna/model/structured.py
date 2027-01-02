@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from penna.model.json_repair import extract_json_value
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.json_text import loads_untrusted
 
@@ -33,8 +34,6 @@ STRUCTURED_OUTPUT_REJECTED_KEYS: frozenset[str] = frozenset({
     "structured_outputs",
 })
 
-_FENCE_RX = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.S | re.I)
-_TRAILING_COMMA_RX = re.compile(r",\s*([}\]])")
 _SAFE_NAME_RX = re.compile(r"[^A-Za-z0-9_-]+")
 _SCHEMA_REJECT_PHRASE_RX = re.compile(
     r"deprecat|unsupported|not support|unknown|unrecogni[sz]ed|not allowed|not permitted|"
@@ -192,34 +191,7 @@ def call_stream(
 
 def extract_structured_json(text: str) -> object:
     """Extract a JSON object or array from raw model text (handles fences, prose wrappers, trailing commas)."""
-    raw = (text or "").strip()
-    if not raw:
-        raise ValueError("empty model reply; expected JSON")
-    candidates: list[str] = [raw]
-    for match in _FENCE_RX.finditer(raw):
-        body = match.group(1).strip()
-        if body:
-            candidates.append(body)
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        start, end = raw.find(open_ch), raw.rfind(close_ch)
-        if start != -1 and end > start:
-            candidates.append(raw[start:end + 1])
-    for cand in list(candidates):
-        cleaned = _TRAILING_COMMA_RX.sub(r"\1", cand)
-        if cleaned != cand:
-            candidates.append(cleaned)
-    last_err: Exception | None = None
-    for cand in candidates:
-        try:
-            parsed = loads_untrusted(cand)
-            if isinstance(parsed, str):
-                nested = loads_untrusted(parsed)
-                if isinstance(nested, (dict, list)):
-                    return nested
-            return parsed
-        except ValueError as exc:
-            last_err = exc
-    raise last_err or ValueError("no valid JSON found in model reply")
+    return extract_json_value(text)
 
 
 def _matches_type(value: object, expected: str) -> bool:
