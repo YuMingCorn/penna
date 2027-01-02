@@ -329,7 +329,7 @@ jobs:
 
       - name: Create the GitHub release (with CHANGELOG notes)
         if: needs.dist.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release/*
           body_path: release_notes.md
@@ -337,7 +337,7 @@ jobs:
 
       - name: Create the GitHub release (generated notes fallback)
         if: steps.tag_meta.outputs.prerelease == 'true' && needs.dist.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release/*
           prerelease: ${{ steps.tag_meta.outputs.prerelease }}
