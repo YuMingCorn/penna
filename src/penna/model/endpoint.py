@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import inspect
 import math
 import time
 from collections.abc import (
@@ -13,12 +12,10 @@ from collections.abc import (
     Callable,
     Iterable,
     Iterator,
-    Mapping,
-    Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
@@ -119,9 +116,31 @@ class ResizableSemaphore:
         self.release()
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"})
+_DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
 def endpoint_key(base_url: str) -> str:
-    parts = urlsplit((base_url or "").strip())
-    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    raw = (base_url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return f"{scheme}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    norm_host = (
+        "127.0.0.1"
+        if host in _LOOPBACK_HOSTS
+        else (f"[{host}]" if ":" in host and not host.startswith("[") else host)
+    )
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    default_port = _DEFAULT_PORTS.get(scheme)
+    netloc = norm_host if (port is None or port == default_port) else f"{norm_host}:{port}"
+    return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
 
 
 @dataclass
@@ -132,34 +151,26 @@ class SlotsProbeCache:
     unsupported: bool = False
     cooldown_until: float = 0.0
     in_flight: asyncio.Task[int | None] | None = None
-    reserved_since_snapshot: int = 0
     generation: int = 0
+    next_reservation_id: int = 0
+    snapshot_reservation_watermark: int = 0
+    live_reservations: set[int] = field(default_factory=set)
+
+    @property
+    def reserved_since_snapshot(self) -> int:
+        return sum(1 for rid in self.live_reservations if rid > self.snapshot_reservation_watermark)
 
 
-def _invoke_probe(probe_fn: Callable[..., Awaitable[tuple[int | None, bool]]],
-                  timeout_s: float) -> Awaitable[tuple[int | None, bool]]:
-    try:
-        sig = inspect.signature(probe_fn)
-    except (TypeError, ValueError):
-        return probe_fn()
-    required_pos = [
-        p for p in sig.parameters.values()
-        if p.default is inspect.Parameter.empty
-        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if required_pos:
-        return probe_fn(timeout_s)
-    if "timeout_s" in sig.parameters:
-        return probe_fn(timeout_s=timeout_s)
-    return probe_fn()
+class LiveSlotsProbe(Protocol):
+    def __call__(self, *, timeout_s: float = ...) -> Awaitable[tuple[int | None, bool]]: ...
 
 
 class SlotReservation:
     """Synchronous pre-reservation handle preventing concurrent oversell before semaphore acquisition."""
 
-    def __init__(self, endpoint: Endpoint, snapshot_generation: int) -> None:
+    def __init__(self, endpoint: Endpoint, reservation_id: int) -> None:
         self._endpoint = endpoint
-        self._snapshot_generation = snapshot_generation
+        self._reservation_id = reservation_id
         self._state: Literal["reserved", "held", "released"] = "reserved"
 
     @property
@@ -175,7 +186,7 @@ class SlotReservation:
         if self._state != "reserved":
             return
         self._state = "released"
-        self._endpoint._release_reserved(self._snapshot_generation, release_snapshot=True)
+        self._endpoint._release_reserved(self._reservation_id, release_snapshot=True)
 
     @asynccontextmanager
     async def hold(self, *, shared_with_lead: bool = False, background: bool = False) -> AsyncIterator[None]:
@@ -185,7 +196,7 @@ class SlotReservation:
         if self._state == "released":
             raise RuntimeError("SlotReservation.hold() cannot be re-entered after release")
         was_reserved = self._state == "reserved"
-        gen = self._snapshot_generation
+        rid = self._reservation_id
         cur_prio = current_slot_priority()
         prio = max(cur_prio, PRIORITY_BACKGROUND) if background else cur_prio
         completed = False
@@ -196,24 +207,24 @@ class SlotReservation:
                         async with self._endpoint.subagent_semaphore:
                             if was_reserved and self._state == "reserved":
                                 self._state = "held"
-                                self._endpoint._release_reserved(gen, release_snapshot=False)
+                                self._endpoint._release_reserved(rid, release_snapshot=False)
                             try:
                                 yield
                             finally:
                                 if self._state == "held":
                                     self._state = "released"
-                                    self._endpoint._release_snapshot_reservation(gen)
+                                    self._endpoint._release_snapshot_reservation(rid)
                 else:
                     async with self._endpoint.subagent_semaphore:
                         if was_reserved and self._state == "reserved":
                             self._state = "held"
-                            self._endpoint._release_reserved(gen, release_snapshot=False)
+                            self._endpoint._release_reserved(rid, release_snapshot=False)
                         try:
                             yield
                         finally:
                             if self._state == "held":
                                 self._state = "released"
-                                self._endpoint._release_snapshot_reservation(gen)
+                                self._endpoint._release_snapshot_reservation(rid)
             completed = True
         finally:
             if not completed and self._state == "reserved":
@@ -324,17 +335,18 @@ class Endpoint:
     def reserve(self) -> SlotReservation:
         """Synchronously pre-reserve one slot (must run with zero awaits after capacity check)."""
         self._reserved += 1
-        self.slots_cache.reserved_since_snapshot += 1
-        return SlotReservation(self, self.slots_cache.generation)
+        self.slots_cache.next_reservation_id += 1
+        rid = self.slots_cache.next_reservation_id
+        self.slots_cache.live_reservations.add(rid)
+        return SlotReservation(self, rid)
 
-    def _release_reserved(self, snapshot_generation: int, *, release_snapshot: bool) -> None:
+    def _release_reserved(self, reservation_id: int, *, release_snapshot: bool) -> None:
         self._reserved = max(0, self._reserved - 1)
         if release_snapshot:
-            self._release_snapshot_reservation(snapshot_generation)
+            self._release_snapshot_reservation(reservation_id)
 
-    def _release_snapshot_reservation(self, snapshot_generation: int) -> None:
-        if self.slots_cache.generation == snapshot_generation:
-            self.slots_cache.reserved_since_snapshot = max(0, self.slots_cache.reserved_since_snapshot - 1)
+    def _release_snapshot_reservation(self, reservation_id: int) -> None:
+        self.slots_cache.live_reservations.discard(reservation_id)
 
     def clear_slots_cache(self) -> None:
         """Reset live /slots cache, negative cache, and cooldown (on explicit probe or node edit)."""
@@ -370,7 +382,7 @@ class Endpoint:
 
     async def refresh_live_slots(
         self,
-        probe_fn: Callable[..., Awaitable[tuple[int | None, bool]]],
+        probe_fn: LiveSlotsProbe,
         *,
         ttl_s: float = 2.0,
         timeout_s: float = 0.3,
@@ -389,10 +401,11 @@ class Endpoint:
         if cache.in_flight is not None and not cache.in_flight.done():
             return await asyncio.shield(cache.in_flight)
 
+        probe_watermark = cache.next_reservation_id
+
         async def _run() -> int | None:
             try:
-                coro = _invoke_probe(probe_fn, timeout_s)
-                free_count, unsupported = await asyncio.wait_for(coro, timeout=timeout_s)
+                free_count, unsupported = await asyncio.wait_for(probe_fn(timeout_s=timeout_s), timeout=timeout_s)
             except asyncio.CancelledError:
                 raise
             except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - slot probe errors trigger cooldown fallback
@@ -413,7 +426,7 @@ class Endpoint:
             cache.server_free = max(0, int(free_count))
             cache.fetched_at = clock()
             cache.cooldown_until = 0.0
-            cache.reserved_since_snapshot = 0
+            cache.snapshot_reservation_watermark = probe_watermark
             cache.generation += 1
             return cache.server_free
 
@@ -519,33 +532,3 @@ def endpoint_in_flight(endpoint: Endpoint | None) -> int:
     if endpoint is None:
         return 0
     return max(endpoint.semaphore.active, endpoint.subagent_semaphore.active) + endpoint.reserved
-
-
-def estimated_wait_ms(endpoint: Endpoint | None, latency_ms: float) -> float:
-    """Estimate request wait time (in ms) from in-flight count and per-request latency."""
-    return (endpoint_in_flight(endpoint) + 1) * latency_ms
-
-
-def build_speed_map(
-    candidates: Sequence[str],
-    models: Mapping[str, object],
-    endpoint_fn: Callable[[object], Endpoint | None],
-    *,
-    skew_ratio: float = 1.5,
-) -> dict[str, float] | None:
-    """Return `{node: latency_ms}` when all candidates have telemetry and latency/wait skew >= skew_ratio."""
-    if len(candidates) < 2:
-        return None
-    lat_map: dict[str, float] = {}
-    for name in candidates:
-        model = models.get(name)
-        lat = model_latency_ms(model, endpoint_fn(model) if model is not None else None)
-        if lat is None:
-            return None
-        lat_map[name] = lat
-    min_lat = min(lat_map.values())
-    max_lat = max(lat_map.values())
-    waits = [estimated_wait_ms(endpoint_fn(models.get(n)), lat_map[n]) for n in candidates]
-    if max_lat >= skew_ratio * min_lat or max(waits) >= skew_ratio * min(waits):
-        return lat_map
-    return None

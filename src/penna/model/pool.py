@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -23,11 +24,11 @@ from penna.model.client import (
     OpenAIModel,
     RetryCallback,
     RetryStatus,
+    bind_connect_retry_budget,
     bind_retry_callback,
-    unwrap_model,
     unwrap_model_endpoint,
 )
-from penna.model.dialect import AUTO, EngineProbe, dialect_kv_isolated
+from penna.model.dialect import AUTO, EngineProbe
 from penna.model.dispatch import (
     SINGLE_SLOT_MEMORY_WARNING,
     WORKLOAD_ROLES,
@@ -41,6 +42,7 @@ from penna.model.dispatch import (
     pool_has_known_slots,
     pool_slot_summary,
     probe_tier1_live_slots,
+    resolve_scheduler_target,
     select_and_reserve_auxiliary,
     total_pool_slots,
 )
@@ -62,12 +64,15 @@ from penna.model.node_config import (
     default_node_config,
     endpoint_cli_or_env,
     entry_url,
+    extend_unique,
+    format_node_reload_change,
     node_base_url,
     node_from_entry,
     normalize_node_config,
     parse_engine_setting,
     parse_provider,
     parse_reload_nodes,
+    parse_role_sampling,
     provider_default,
     resolve_api_key,
 )
@@ -84,7 +89,6 @@ from penna.model.sampling import (
 from penna.model.scheduler import (
     EndpointScheduler,
     current_task_lease,
-    scheduler_endpoint_key,
 )
 from penna.model.structured import OutputSchema, call_stream
 from penna.model.tiers import normalize_tier, parse_tier_hint
@@ -445,15 +449,7 @@ class ModelPool:
         pool_nodes: dict[str, ModelNodeConfig] = {}
         errors: list[str] = []
         notes: list[str] = []
-        role_sampling: dict[str, Sampling] = {}
-        for role, raw in settings.role_sampling.items():
-            if role not in VALID_ROLES:
-                errors.append(f"models.sampling：未知角色 {role}；可用 {', '.join(VALID_ROLES)}")
-                continue
-            try:
-                role_sampling[role] = Sampling.from_mapping(raw)
-            except ValueError as e:
-                errors.append(f"models.sampling.{role}：{e}")
+        role_sampling = parse_role_sampling(settings.role_sampling, errors)
         has_default_entry = "default" in settings.nodes
         for nname, ncfg in settings.nodes.items():
             if nname == "default":
@@ -688,52 +684,15 @@ class ModelPool:
 
     def scheduler_target_for(self, model: object) -> tuple[str, int, bool]:
         """Return `(endpoint_key, capacity, kv_isolated)` for the endpoint scheduler."""
-        if model is None:
-            return "", 1, True
-        ep = unwrap_model_endpoint(model)
-        kv_isolated = dialect_kv_isolated(model, ep)
-        raw_model = unwrap_model(model)
-        if ep is None:
-            base_url = getattr(raw_model, "base_url", "")
-            key = scheduler_endpoint_key(base_url) if isinstance(base_url, str) and base_url else ""
-            raw_conc = getattr(raw_model, "concurrency_setting", None)
-            cap = max(1, int(raw_conc)) if isinstance(raw_conc, int) and raw_conc > 0 else 1
-            return key, cap, kv_isolated
-        key = ""
-        if ep.members:
-            member_url = getattr(ep.members[0], "base_url", "")
-            if isinstance(member_url, str) and member_url:
-                key = scheduler_endpoint_key(member_url)
-        if not key:
-            raw_url = getattr(raw_model, "base_url", "")
-            if isinstance(raw_url, str) and raw_url:
-                key = scheduler_endpoint_key(raw_url)
-        if not key:
-            key = f"endpoint:{id(ep)}"
-        if ep.has_known_slots:
-            cap = max(1, int(ep.semaphore.limit))
-        elif ep.reported_slots:
-            cap = max(1, int(ep.reported_slots))
-        else:
-            conc = getattr(raw_model, "concurrency_setting", None)
-            if isinstance(conc, int) and conc > 0:
-                cap = conc
-            else:
-                node_cap = next(
-                    (
-                        cfg.max_concurrency
-                        for name, cfg in self.configs.items()
-                        if (self.models.get(name) is model or unwrap_model_endpoint(self.models.get(name)) is ep)
-                        and cfg.max_concurrency is not None
-                        and cfg.max_concurrency > 0
-                    ),
-                    None,
-                )
-                cap = max(1, int(node_cap)) if node_cap is not None else 1
-        return key, cap, kv_isolated
+        return resolve_scheduler_target(self, model)
+
+    def _endpoint_key_of(self, name: str) -> str:
+        m = self.models.get(name)
+        return self.scheduler_target_for(m)[0] if m is not None else ""
 
     def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
         norm = normalize_node_config(cfg)
+        old_key = self._endpoint_key_of(norm.name)
         model, warning = self._build_model_with_warnings(norm)
         if warning and warning not in self.warnings:
             self.warnings.append(warning)
@@ -742,12 +701,14 @@ class ModelPool:
         model.endpoint.clear_slots_cache()
         self.apply_window_settings()
         self.register_credentials()
-        self.scheduler.advance_generation()
+        affected = {k for k in (old_key, self.scheduler_target_for(model)[0]) if k}
+        self.scheduler.advance_generation(affected or None)
         self._notify_slots_changed()
         return model
 
     def remove_node(self, name: str) -> ModelNodeConfig | None:
         """Remove a node (including the last node or `default`); return None if absent."""
+        old_key = self._endpoint_key_of(name)
         cfg = self._detach_removed_node(name)
         if cfg is None:
             return None
@@ -758,9 +719,21 @@ class ModelPool:
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
         self.wire()
-        self.scheduler.advance_generation()
+        self.scheduler.advance_generation([old_key] if old_key else None)
         self._notify_slots_changed()
         return cfg
+
+    def _apply_reload_role_sampling(
+        self,
+        settings: Settings,
+        parse_errors: list[str],
+        changes: list[str],
+    ) -> None:
+        new_role_sampling = parse_role_sampling(getattr(settings, "role_sampling", None), parse_errors)
+        if new_role_sampling != self.role_sampling:
+            self.role_sampling = new_role_sampling
+            self._role_views.clear()
+            changes.append("更新角色取樣設定")
 
     def reload_from_settings(
         self,
@@ -794,32 +767,28 @@ class ModelPool:
                     staged_warnings.append(warning)
 
         changes: list[str] = []
-        if norm_gc != self.global_concurrency:
+        gc_changed = norm_gc != self.global_concurrency
+        if gc_changed:
             changes.append(f"全域並行上限：{self.global_concurrency or '無'} → {norm_gc or '無'}")
             self.global_concurrency = norm_gc
 
-        for err in parse_errors:
-            if err not in self.errors:
-                self.errors.append(err)
-        for note in (*parse_notes, *staged_warnings):
-            if note not in self.warnings:
-                self.warnings.append(note)
+        self._apply_reload_role_sampling(settings, parse_errors, changes)
+        extend_unique(self.errors, parse_errors)
+        extend_unique(self.warnings, (*parse_notes, *staged_warnings))
 
+        affected_keys: set[str] = set()
         for stale_name in [n for n in list(self.configs) if n not in target_nodes]:
+            if (old_key := self._endpoint_key_of(stale_name)):
+                affected_keys.add(old_key)
             self._detach_removed_node(stale_name)
             changes.append(f"移除模型節點 {stale_name}")
 
         for nname, (ncfg, model) in staged_nodes.items():
+            if (old_key := self._endpoint_key_of(nname)):
+                affected_keys.add(old_key)
             old_cfg = self.configs.get(nname)
             self._commit_node_model(ncfg, model)
-            if old_cfg is None:
-                changes.append(f"新增模型節點 {nname}")
-            elif old_cfg.max_concurrency != ncfg.max_concurrency:
-                changes.append(
-                    f"更新模型節點 {nname}（max_concurrency：{old_cfg.max_concurrency or '自動'} → {ncfg.max_concurrency or '自動'}）"
-                )
-            else:
-                changes.append(f"更新模型節點 {nname}")
+            changes.append(format_node_reload_change(nname, old_cfg, ncfg))
 
         if new_routing != self.routing:
             self.routing = new_routing
@@ -831,9 +800,14 @@ class ModelPool:
         self.wire()
         for _ncfg, model in staged_nodes.values():
             model.endpoint.clear_slots_cache()
+            if (new_key := self.scheduler_target_for(model)[0]):
+                affected_keys.add(new_key)
         self.apply_window_settings()
         self.register_credentials()
-        self.scheduler.advance_generation()
+        if gc_changed:
+            self.scheduler.advance_generation()
+        elif affected_keys:
+            self.scheduler.advance_generation(affected_keys)
         self._notify_slots_changed()
         return changes
 
@@ -977,6 +951,8 @@ class ModelPool:
         await bounded_gather(int_constant("IO_FANOUT"), [m.aclose for m in self._node_models()])
 
     def node_of(self, model: ModelClient) -> str | None:
+        while isinstance(model, FailoverModel):
+            model = model._model
         base = getattr(model, "base", model)
         return next((name for name, m in self.models.items() if m is base), None)
 
@@ -1057,12 +1033,6 @@ class ModelPool:
             ),
         )
 
-    def _disable_connect_retries(self, names: list[str]) -> None:
-        for each in names:
-            node_model = self.models[each]
-            if isinstance(node_model, OpenAIModel):
-                node_model.connect_retry_budget_s = 0.0
-
     @staticmethod
     def _wrap_role_override(
         model: OpenAIModel | ModelClient,
@@ -1077,8 +1047,6 @@ class ModelPool:
         usable = [n for n in full if self.breaker(n).usable()]
         all_open = not usable
         chain = usable or full
-        if len(full) > 1:
-            self._disable_connect_retries(full)
         return chain, all_open
 
     @staticmethod
@@ -1092,17 +1060,41 @@ class ModelPool:
         return _forward
 
     @staticmethod
-    def _single_node_retry_exhausted(chain: list[str], emitted: bool, model: ModelClient, exc: Exception) -> bool:
+    def _single_node_retry_exhausted(
+        chain: list[str],
+        emitted: bool,
+        model: ModelClient,
+        exc: Exception,
+        *,
+        connect_budget_suppressed: bool = False,
+    ) -> bool:
         if len(chain) != 1 or emitted or not isinstance(model, OpenAIModel):
             return False
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            if connect_budget_suppressed:
+                return False
             budget = (
                 float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
                 if model.connect_retry_budget_s is None
                 else model.connect_retry_budget_s
             )
             return budget > 0
-        return isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504)
+        return isinstance(exc, ModelHTTPError) and exc.status_code in (0, 408, 409, 429, 500, 502, 503, 504, 529)
+
+    async def _switch_lease_if_needed(self, model: ModelClient) -> None:
+        active_lease = current_task_lease()
+        if active_lease is not None and active_lease.borrowed_from is None:
+            next_key, next_cap, next_iso = self.scheduler_target_for(model)
+            if next_key != active_lease.endpoint_key or next_iso != active_lease.is_bypass:
+                await active_lease.switch_endpoint(next_key, next_cap, kv_isolated=next_iso)
+
+    async def _sleep_releasing_lease(self, delay: float) -> None:
+        active_lease = current_task_lease()
+        if active_lease is not None and active_lease.holding_slot:
+            async with active_lease.human_wait(grace_s=0.0, reacquire_priority=active_lease.priority):
+                await self.sleep(delay)
+        else:
+            await self.sleep(delay)
 
     def _next_retry_node(self, chain: list[str], untried: list[str], node_name: str, role: str, exc: Exception) -> str:
         live_chain = [n for n in chain if n in self.models]
@@ -1136,6 +1128,7 @@ class ModelPool:
         output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
         chain, all_open = self._build_stream_chain(primary, role)
+        has_fallback = len(chain) > 1
         retry_cb = on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
@@ -1153,11 +1146,7 @@ class ModelPool:
             tried.append(node_name)
             model = self.models[node_name]
             if len(tried) > 1:
-                active_lease = current_task_lease()
-                if active_lease is not None and active_lease.borrowed_from is None:
-                    next_key, next_cap, next_iso = self.scheduler_target_for(model)
-                    if next_key != active_lease.endpoint_key or next_iso != active_lease.is_bypass:
-                        await active_lease.switch_endpoint(next_key, next_cap, kv_isolated=next_iso)
+                await self._switch_lease_if_needed(model)
             br = self.breaker(node_name)
             ticket = br.begin(allow_open=all_open)
             outcome_recorded = False
@@ -1166,7 +1155,8 @@ class ModelPool:
             emitted = False
             scoped_cb = self._scoped_retry_cb(retry_cb, node_name, role)
             try:
-                with bind_retry_callback(scoped_cb):
+                budget_ctx = bind_connect_retry_budget(0.0) if has_fallback else nullcontext()
+                with bind_retry_callback(scoped_cb), budget_ctx:
                     stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
                     async for event in stream:
                         emitted = True
@@ -1192,7 +1182,9 @@ class ModelPool:
                         yield n
                     node_name = untried[0]
                     continue
-                if self._single_node_retry_exhausted(chain, emitted, model, exc):
+                if self._single_node_retry_exhausted(
+                    chain, emitted, model, exc, connect_budget_suppressed=has_fallback
+                ):
                     raise
                 if retries >= self.stream_retries:
                     raise
@@ -1218,7 +1210,7 @@ class ModelPool:
                     f"（第 {retries}/{self.stream_retries} 次）"
                 ):
                     yield n
-                await self.sleep(delay)
+                await self._sleep_releasing_lease(delay)
                 node_name = nxt
             finally:
                 if not outcome_recorded:

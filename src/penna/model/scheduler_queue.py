@@ -363,7 +363,7 @@ class TaskLease:
         self.is_bypass = is_bypass
         self.borrowed_from = borrowed_from
         self._queue = queue
-        self.generation = queue.generation if queue is not None else scheduler.generation
+        self.generation = queue.generation if queue is not None else scheduler.generation_for(endpoint_key)
         self.prefix_hash = prefix_hash
         self.task_id = task_id
         self.queue_wait_ms = max(0.0, float(queue_wait_ms))
@@ -544,13 +544,23 @@ class TaskLease:
         q.detach_lease(self, update_activity=True)
         self._queue = None
 
-        await self._await_queued_slot(
-            q,
-            priority=Priority.P2,
-            wait_start=self._scheduler.clock(),
-            wait_mode="resumed",
-            cancel_after_grant="detach",
+        target_q = self._scheduler._get_queue(
+            self._scheduler.generation_for(self.endpoint_key),
+            self.endpoint_key,
+            self.capacity,
         )
+        now = self._scheduler.clock()
+        if target_q.can_acquire_immediately(Priority.P2, now=now):
+            self._attach_to_queue(target_q, mark_resumed=True)
+            self._emit("queue_acquired", priority=Priority.P2, queue_depth=_queue_depth_of(target_q), resumed=True)
+        else:
+            await self._await_queued_slot(
+                target_q,
+                priority=Priority.P2,
+                wait_start=now,
+                wait_mode="resumed",
+                cancel_after_grant="detach",
+            )
         if on_resume is not None:
             on_resume()
         return True
@@ -560,16 +570,18 @@ class TaskLease:
         self,
         *,
         grace_s: float | None = None,
+        reacquire_priority: Priority | None = None,
         on_release: Callable[[], None] | None = None,
         on_reacquire: Callable[[], None] | None = None,
     ) -> AsyncIterator[None]:
-        """Retain the lease for `grace_s`, release temporarily on expiry, and re-acquire as P0 on exit."""
+        """Retain the lease for `grace_s`, release temporarily on expiry, and re-acquire (default P0) on exit."""
         if self.is_bypass:
             yield
             return
         if self.borrowed_from is not None:
             async with self.borrowed_from.human_wait(
                 grace_s=grace_s,
+                reacquire_priority=reacquire_priority,
                 on_release=on_release,
                 on_reacquire=on_reacquire,
             ):
@@ -580,6 +592,7 @@ class TaskLease:
             return
 
         eff_grace = float_constant("SCHEDULER_HUMAN_GRACE_S") if grace_s is None else max(0.0, float(grace_s))
+        eff_reacquire = Priority.P0 if reacquire_priority is None else reacquire_priority
         released_for_human = False
         grace_task: asyncio.Task[None] | None = None
 
@@ -617,20 +630,24 @@ class TaskLease:
                 except asyncio.CancelledError:
                     pass
             if released_for_human and not cancelled and not self._released:
-                await self._reacquire_as_p0()
+                await self._reacquire_as_p0(priority=eff_reacquire)
                 if on_reacquire is not None:
                     on_reacquire()
 
-    async def _reacquire_as_p0(self) -> None:
-        q = self._scheduler._get_queue(self._scheduler.generation, self.endpoint_key, self.capacity)
+    async def _reacquire_as_p0(self, *, priority: Priority = Priority.P0) -> None:
+        q = self._scheduler._get_queue(
+            self._scheduler.generation_for(self.endpoint_key),
+            self.endpoint_key,
+            self.capacity,
+        )
         now = self._scheduler.clock()
-        if q.can_acquire_immediately(Priority.P0, now=now):
+        if q.can_acquire_immediately(priority, now=now):
             self._attach_to_queue(q, mark_resumed=True)
-            self._emit("queue_acquired", priority=Priority.P0, queue_depth=len(q.waiters), resumed=True)
+            self._emit("queue_acquired", priority=priority, queue_depth=len(q.waiters), resumed=True)
             return
         await self._await_queued_slot(
             q,
-            priority=Priority.P0,
+            priority=priority,
             wait_start=now,
             wait_mode="resumed",
             cancel_after_grant="detach",
@@ -663,10 +680,10 @@ class TaskLease:
         self.capacity = new_cap
         if kv_isolated or not new_key:
             self.is_bypass = True
-            self.generation = self._scheduler.generation
+            self.generation = self._scheduler.generation_for(new_key)
             return
         self.is_bypass = False
-        q = self._scheduler._get_queue(self._scheduler.generation, new_key, new_cap)
+        q = self._scheduler._get_queue(self._scheduler.generation_for(new_key), new_key, new_cap)
         now = self._scheduler.clock()
         if q.can_acquire_immediately(self.priority, now=now):
             self._attach_to_queue(q, mark_resumed=False)
