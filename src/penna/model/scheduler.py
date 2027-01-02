@@ -357,13 +357,20 @@ class EndpointScheduler:
             except (RuntimeError, ValueError, TypeError, OSError, LookupError, AttributeError):
                 logger.debug("scheduler event listener failed", exc_info=True)
 
-    def _get_queue(self, generation: int, key: str, capacity: int) -> EndpointQueue:
+    def _get_queue(
+        self,
+        generation: int,
+        key: str,
+        capacity: int,
+        *,
+        preserve_existing_capacity: bool = False,
+    ) -> EndpointQueue:
         qkey = (generation, key)
         q = self._queues.get(qkey)
         if q is None:
             q = EndpointQueue(self, generation, key, capacity)
             self._queues[qkey] = q
-        else:
+        elif not preserve_existing_capacity:
             q.set_capacity(capacity)
         return q
 

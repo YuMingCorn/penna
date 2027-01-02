@@ -427,6 +427,7 @@ class TaskLease:
     def _attach_to_queue(self, target_q: EndpointQueue, *, mark_resumed: bool) -> None:
         self._queue = target_q
         self.generation = target_q.generation
+        self.capacity = target_q.capacity
         self._holding_slot = True
         if mark_resumed:
             self.resumed = True
@@ -548,6 +549,7 @@ class TaskLease:
             self._scheduler.generation_for(self.endpoint_key),
             self.endpoint_key,
             self.capacity,
+            preserve_existing_capacity=True,
         )
         now = self._scheduler.clock()
         if target_q.can_acquire_immediately(Priority.P2, now=now):
@@ -639,6 +641,7 @@ class TaskLease:
             self._scheduler.generation_for(self.endpoint_key),
             self.endpoint_key,
             self.capacity,
+            preserve_existing_capacity=True,
         )
         now = self._scheduler.clock()
         if q.can_acquire_immediately(priority, now=now):

@@ -514,6 +514,58 @@ def test_task_lease_maybe_yield_survives_generation_advance() -> None:
     asyncio.run(_run())
 
 
+def test_task_lease_cross_generation_yield_and_reacquire_preserve_new_capacity() -> None:
+    async def _run() -> None:
+        sched = EndpointScheduler()
+
+        # Part A: Shrink 4 -> 1 across generation advance. Old-gen lease calling maybe_yield()
+        # must NOT overwrite new-gen queue capacity back to 4 or wake waiting tasks into oversell.
+        async with sched.acquire("ep_shrink", capacity=4, priority=Priority.P2, task_id="old_bg") as old_bg:
+            new_gen = sched.advance_generation(["ep_shrink"])
+            async with sched.acquire("ep_shrink", capacity=1, priority=Priority.P0, task_id="new_lead"):
+                new_q = sched._queues[(new_gen, "ep_shrink")]
+                assert new_q.capacity == 1
+                old_bg.yield_requested = True
+                yield_task = asyncio.create_task(old_bg.maybe_yield())
+                await asyncio.sleep(0.02)
+                # New queue must stay at capacity 1 (not overwritten to 4) and old_bg must wait.
+                assert new_q.capacity == 1
+                assert yield_task.done() is False
+            # Once new_lead releases, old_bg acquires on new_q with synced capacity == 1.
+            # Note: on capacity=1, P2 can acquire when queue is idle.
+            yielded = await asyncio.wait_for(yield_task, timeout=2.0)
+            assert yielded is True
+            assert old_bg.generation == new_gen
+            assert old_bg.capacity == 1
+            assert new_q.capacity == 1
+
+        # Part B: Expand 1 -> 4 across generation advance. Old-gen lease exiting human_wait()
+        # must NOT shrink new-gen queue capacity back to 1 or block behind another active lease.
+        async with sched.acquire("ep_expand", capacity=1, priority=Priority.P0, task_id="old_lead") as old_lead:
+            async with old_lead.human_wait(grace_s=0.0):
+                exp_gen = sched.advance_generation(["ep_expand"])
+                holder_ready = asyncio.Event()
+                release_holder = asyncio.Event()
+
+                async def _holder() -> None:
+                    async with sched.acquire("ep_expand", capacity=4, priority=Priority.P0, task_id="new_lead"):
+                        holder_ready.set()
+                        await release_holder.wait()
+
+                holder_task = asyncio.create_task(_holder())
+                await asyncio.wait_for(holder_ready.wait(), timeout=2.0)
+                exp_q = sched._queues[(exp_gen, "ep_expand")]
+                assert exp_q.capacity == 4
+            # Exiting human_wait must immediately re-acquire one of the 3 free slots on exp_q!
+            assert old_lead.generation == exp_gen
+            assert old_lead.capacity == 4
+            assert exp_q.capacity == 4
+            release_holder.set()
+            await asyncio.wait_for(holder_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 7. ModelPool open-fallback connect retry budget, lease release on sleep, FailoverModel unwrap
 # ---------------------------------------------------------------------------
