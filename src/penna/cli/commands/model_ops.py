@@ -68,7 +68,6 @@ from penna.context.settings import (
     save_local_routing,
 )
 from penna.model.dialect import EngineProbe, parse_engine
-from penna.model.endpoint import endpoint_key
 from penna.model.pool import (
     VALID_ROLES,
     ModelNodeConfig,
@@ -206,12 +205,6 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.agent.scope.model is not new_lead:
             app.agent.discard_sidecar(reason)
         app.agent.scope.model = new_lead
-        base_lead = getattr(new_lead, "base", new_lead)
-        lead_key = endpoint_key(getattr(base_lead, "base_url", ""))
-        lead_conc = getattr(base_lead, "concurrency_setting", None)
-        for att in getattr(pool, "attached", ()):
-            if endpoint_key(getattr(att, "base_url", "")) == lead_key:
-                att.concurrency_setting = lead_conc
         if app.cfg is not None:
             app.cfg.base_url = getattr(new_lead, "base_url", "") or getattr(app.cfg, "base_url", "")
             app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")

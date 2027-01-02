@@ -3,22 +3,34 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import httpx
 
 from penna.config.defaults import float_constant, int_constant
-from penna.model.client import ModelHTTPError
+from penna.model.client import ModelContentError, ModelHTTPError
 
 
 class _UnsetToken:
-    """Sentinel distinguishing legacy zero-argument calls from explicit `token=None`."""
+    """Sentinel distinguishing administrative zero-argument calls from explicit tickets."""
 
 
 _UNSET = _UnsetToken()
 
 
+@dataclass(frozen=True, slots=True)
+class BreakerTicket:
+    """Seqcount ticket issued by `CircuitBreaker.begin()` for one request attempt."""
+
+    generation: int
+    is_trial: bool
+    admitted: bool
+
+
 def is_failover_error(exc: BaseException) -> bool:
     """Return True when `exc` represents a transient endpoint error eligible for failover."""
+    if isinstance(exc, ModelContentError):
+        return False
     status = getattr(exc, "status_code", None)
     if status in (500, 502, 503, 504, 529):
         return True
@@ -34,19 +46,19 @@ def is_failover_error(exc: BaseException) -> bool:
 
 
 class CircuitBreaker:
-    """Per-node circuit breaker with generation-tokenized half-open trial probes."""
+    """Per-node circuit breaker with seqcount generation tickets for state transitions."""
 
     def __init__(self, clock: Callable[[], float]) -> None:
         self.clock = clock
         self.failures = 0
         self.opened_at: float | None = None
         self.generation = 0
-        self._trial_token: int | None = None
+        self._trial_gen: int | None = None
 
     @property
     def trial_in_flight(self) -> bool:
-        """Whether a half-open trial probe currently holds the breaker's token."""
-        return self._trial_token is not None
+        """Whether a half-open trial probe currently holds the breaker's trial slot."""
+        return self._trial_gen is not None
 
     def state(self) -> str:
         """Return `'closed'`, `'open'`, or `'half-open'` according to `clock`."""
@@ -63,55 +75,65 @@ class CircuitBreaker:
     def usable(self) -> bool:
         """Return True when requests may be sent to this node without contending for an active trial."""
         state = self.state()
-        return state == "closed" or (state == "half-open" and self._trial_token is None)
+        return state == "closed" or (state == "half-open" and self._trial_gen is None)
 
-    def begin(self) -> int | None:
-        """Claim the single half-open trial slot and return its generation token, or None."""
-        if self.state() == "half-open":
-            if self._trial_token is not None:
-                return None
-            self.generation += 1
-            self._trial_token = self.generation
-            return self._trial_token
-        return None
+    def begin(self, *, allow_open: bool = False) -> BreakerTicket:
+        """Issue a seqcount ticket for one request attempt.
 
-    def _accepts_outcome(self, token: int | None | _UnsetToken) -> bool:
-        if isinstance(token, _UnsetToken):
-            return True
-        if isinstance(token, int):
-            return self._trial_token == token and token == self.generation
-        return self._trial_token is None
-
-    def release(self, token: int | None | _UnsetToken = _UNSET) -> None:
-        """Release the half-open trial slot without altering breaker failure state.
-
-        An explicit `token=None` or stale generation token is ignored so overlapping
-        callers cannot clear a newer half-open trial.
+        - In `closed`, admits at the current generation (`is_trial=False`).
+        - In `half-open`, admits only the first caller as the single trial (`is_trial=True`).
+        - In `open`, returns `admitted=False` unless `allow_open=True` (all-open forced fallback).
         """
-        if isinstance(token, _UnsetToken):
-            self._trial_token = None
+        st = self.state()
+        if st == "closed":
+            return BreakerTicket(generation=self.generation, is_trial=False, admitted=True)
+        if st == "half-open":
+            if self._trial_gen is not None:
+                return BreakerTicket(generation=self.generation, is_trial=False, admitted=False)
             self.generation += 1
-        elif isinstance(token, int) and self._trial_token == token:
-            self._trial_token = None
+            self._trial_gen = self.generation
+            return BreakerTicket(generation=self.generation, is_trial=True, admitted=True)
+        # state == "open"
+        if allow_open and self._trial_gen is None:
+            return BreakerTicket(generation=self.generation, is_trial=False, admitted=True)
+        return BreakerTicket(generation=self.generation, is_trial=False, admitted=False)
+
+    def _accepts(self, ticket: BreakerTicket | _UnsetToken) -> bool:
+        if isinstance(ticket, _UnsetToken):
+            return True
+        if not ticket.admitted or ticket.generation != self.generation:
+            return False
+        if ticket.is_trial:
+            return self._trial_gen == ticket.generation
+        return self._trial_gen is None
+
+    def release(self, ticket: BreakerTicket | _UnsetToken = _UNSET) -> None:
+        """Release the half-open trial slot without altering breaker failure state."""
+        if isinstance(ticket, _UnsetToken):
+            self._trial_gen = None
+            self.generation += 1
+            return
+        if ticket.admitted and ticket.is_trial and self._trial_gen == ticket.generation:
+            self._trial_gen = None
             self.generation += 1
 
-    def success(self, token: int | None | _UnsetToken = _UNSET) -> bool:
+    def success(self, ticket: BreakerTicket | _UnsetToken = _UNSET) -> bool:
         """Record a successful response; return True when recovering from open or half-open."""
-        if not self._accepts_outcome(token):
+        if not self._accepts(ticket):
             return False
         recovered = self.opened_at is not None
         self.failures = 0
         self.opened_at = None
-        self._trial_token = None
+        self._trial_gen = None
         self.generation += 1
         return recovered
 
-    def failure(self, token: int | None | _UnsetToken = _UNSET) -> bool:
+    def failure(self, ticket: BreakerTicket | _UnsetToken = _UNSET) -> bool:
         """Record a failover-eligible failure; return True when newly opening the breaker."""
-        if not self._accepts_outcome(token):
+        if not self._accepts(ticket):
             return False
         was_open = self.opened_at is not None
-        self._trial_token = None
+        self._trial_gen = None
         self.generation += 1
         self.failures += 1
         if was_open:

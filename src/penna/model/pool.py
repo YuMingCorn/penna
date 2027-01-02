@@ -302,7 +302,6 @@ class ModelPool:
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
         self.models: dict[str, OpenAIModel | ModelClient] = {}
-        self.attached: list[OpenAIModel] = []
         provided = instances or {}
         for name, cfg in self.configs.items():
             self.models[name] = provided.get(name) or self._build_model(cfg)
@@ -326,7 +325,7 @@ class ModelPool:
         return list(self.configs)
 
     def register_credentials(self) -> None:
-        for m in [*self.models.values(), *self.attached]:
+        for m in self.models.values():
             self.child_env.register_credential(getattr(m, "api_key", None))
 
     def add_slot_listener(self, cb: Callable[[], None]) -> None:
@@ -355,16 +354,10 @@ class ModelPool:
         self.apply_window_settings()
 
     def wire(self) -> None:
-        real = [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
+        real = [m for m in self.models.values() if isinstance(m, OpenAIModel)]
         for m in real:
             m.global_concurrency = self.global_concurrency
         wire(real)
-
-    def attach(self, model: OpenAIModel) -> OpenAIModel:
-        self.attached.append(model)
-        self.wire()
-        self.register_credentials()
-        return model
 
     def _node_sampling(self, cfg: ModelNodeConfig) -> Sampling:
         return replace(cfg.sampling.over(self.base_sampling), temperature=cfg.temperature)
@@ -680,13 +673,6 @@ class ModelPool:
                 old_m.endpoint.replace_member(old_m, model)
             else:
                 old_m.endpoint.detach(old_m)
-        m_key = endpoint_key(model.base_url)
-        old_conc = getattr(old_m, "concurrency_setting", None) if old_m is not None else None
-        for att in self.attached:
-            if isinstance(att, OpenAIModel) and endpoint_key(att.base_url) == m_key:
-                att_conc = getattr(att, "concurrency_setting", None)
-                if att_conc == old_conc or att_conc is None:
-                    att.concurrency_setting = model.concurrency_setting
 
     def _detach_removed_node(self, name: str) -> ModelNodeConfig | None:
         cfg = self.configs.pop(name, None)
@@ -979,16 +965,13 @@ class ModelPool:
 
     def drain_notices(self) -> list[ev.Notice]:
         out, self.late_notices = self.late_notices, []
-        for m in [*self.models.values(), *self.attached]:
+        for m in self.models.values():
             if isinstance(m, OpenAIModel):
                 out.extend(m.drain_notices())
         return out
 
     def _node_models(self) -> list[OpenAIModel]:
-        return [m for m in [*self.models.values(), *self.attached] if isinstance(m, OpenAIModel)]
-
-    async def settle_background(self) -> None:
-        await bounded_gather(int_constant("IO_FANOUT"), [m.settle_background for m in self._node_models()])
+        return [m for m in self.models.values() if isinstance(m, OpenAIModel)]
 
     async def aclose(self) -> None:
         await bounded_gather(int_constant("IO_FANOUT"), [m.aclose for m in self._node_models()])
@@ -1087,14 +1070,16 @@ class ModelPool:
     ) -> OpenAIModel | RoleModel | ModelClient:
         return model if overrides is None else RoleModel(model, overrides)
 
-    def _build_stream_chain(self, primary: str, role: str) -> list[str]:
+    def _build_stream_chain(self, primary: str, role: str) -> tuple[list[str], bool]:
         if not self.models or primary not in self.models:
             raise NoModelConfiguredError(role=role)
         full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
-        chain = [n for n in full if self.breaker(n).usable()] or full
+        usable = [n for n in full if self.breaker(n).usable()]
+        all_open = not usable
+        chain = usable or full
         if len(full) > 1:
             self._disable_connect_retries(full)
-        return chain
+        return chain, all_open
 
     @staticmethod
     def _scoped_retry_cb(retry_cb: RetryCallback | None, node_name: str, role: str) -> RetryCallback | None:
@@ -1150,7 +1135,7 @@ class ModelPool:
         on_retry: RetryCallback | None = None,
         output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
-        chain = self._build_stream_chain(primary, role)
+        chain, all_open = self._build_stream_chain(primary, role)
         retry_cb = on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
@@ -1174,7 +1159,7 @@ class ModelPool:
                     if next_key != active_lease.endpoint_key or next_iso != active_lease.is_bypass:
                         await active_lease.switch_endpoint(next_key, next_cap, kv_isolated=next_iso)
             br = self.breaker(node_name)
-            trial_token = br.begin()
+            ticket = br.begin(allow_open=all_open)
             outcome_recorded = False
             if served is not None:
                 served.update(node=node_name, model=self._wrap_role_override(model, overrides))
@@ -1187,7 +1172,7 @@ class ModelPool:
                         emitted = True
                         yield event
                 outcome_recorded = True
-                if br.success(trial_token):
+                if br.success(ticket):
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):
                         yield n
                 return
@@ -1195,7 +1180,7 @@ class ModelPool:
                 if not is_failover_error(exc):
                     raise
                 outcome_recorded = True
-                if br.failure(trial_token):
+                if br.failure(ticket):
                     for n in say(
                         f"節點 {node_name} 連續 {int_constant('MODEL_BREAKER_FAILURES')} 次連線失敗，"
                         f"暫停使用 {float_constant('MODEL_BREAKER_COOLDOWN_S'):.0f} 秒（之後會試探一次）"
@@ -1237,4 +1222,4 @@ class ModelPool:
                 node_name = nxt
             finally:
                 if not outcome_recorded:
-                    br.release(trial_token)
+                    br.release(ticket)
