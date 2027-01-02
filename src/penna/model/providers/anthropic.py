@@ -17,7 +17,6 @@ anthropic provider：Anthropic Messages API（POST {base_url}/messages）的原�
 """
 from __future__ import annotations
 
-import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -30,9 +29,7 @@ from penna.config.primitives import FALLBACK_MODEL
 from penna.model.client import (
     ModelHTTPError,
     RetryCallback,
-    RetryStatus,
-    emit_retry_status,
-    iter_response_lines,
+    sse_chunks,
 )
 from penna.model.dialect import AUTO
 from penna.model.json_repair import repair_tool_json
@@ -57,7 +54,6 @@ from penna.utils.events import (
     ToolCallStart,
     Usage,
 )
-from penna.utils.json_text import loads_untrusted
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
 _CACHEABLE = frozenset({"text", "image", "tool_use", "tool_result", "document"})   # thinking 區塊與空文字區塊不能放 cache_control
@@ -69,7 +65,6 @@ _MODE_MARKER = "\n\nPermission mode: "   # system 文字以 \n\n 串接區塊；
 # 舊的思考區塊和現在的對話對不上（或簽章壞了）時，API 回的 400 內文；結尾那句的措辭會變，只比對固定的片語
 _THINKING_MISMATCH = ("bound to a different conversation", "cannot be modified",
                       "invalid `signature` in `thinking` block")   # 最後一句：簽章被截斷或改過，一樣靠拿掉區塊復原
-_OVERLOAD_BACKOFF = (2.0, 5.0, 10.0)   # HTTP 529 overloaded：client.py 不重試這個碼，這裡自己退避重送
 
 # 串流中 error 事件的 type → 等價的 HTTP 狀態碼（explain_model_error 靠它給出白話說明）
 _ERROR_STATUS = {"overloaded_error": 529, "rate_limit_error": 429, "api_error": 500, "request_too_large": 413,
@@ -163,7 +158,10 @@ def _as_int(value: object, default: int = 0) -> int:
     if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, str):
-        return int(value) if value else default
+        try:
+            return int(value) if value else default
+        except ValueError:
+            return default
     return default
 
 
@@ -674,16 +672,14 @@ class AnthropicModel(ProviderModel):
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
         reader = _Reader(self._without_key)
-        async for line in iter_response_lines(resp):
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if not data or data == "[DONE]":
-                continue
-            evt = loads_untrusted(data)
-            if isinstance(evt, dict):
-                for event in reader.feed(evt):
-                    yield event
+        async for evt in sse_chunks(
+            resp,
+            (self.api_key,),
+            idle_timeout_s=self._idle_timeout_s(),
+            raise_on_error=False,
+        ):
+            for event in reader.feed(evt):
+                yield event
         for event in reader.finish():
             yield event
 
@@ -704,32 +700,27 @@ class AnthropicModel(ProviderModel):
                     else:
                         kept.append(block)
                 if len(kept) != len(content):
-                    msg["content"] = kept
+                    msg["content"] = kept or [{"type": "text", "text": "..."}]
         if removed and _manual_thinking(body):
             del body["thinking"]    # 手動思考模式不能讓進行中的回合少了開頭的思考區塊，這一次改成不開思考
         return removed
 
     async def _open_stream(self, body: dict[str, object], path: str = "messages", *,
                            on_retry: RetryCallback | None = None,
-                           fallback_instruction: str = "") -> httpx.Response:
-        overloaded = 0
+                           fallback_instruction: str = "",
+                           hold_semaphore: bool = False) -> httpx.Response:
         stripped = False
-        retry_fallback = on_retry or self.on_retry
         while True:
             try:
                 return await super()._open_stream(
-                    body, path, on_retry=on_retry, fallback_instruction=fallback_instruction
+                    body,
+                    path,
+                    on_retry=on_retry,
+                    fallback_instruction=fallback_instruction,
+                    hold_semaphore=hold_semaphore,
                 )
             except ModelHTTPError as exc:
                 text = str(exc).lower()
-                if exc.status_code == 529 and overloaded < len(_OVERLOAD_BACKOFF):
-                    wait = _OVERLOAD_BACKOFF[overloaded]
-                    overloaded += 1
-                    emit_retry_status(RetryStatus(
-                        attempt=overloaded, max_attempts=len(_OVERLOAD_BACKOFF), wait_s=wait, reason="HTTP 529",
-                    ), fallback=retry_fallback)
-                    await asyncio.sleep(wait)
-                    continue
                 if (exc.status_code == 400 and not stripped and any(k in text for k in _THINKING_MISMATCH)
                         and (n := self._strip_stale_thinking(body))):
                     stripped = True

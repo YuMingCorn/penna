@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-import json
 import math
 import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -136,6 +135,7 @@ _AUX_RATE_LIMIT_BACKOFF = (1.0, 2.0)
 _RATE_LIMIT_TOTAL_BUDGET_S = 60.0
 _AUX_RATE_LIMIT_TOTAL_BUDGET_S = 3.0
 _AUXILIARY_RETRY_MODE: ContextVar[bool] = ContextVar("penna_auxiliary_retry_mode", default=False)
+_CONNECT_RETRY_BUDGET_OVERRIDE: ContextVar[float | None] = ContextVar("penna_connect_retry_budget", default=None)
 
 
 @contextmanager
@@ -146,9 +146,21 @@ def bind_auxiliary_retry(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _AUXILIARY_RETRY_MODE.reset(token)
+
+
+@contextmanager
+def bind_connect_retry_budget(budget_s: float | None) -> Iterator[None]:
+    """Override connect retry budget for the current task context without mutating shared model instances."""
+    token = _CONNECT_RETRY_BUDGET_OVERRIDE.set(budget_s)
+    try:
+        yield
+    finally:
+        _CONNECT_RETRY_BUDGET_OVERRIDE.reset(token)
+
+
 _CONNECT_BACKOFF_FIRST_S = 0.5   # connection errors: waits 0.5, 1, 2, 4, 4, ... s, until MODEL_CONNECT_RETRY_BUDGET_S is spent
 _CONNECT_BACKOFF_CAP_S = 4.0
-_TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
+_TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504, 529})
 DEFAULT_PROBE_TIMEOUT_S = 5.0
 RESOLVE_NAME_TIMEOUT_S = 5.0
 
@@ -189,8 +201,12 @@ def bind_retry_callback(callback: RetryCallback | None) -> Iterator[None]:
 def emit_retry_status(status: RetryStatus, fallback: RetryCallback | None = None) -> None:
     """把重試進度送給目前的回呼（若有）；回呼自己出錯不中斷請求。"""
     cb = _ACTIVE_RETRY_CALLBACK.get() or fallback
-    if cb is not None:
+    if cb is None:
+        return
+    try:
         cb(status)
+    except (RuntimeError, ValueError, TypeError, OSError, LookupError, AttributeError):
+        return
 
 
 def probe_http_error(status_code: int) -> str:
@@ -394,10 +410,7 @@ async def _sse_chunks(
             await lines.aclose()
 
 
-from penna.model.json_repair import repair_tool_json
-
-_INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
-
+from penna.model.json_repair import extract_inline_tool_calls
 
 TOOL_IMAGES_NOTE = "Images returned by the tool call(s) above:"
 
@@ -449,41 +462,6 @@ def split_tool_images(messages: list[dict[str, object]]) -> list[dict[str, objec
             i += 1
         else:
             out.append({"role": "user", "content": lead})
-    return out
-
-
-UNNAMED_INLINE_CALL = "tool_call"
-_INLINE_NAME_RX = re.compile(r'"name"\s*:\s*"([A-Za-z0-9_-]{1,64})"')
-
-
-def _inline_arguments_text(arguments: object) -> str:
-    if arguments is None:
-        return "{}"
-    if isinstance(arguments, str):
-        try:
-            return json.dumps(repair_tool_json(arguments), ensure_ascii=False)
-        except (json.JSONDecodeError, ValueError):
-            return arguments
-    return json.dumps(arguments, ensure_ascii=False)
-
-
-def extract_inline_tool_calls(text: str) -> list[tuple[str, str]]:
-    if "<tool_call>" not in (text or "").lower():
-        return []
-    out: list[tuple[str, str]] = []
-    for match in _INLINE_TOOL_CALL_RX.finditer(text):
-        body = match.group(1).strip()
-        try:
-            obj = repair_tool_json(body)
-        except (json.JSONDecodeError, ValueError):
-            named = _INLINE_NAME_RX.search(body)
-            out.append((named[1] if named else UNNAMED_INLINE_CALL, body))
-            continue
-        name = str(obj.get("name") or "").strip()
-        if not name:
-            out.append((UNNAMED_INLINE_CALL, body))
-            continue
-        out.append((name, _inline_arguments_text(obj["arguments"] if "arguments" in obj else obj.get("parameters"))))
     return out
 
 
@@ -950,12 +928,20 @@ class OpenAIModel:
                 self.name = self.fallback_model
         return self.name
 
-    # None: the MODEL_CONNECT_RETRY_BUDGET_S default. The pool sets 0 on nodes that have a fallback: it switches node at once.
+    # None: use MODEL_CONNECT_RETRY_BUDGET_S; prefer bind_connect_retry_budget() for per-call overrides.
     connect_retry_budget_s: float | None = None
 
+    def _idle_timeout_s(self) -> float:
+        return self.timeout_s if self.timeout_s and self.timeout_s > 0 else float_constant("MODEL_REQUEST_TIMEOUT_S")
+
     def _connect_retry_budget(self, exc: Exception) -> float:
-        budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
-                  else self.connect_retry_budget_s)
+        override = _CONNECT_RETRY_BUDGET_OVERRIDE.get()
+        if override is not None:
+            budget = override
+        elif self.connect_retry_budget_s is None:
+            budget = float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
+        else:
+            budget = self.connect_retry_budget_s
         if (
             isinstance(exc, httpx.ConnectError)
             and not self._ever_connected
@@ -1051,125 +1037,140 @@ class OpenAIModel:
         self._record_rejected_param(rejected)
         return True
 
+    def _http_retry_wait(
+        self, status: int, message: str, headers: httpx.Headers,
+        rate_limited: int, rate_limit_waited: float, transient: int,
+        retry_fallback: RetryCallback | None,
+    ) -> tuple[float, int, float, int]:
+        aux_mode = _AUXILIARY_RETRY_MODE.get()
+        rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
+        max_t = min(1, int_constant("MODEL_TRANSIENT_RETRIES")) if aux_mode else int_constant("MODEL_TRANSIENT_RETRIES")
+        if status == 429 and rate_limited < len(rl_backoff):
+            budget = _AUX_RATE_LIMIT_TOTAL_BUDGET_S if aux_mode else _RATE_LIMIT_TOTAL_BUDGET_S
+            remaining = budget - rate_limit_waited
+            if remaining <= 0:
+                raise ModelHTTPError(status, self._without_key(message), headers)
+            wait = min(_parse_retry_after(headers.get("retry-after", ""), rl_backoff[rate_limited],
+                                          3.0 if aux_mode else 60.0), remaining)
+            rate_limited += 1
+            rate_limit_waited += wait
+            emit_retry_status(RetryStatus(
+                attempt=rate_limited, max_attempts=len(rl_backoff), wait_s=wait,
+                elapsed_s=rate_limit_waited, budget_s=budget, reason=f"HTTP {status}"), fallback=retry_fallback)
+            return wait, rate_limited, rate_limit_waited, transient
+        if status in _TRANSIENT_STATUS and transient < max_t:
+            transient += 1
+            wait = 0.5 * transient
+            emit_retry_status(RetryStatus(
+                attempt=transient, max_attempts=max_t, wait_s=wait, reason=f"HTTP {status}"), fallback=retry_fallback)
+            return wait, rate_limited, rate_limit_waited, transient
+        raise ModelHTTPError(status, self._without_key(message), headers)
+
     async def _open_stream(self, body: dict[str, object], path: str = "chat/completions", *,
                            on_retry: RetryCallback | None = None,
-                           fallback_instruction: str = "") -> httpx.Response:
+                           fallback_instruction: str = "",
+                           hold_semaphore: bool = False) -> httpx.Response:
         url = self._url(path)
         rate_limited = transient = connect_failures = 0
-        connect_waited = 0.0
-        rate_limit_waited = 0.0
+        connect_waited = rate_limit_waited = 0.0
         retry_fallback = on_retry or self.on_retry
         while True:
+            held = False
+            if hold_semaphore:
+                await self.semaphore.acquire()
+                held = True
             try:
-                resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
-                budget = self._connect_retry_budget(exc)
-                if connect_waited + wait > budget:
-                    raise
-                connect_failures += 1
-                connect_waited += wait
-                emit_retry_status(RetryStatus(
-                    attempt=connect_failures, wait_s=wait, elapsed_s=connect_waited, budget_s=budget,
-                    reason=self._without_key(str(exc) or type(exc).__name__),
-                ), fallback=retry_fallback)
-                await asyncio.sleep(wait)
-                continue
-            except httpx.TransportError as exc:
-                max_transient = int_constant("MODEL_TRANSIENT_RETRIES")
-                if transient >= max_transient:
-                    raise
-                transient += 1
-                wait = 0.5 * transient
-                emit_retry_status(RetryStatus(
-                    attempt=transient, max_attempts=max_transient, wait_s=wait,
-                    reason=self._without_key(str(exc) or type(exc).__name__),
-                ), fallback=retry_fallback)
-                await asyncio.sleep(wait)
-                continue
-            if resp.status_code < 400:
-                self._ever_connected = True
-                return resp
-            await resp.aread()
-            await resp.aclose()
-            status, message = resp.status_code, _error_message(resp)
-            if status == 404:
-                self._raise_endpoint_404(status, message, url, resp.headers)
-            if self._drop_rejected_structured_param(body, message, status=status):
-                self._inject_fallback_instruction(body, fallback_instruction)
-                continue
-            if status in (400, 422) and self._drop_rejected_400_param(body, message):
-                continue
-            aux_mode = _AUXILIARY_RETRY_MODE.get()
-            rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
-            max_transient_cfg = min(1, int_constant("MODEL_TRANSIENT_RETRIES")) if aux_mode else int_constant("MODEL_TRANSIENT_RETRIES")
-            if status == 429 and rate_limited < len(rl_backoff):
-                budget = _AUX_RATE_LIMIT_TOTAL_BUDGET_S if aux_mode else _RATE_LIMIT_TOTAL_BUDGET_S
-                remaining = budget - rate_limit_waited
-                if remaining <= 0:
-                    raise ModelHTTPError(status, self._without_key(message), resp.headers)
-                wait = _parse_retry_after(resp.headers.get("retry-after", ""), rl_backoff[rate_limited],
-                                          3.0 if aux_mode else 60.0)
-                wait = min(wait, remaining)
-                rate_limited += 1
-                rate_limit_waited += wait
-                emit_retry_status(RetryStatus(
-                    attempt=rate_limited, max_attempts=len(rl_backoff), wait_s=wait,
-                    elapsed_s=rate_limit_waited, budget_s=budget,
-                    reason=f"HTTP {status}",
-                ), fallback=retry_fallback)
-            elif status in _TRANSIENT_STATUS and transient < max_transient_cfg:
-                transient += 1
-                wait = 0.5 * transient
-                emit_retry_status(RetryStatus(
-                    attempt=transient, max_attempts=max_transient_cfg, wait_s=wait,
-                    reason=f"HTTP {status}",
-                ), fallback=retry_fallback)
-            else:
-                raise ModelHTTPError(status, self._without_key(message), resp.headers)
+                try:
+                    resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
+                    budget = self._connect_retry_budget(exc)
+                    if connect_waited + wait > budget:
+                        raise
+                    connect_failures += 1
+                    connect_waited += wait
+                    emit_retry_status(RetryStatus(
+                        attempt=connect_failures, wait_s=wait, elapsed_s=connect_waited, budget_s=budget,
+                        reason=self._without_key(str(exc) or type(exc).__name__)), fallback=retry_fallback)
+                    resp = None
+                except httpx.TransportError as exc:
+                    max_transient = int_constant("MODEL_TRANSIENT_RETRIES")
+                    if transient >= max_transient:
+                        raise
+                    transient += 1
+                    wait = 0.5 * transient
+                    emit_retry_status(RetryStatus(
+                        attempt=transient, max_attempts=max_transient, wait_s=wait,
+                        reason=self._without_key(str(exc) or type(exc).__name__)), fallback=retry_fallback)
+                    resp = None
+                if resp is not None:
+                    if resp.status_code < 400:
+                        self._ever_connected = True
+                        held = False  # caller (_acquire_stream) owns semaphore until stream completes
+                        return resp
+                    await resp.aread()
+                    await resp.aclose()
+                    status, message = resp.status_code, _error_message(resp)
+                    if status == 404:
+                        self._raise_endpoint_404(status, message, url, resp.headers)
+                    if self._drop_rejected_structured_param(body, message, status=status):
+                        self._inject_fallback_instruction(body, fallback_instruction)
+                        continue
+                    if status in (400, 422) and self._drop_rejected_400_param(body, message):
+                        continue
+                    wait, rate_limited, rate_limit_waited, transient = self._http_retry_wait(
+                        status, message, resp.headers, rate_limited, rate_limit_waited, transient, retry_fallback)
+            finally:
+                if held:
+                    self.semaphore.release()
             await asyncio.sleep(wait)
+
+    @asynccontextmanager
+    async def _acquire_stream(self, body: dict[str, object], path: str = "chat/completions", *,
+                              fallback_instruction: str = "") -> AsyncIterator[httpx.Response]:
+        """Hold endpoint semaphore strictly around active HTTP I/O + SSE reading, never across retry sleeps."""
+        t0 = time.monotonic()
+        completed = False
+        resp = await self._open_stream(body, path, fallback_instruction=fallback_instruction, hold_semaphore=True)
+        try:
+            yield resp
+            completed = True
+        finally:
+            try:
+                await resp.aclose()
+            except (httpx.HTTPError, OSError, RuntimeError):
+                pass
+            self.semaphore.release()
+            if completed:
+                self.endpoint.record_latency(time.monotonic() - t0)
 
     async def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
                      sampling: Sampling | None = None,
                      output_schema: OutputSchema | None = None) -> AsyncIterator[Event]:
         await self.resolve_name()
-        async with self.semaphore:
-            effective = sampling.over(self.sampling) if sampling is not None else self.sampling
-            params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
-            req_messages = split_tool_images(without_cache_marks(messages))
-            fallback_instruction = output_schema.prompt_instruction() if output_schema is not None else ""
-            if output_schema is not None and not self.supports_structured_outputs():
-                req_messages = append_system_instruction(req_messages, fallback_instruction)
-            body: dict[str, object] = dict(model=self.name, messages=req_messages, stream=True, **params)
-            if output_schema is not None and self.supports_structured_outputs():
-                self.apply_output_schema(body, output_schema)
-            if (effective.effort and effective.effort in self.effort_levels()
-                    and "reasoning_effort" not in self.rejected_params
-                    and "reasoning_effort" not in body):
-                body["reasoning_effort"] = effective.effort
-            if tools:
-                body["tools"] = tools
-            if self._stream_usage:
-                body["stream_options"] = {"include_usage": True}
-            req_rep_cfg = self.repetition_config.for_request(
-                effort=effective.effort,
-                max_tokens=effective.max_tokens,
-                window_tokens=self.window.tokens,
-            )
-            t0 = time.monotonic()
-            completed = False
-            resp = await self._open_stream(body, fallback_instruction=fallback_instruction)
-            try:
-                async for event in self._read(resp, repetition_config=req_rep_cfg):
-                    yield event
-                completed = True
-            finally:
-                try:
-                    await resp.aclose()
-                except (httpx.HTTPError, OSError, RuntimeError):
-                    pass
-                if completed:
-                    self.endpoint.record_latency(time.monotonic() - t0)
+        effective = sampling.over(self.sampling) if sampling is not None else self.sampling
+        params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
+        req_messages = split_tool_images(without_cache_marks(messages))
+        fallback_instruction = output_schema.prompt_instruction() if output_schema is not None else ""
+        if output_schema is not None and not self.supports_structured_outputs():
+            req_messages = append_system_instruction(req_messages, fallback_instruction)
+        body: dict[str, object] = dict(model=self.name, messages=req_messages, stream=True, **params)
+        if output_schema is not None and self.supports_structured_outputs():
+            self.apply_output_schema(body, output_schema)
+        if (effective.effort and effective.effort in self.effort_levels()
+                and "reasoning_effort" not in self.rejected_params
+                and "reasoning_effort" not in body):
+            body["reasoning_effort"] = effective.effort
+        if tools:
+            body["tools"] = tools
+        if self._stream_usage:
+            body["stream_options"] = {"include_usage": True}
+        req_rep_cfg = self.repetition_config.for_request(
+            effort=effective.effort, max_tokens=effective.max_tokens, window_tokens=self.window.tokens,
+        )
+        async with self._acquire_stream(body, fallback_instruction=fallback_instruction) as resp:
+            async for event in self._read(resp, repetition_config=req_rep_cfg):
+                yield event
         if self._reprobe_pending:   # 第一個回應成功了：模型現在載入了，Ollama 的 /api/ps 有實際視窗可讀；在背景讀，不拖慢這一回合
             self._start_reprobe()
 
@@ -1185,9 +1186,7 @@ class OpenAIModel:
         cache_n: int | None = None
         finish_reason: str = ""
         done_flag = [False]
-        idle_timeout_s = (self.timeout_s if self.timeout_s and self.timeout_s > 0
-                          else float_constant("MODEL_REQUEST_TIMEOUT_S"))
-        chunks = _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=idle_timeout_s)
+        chunks = _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=self._idle_timeout_s())
         try:
             async for chunk in chunks:
                 u = chunk.get("usage")
@@ -1268,10 +1267,20 @@ def _build_usage_event(usage: dict[str, object], cache_n: int | None) -> Event:
                        sum_total=False)
 
 
+def _resolve_tool_call_index(
+    raw_idx: int | None, raw_id: str | None, raw_name: str | None, seen: dict[int, str],
+) -> int:
+    if raw_idx is not None:
+        return raw_idx
+    if raw_id and (hit := next((k for k, v in seen.items() if v == raw_id), None)) is not None:
+        return hit
+    if seen and not raw_id and not raw_name:
+        return next(reversed(seen))
+    return (max(seen) + 1) if seen else 0
+
+
 def _parse_tool_call_deltas(
-    raw_tool_calls: object,
-    seen: dict[int, str],
-    seen_names: dict[int, str] | None = None,
+    raw_tool_calls: object, seen: dict[int, str], seen_names: dict[int, str] | None = None,
 ) -> list[Event]:
     if raw_tool_calls is None:
         return []
@@ -1290,18 +1299,12 @@ def _parse_tool_call_deltas(
         fn = tc.get("function")
         if not isinstance(fn, dict):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function' must be an object")
-        raw_name = fn.get("name")
+        raw_name, raw_args = fn.get("name"), fn.get("arguments")
         if raw_name is not None and not isinstance(raw_name, str):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.name' must be a string")
-        raw_args = fn.get("arguments")
         if raw_args is not None and not isinstance(raw_args, str):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.arguments' must be a string")
-        if raw_idx is not None:
-            idx = raw_idx
-        elif seen and not raw_id and not raw_name:
-            idx = next(reversed(seen))
-        else:
-            idx = (max(seen) + 1) if seen else 0
+        idx = _resolve_tool_call_index(raw_idx, raw_id, raw_name, seen)
         extra = tc.get("extra_content")
         extra_dict = extra if isinstance(extra, dict) else None
         if idx not in seen:
@@ -1310,13 +1313,11 @@ def _parse_tool_call_deltas(
                 seen_names[idx] = raw_name or ""
             events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "", extra_content=extra_dict))
         elif raw_name:
-            if seen_names is None:
-                events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name, extra_content=extra_dict))
-            else:
-                prev_name = seen_names.get(idx, "")
-                if not prev_name or raw_name != prev_name:
+            prev_name = seen_names.get(idx, "") if seen_names is not None else ""
+            if seen_names is None or not prev_name or raw_name != prev_name:
+                if seen_names is not None:
                     seen_names[idx] = (prev_name + raw_name) if prev_name else raw_name
-                    events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name, extra_content=extra_dict))
+                events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name, extra_content=extra_dict))
         if raw_args:
             events.append(ToolCallArgsDelta(index=idx, text=raw_args))
     return events

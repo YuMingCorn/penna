@@ -36,7 +36,12 @@ from collections.abc import AsyncIterator
 
 import httpx
 
-from penna.model.client import ModelHTTPError, sse_chunks, usage_event
+from penna.model.client import (
+    ModelContentError,
+    ModelHTTPError,
+    sse_chunks,
+    usage_event,
+)
 from penna.model.providers.base import (
     ProviderModel,
     content_text,
@@ -48,6 +53,8 @@ from penna.model.sampling import Sampling, sanitize_extra_body
 from penna.model.structured import OutputSchema
 from penna.utils.events import (
     Event,
+    Notice,
+    StreamDone,
     TextDelta,
     ThinkingDelta,
     ToolCallArgsDelta,
@@ -113,7 +120,7 @@ class CodexModel(ProviderModel):
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
         reader = _ResponseReader((self.api_key,))
-        async for chunk in sse_chunks(resp, (self.api_key,)):
+        async for chunk in sse_chunks(resp, (self.api_key,), idle_timeout_s=self._idle_timeout_s()):
             for event in reader.feed(chunk):
                 yield event
             if reader.failure is not None:
@@ -283,7 +290,7 @@ class _ResponseReader:
             return [ThinkingDelta(text="\n\n")] if self.thinking_started else []   # 摘要的段落之間隔一行
         elif kind == "response.completed":
             self.done = True
-            return self._usage(ev)
+            return [*self._usage(ev), StreamDone(finish_reason="stop")]
         elif kind == "response.incomplete":
             return self._incomplete(ev)
         elif kind == "response.failed":
@@ -384,11 +391,17 @@ class _ResponseReader:
         details = response.get("incomplete_details") if isinstance(response, dict) else None
         reason = str(details.get("reason") or "") if isinstance(details, dict) else ""
         if reason == "max_output_tokens":
-            message = "回應在完成前被截斷：已達 max_output_tokens 上限（推理 token 也算在內）。"
-        elif reason == "content_filter":
+            self.done = True
+            return [
+                *self._usage(ev),
+                StreamDone(finish_reason="max_tokens"),
+                Notice(text="回應在完成前被截斷：已達 max_output_tokens 上限（推理 token 也算在內）。"),
+            ]
+        if reason == "content_filter":
             message = "回應被內容過濾器中止（content_filter）。"
-        else:
-            message = f"回應沒有完成（incomplete：{reason or '原因不明'}）。"
+            self.failure = ModelContentError(0, scrub_error_text(message, self.secrets))
+            return self._usage(ev)
+        message = f"回應沒有完成（incomplete：{reason or '原因不明'}）。"
         self.failure = ModelHTTPError(0, scrub_error_text(message, self.secrets))
         return self._usage(ev)     # 失敗前先把用量送出去，花掉的 token 還是要記帳
 
