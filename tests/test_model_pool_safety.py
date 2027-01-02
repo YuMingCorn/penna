@@ -11,7 +11,7 @@ import pytest
 import penna.model.pool as pool_mod
 from penna.config.defaults import set_constant_overrides
 from penna.context.settings import Settings
-from penna.model.breaker import CircuitBreaker
+from penna.model.breaker import BreakerTicket, CircuitBreaker
 from penna.model.client import ModelHTTPError, OpenAIModel
 from penna.model.dispatch import build_dispatch_snapshot
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
@@ -68,19 +68,23 @@ def test_breaker_overlapping_begin_ignores_none_token() -> None:
         cb = _open_half_open_breaker(clock)
 
         t1 = cb.begin()
-        assert isinstance(t1, int)
+        assert isinstance(t1, BreakerTicket)
+        assert t1.admitted is True
+        assert t1.is_trial is True
         assert cb.trial_in_flight is True
         assert cb.usable() is False
 
         t2 = cb.begin()
-        assert t2 is None
+        assert isinstance(t2, BreakerTicket)
+        assert t2.admitted is False
+        assert t2.is_trial is False
 
-        cb.release(None)
+        cb.release(t2)
         assert cb.trial_in_flight is True
-        assert cb.failure(None) is False
+        assert cb.failure(t2) is False
         assert cb.state() == "half-open"
         assert cb.trial_in_flight is True
-        assert cb.success(None) is False
+        assert cb.success(t2) is False
         assert cb.state() == "half-open"
         assert cb.trial_in_flight is True
 
@@ -97,13 +101,17 @@ def test_breaker_stale_generation_token_cannot_corrupt_newer_trial() -> None:
         cb = _open_half_open_breaker(clock)
 
         t1 = cb.begin()
-        assert isinstance(t1, int)
+        assert isinstance(t1, BreakerTicket)
+        assert t1.admitted is True
+        assert t1.is_trial is True
         cb.release(t1)
         assert cb.trial_in_flight is False
 
         t2 = cb.begin()
-        assert isinstance(t2, int)
-        assert t2 > t1
+        assert isinstance(t2, BreakerTicket)
+        assert t2.admitted is True
+        assert t2.is_trial is True
+        assert t2.generation > t1.generation
 
         cb.release(t1)
         assert cb.trial_in_flight is True
@@ -121,8 +129,10 @@ def test_breaker_stale_generation_token_cannot_corrupt_newer_trial() -> None:
         clock[0] += 10.0
         assert cb.state() == "half-open"
         t3 = cb.begin()
-        assert isinstance(t3, int)
-        assert t3 > t2
+        assert isinstance(t3, BreakerTicket)
+        assert t3.admitted is True
+        assert t3.is_trial is True
+        assert t3.generation > t2.generation
         assert cb.success(t1) is False
         assert cb.success(t2) is False
         assert cb.state() == "half-open"

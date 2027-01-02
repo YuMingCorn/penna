@@ -603,3 +603,48 @@ def compute_reload_routing(
     fb_items = raw_fb if isinstance(raw_fb, (list, tuple)) else ()
     new_fb = [str(n).strip() for n in fb_items if str(n or "").strip()]
     return new_routing, new_fb
+
+
+def parse_role_sampling(
+    raw_map: object,
+    errors: list[str],
+) -> dict[str, Sampling]:
+    """Parse per-role sampling overrides from settings into validated `Sampling` objects."""
+    role_sampling: dict[str, Sampling] = {}
+    if not isinstance(raw_map, Mapping):
+        return role_sampling
+    for role, raw in raw_map.items():
+        if role not in VALID_ROLES:
+            errors.append(f"models.sampling：未知角色 {role}；可用 {', '.join(VALID_ROLES)}")
+            continue
+        if not isinstance(raw, Mapping):
+            errors.append(f"models.sampling.{role}：設定必須是物件")
+            continue
+        try:
+            role_sampling[role] = Sampling.from_mapping(raw)
+        except ValueError as e:
+            errors.append(f"models.sampling.{role}：{e}")
+    return role_sampling
+
+
+def extend_unique(target: list[str], items: tuple[str, ...] | list[str]) -> None:
+    """Append items not already present in `target`, preserving order."""
+    for item in items:
+        if item not in target:
+            target.append(item)
+
+
+def format_node_reload_change(
+    name: str,
+    old_cfg: ModelNodeConfig | None,
+    new_cfg: ModelNodeConfig,
+) -> str:
+    """Format a human-readable reload changelog line for a single node update."""
+    if old_cfg is None:
+        return f"新增模型節點 {name}"
+    if old_cfg.max_concurrency != new_cfg.max_concurrency:
+        return (
+            f"更新模型節點 {name}（max_concurrency："
+            f"{old_cfg.max_concurrency or '自動'} → {new_cfg.max_concurrency or '自動'}）"
+        )
+    return f"更新模型節點 {name}"

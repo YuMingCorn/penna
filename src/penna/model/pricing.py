@@ -15,6 +15,9 @@ class ModelPricing:
 
 
 PRICES = MappingProxyType({
+    "claude-opus-4-8": ModelPricing(5.0, 25.0, 0.5),
+    "claude-opus-4-7": ModelPricing(5.0, 25.0, 0.5),
+    "claude-opus-4-6": ModelPricing(5.0, 25.0, 0.5),
     "claude-opus-4-5": ModelPricing(5.0, 25.0, 0.5),
     "claude-opus-5": ModelPricing(5.0, 25.0, 0.5),
     "claude-opus": ModelPricing(15.0, 75.0, 1.5),
@@ -54,9 +57,15 @@ PRICES = MappingProxyType({
 LOCAL_MARKERS = ("local", "ollama", "llama.cpp", "llamacpp", "lmstudio", "gguf", "vllm", "localhost", "127.0.0.1")
 
 
+def _is_local_model(name: str) -> bool:
+    return any(m in name for m in LOCAL_MARKERS)
+
+
 def lookup_pricing(model_name: str) -> ModelPricing | None:
-    """依模型名稱查出最長前綴／子字串匹配的每百萬 token 價格；未收錄回 None。"""
+    """依模型名稱查出最長前綴／子字串匹配的每百萬 token 價格；本機或未收錄回 None。"""
     name = (model_name or "").lower()
+    if _is_local_model(name):
+        return None
     hits = [k for k in PRICES if k in name]
     if not hits:
         return None
@@ -65,11 +74,11 @@ def lookup_pricing(model_name: str) -> ModelPricing | None:
 
 def format_rate_per_mtok(model_name: str) -> str:
     """格式化模型單價（每百萬 token 美元），供 /usage 顯示。"""
+    name = (model_name or "").lower()
+    if _is_local_model(name):
+        return "$0 / 1M tokens (local)"
     price = lookup_pricing(model_name)
     if price is None:
-        name = (model_name or "").lower()
-        if any(m in name for m in LOCAL_MARKERS):
-            return "$0 / 1M tokens (local)"
         return "未收錄定價"
     base = f"${price.input_per_mtok:g} / ${price.output_per_mtok:g} per 1M tokens (in/out)"
     if price.cached_input_per_mtok > 0:
@@ -81,10 +90,12 @@ def estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: in
                       cached_tokens: int = 0) -> float | None:
     """cached_tokens 是 prompt_tokens 裡命中快取的部分。本機模型回 0.0，認不得的模型回 None。
     價格表裡最長、且是模型名稱子字串的鍵勝出。"""
+    name = (model_name or "").lower()
+    if _is_local_model(name):
+        return 0.0
     price = lookup_pricing(model_name)
     if price is None:
-        name = (model_name or "").lower()
-        return 0.0 if any(m in name for m in LOCAL_MARKERS) else None
+        return None
     cached = max(0, min(cached_tokens or 0, prompt_tokens or 0))
     fresh = max(0, (prompt_tokens or 0) - cached)
     return (fresh * price.input_per_mtok + cached * price.cached_input_per_mtok

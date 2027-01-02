@@ -86,6 +86,7 @@ class ProviderModel(OpenAIModel):
         )
         if not self.name:
             self.name = self.default_model
+        self.window_default = self.window_for(self.name)
 
     # --- 子類別要實作的部分 -------------------------------------------------
     def auth_headers(self) -> dict[str, str]:
@@ -118,6 +119,7 @@ class ProviderModel(OpenAIModel):
     async def resolve_name(self) -> str:
         if not self.name:
             self.name = self.default_model
+        self.window_default = self.window_for(self.name)
         return self.name
 
     def full_name(self, name: str) -> str:
@@ -134,12 +136,6 @@ class ProviderModel(OpenAIModel):
             return f"{self.provider} 說沒有這個模型（HTTP 404）"
         return ""
 
-    def probe_url(self) -> str:
-        return f"{self.base_url.rstrip('/')}/models"
-
-    def probe_headers(self) -> dict[str, str]:
-        return self.auth_headers()
-
     def probe_models(self, body: dict[str, object]) -> tuple[str, ...]:
         raw = body.get("data")
         if not isinstance(raw, list):
@@ -153,84 +149,67 @@ class ProviderModel(OpenAIModel):
         window = self.window_for(self.name)
         resolved_url = (self.base_url or "").strip().rstrip("/")
         default_url = (self.default_base_url or "").strip().rstrip("/")
+
+        def _result(
+            *,
+            models: tuple[str, ...] = fallback_models,
+            latency_ms: float = 0.0,
+            healthy: bool = False,
+            error: str = "",
+        ) -> EngineProbe:
+            return EngineProbe(
+                dialect="generic", source="setting", context_tokens=window, context_exact=True,
+                models=models, latency_ms=latency_ms, healthy=healthy, error=error,
+            )
+
         if (
             is_placeholder_api_key(self.api_key)
             and not is_local_or_private_host(resolved_url)
             and resolved_url == default_url
         ):
-            return EngineProbe(
-                dialect="generic", source="setting", context_tokens=window, context_exact=True,
-                models=fallback_models, latency_ms=0.0, healthy=False, error="缺少 API Key",
-            )
+            return _result(error="缺少 API Key")
         t0 = time.perf_counter()
         try:
-            async with httpx.AsyncClient(headers=self.probe_headers(), transport=self.transport,
+            async with httpx.AsyncClient(headers=self.auth_headers(), transport=self.transport,
                                          timeout=effective_timeout) as c:
-                resp = await c.get(self.probe_url())
+                resp = await c.get(f"{resolved_url}/models")
         except httpx.HTTPError as exc:
             elapsed = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
-            return EngineProbe(
-                dialect="generic", source="setting", context_tokens=window, context_exact=True,
-                models=fallback_models, latency_ms=elapsed, healthy=False,
-                error=probe_exception_error(exc, effective_timeout, self._without_key),
-            )
+            return _result(latency_ms=elapsed, error=probe_exception_error(exc, effective_timeout, self._without_key))
         elapsed = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
         if not (200 <= resp.status_code < 300):
-            return EngineProbe(
-                dialect="generic", source="setting", context_tokens=window, context_exact=True,
-                models=fallback_models, latency_ms=elapsed, healthy=False,
-                error=probe_http_error(resp.status_code),
-            )
+            return _result(latency_ms=elapsed, error=probe_http_error(resp.status_code))
         try:
             body = loads_untrusted(resp.content)
         except ValueError:
-            return EngineProbe(
-                dialect="generic", source="setting", context_tokens=window, context_exact=True,
-                models=fallback_models, latency_ms=elapsed, healthy=False, error="無效的 JSON 回應",
-            )
+            return _result(latency_ms=elapsed, error="無效的 JSON 回應")
         if not isinstance(body, dict):
-            return EngineProbe(
-                dialect="generic", source="setting", context_tokens=window, context_exact=True,
-                models=fallback_models, latency_ms=elapsed, healthy=False, error="回應格式不正確（非 JSON 物件）",
-            )
-        models = self.probe_models(body) or fallback_models
-        return EngineProbe(
-            dialect="generic", source="setting", context_tokens=window, context_exact=True,
-            models=models, latency_ms=elapsed, healthy=True, error="",
-        )
+            return _result(latency_ms=elapsed, error="回應格式不正確（非 JSON 物件）")
+        return _result(models=self.probe_models(body) or fallback_models, latency_ms=elapsed, healthy=True)
 
     async def stream(self, messages: list[dict[str, object]], tools: list[dict[str, object]], *,
                      sampling: Sampling | None = None,
                      output_schema: OutputSchema | None = None) -> AsyncIterator[Event]:
         await self.resolve_name()
-        async with self.semaphore:
-            effective = sampling.over(self.sampling) if sampling is not None else self.sampling
-            body = self.build_body(messages, tools, effective)
-            for key in self.rejected_params:
-                body.pop(key, None)
-            fallback_instruction = ""
-            if output_schema is not None:
-                fallback_instruction = output_schema.prompt_instruction()
-                if self.supports_structured_outputs():
-                    self.apply_output_schema(body, output_schema)
-                else:
-                    self._inject_fallback_instruction(body, fallback_instruction)
-            provider_window = self.window_for(self.name)
-            window_tokens = min(self.window.tokens, provider_window) if provider_window > 0 else self.window.tokens
-            req_rep_cfg = self.repetition_config.for_request(
-                effort=effective.effort,
-                max_tokens=effective.max_tokens,
-                window_tokens=window_tokens,
-            )
-            resp = await self._open_stream(body, self.request_path(), fallback_instruction=fallback_instruction)
-            try:
-                async for event in self._guarded(self.parse_stream(resp), repetition_config=req_rep_cfg):
-                    yield event
-            finally:
-                try:
-                    await resp.aclose()
-                except (httpx.HTTPError, OSError, RuntimeError):
-                    pass
+        effective = sampling.over(self.sampling) if sampling is not None else self.sampling
+        body = self.build_body(messages, tools, effective)
+        for key in self.rejected_params:
+            body.pop(key, None)
+        fallback_instruction = ""
+        if output_schema is not None:
+            fallback_instruction = output_schema.prompt_instruction()
+            if self.supports_structured_outputs():
+                self.apply_output_schema(body, output_schema)
+            else:
+                self._inject_fallback_instruction(body, fallback_instruction)
+        provider_window = self.window_for(self.name)
+        window_tokens = min(self.window.tokens, provider_window) if provider_window > 0 else self.window.tokens
+        req_rep_cfg = self.repetition_config.for_request(
+            effort=effective.effort, max_tokens=effective.max_tokens, window_tokens=window_tokens,
+        )
+        async with self._acquire_stream(body, self.request_path(), fallback_instruction=fallback_instruction) as resp:
+            async for event in self._guarded(self.parse_stream(resp), repetition_config=req_rep_cfg):
+                yield event
 
     async def _guarded(self, events: AsyncIterator[Event], *,
                        repetition_config: RepetitionConfig | None = None) -> AsyncIterator[Event]:

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from penna.model.client import ModelClient, unwrap_model_endpoint
+from penna.model.client import ModelClient, unwrap_model, unwrap_model_endpoint
 from penna.model.dialect import dialect_kv_isolated
 from penna.model.endpoint import (
     Endpoint,
@@ -16,6 +16,7 @@ from penna.model.endpoint import (
     model_latency_ms,
 )
 from penna.model.node_config import ModelNodeConfig, RoleRouting
+from penna.model.scheduler_core import scheduler_endpoint_key
 from penna.model.tiers import normalize_tier, parse_tier_hint
 
 WORKLOAD_ROLES: dict[str, str] = {
@@ -513,26 +514,20 @@ def _select_tiered_auxiliary(
     if deferrable:
         return None
 
-    usable_t1_any = [n for n in pool.models if pool.configs[n].tier == "tier1" and snap.usable[n]]
-    if usable_t1_any:
-        speed_map = snap.speed_map_for(usable_t1_any)
-        if speed_map is not None:
-            chosen = min(
-                usable_t1_any,
-                key=lambda n: (
-                    snap.wait_ms(n, speed_map),
-                    0 if n == snap.lead_name else 1,
-                    snap.order_map[n],
-                ),
-            )
-        else:
-            chosen = snap.lead_name if snap.lead_name in usable_t1_any else usable_t1_any[0]
+    if usable_t1:
+        chosen = _pick_best_aux_node(usable_t1, snap, prefer_lead=prefer_lead)
         return _make_decision(
             pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
         )
     if usable_t2:
         return _make_decision(
             pool, snap, usable_t2[0], role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_queue",
+        )
+    usable_t1_any = [n for n in pool.models if pool.configs[n].tier == "tier1" and snap.usable[n]]
+    if usable_t1_any:
+        chosen = _pick_best_aux_node(usable_t1_any, snap, prefer_lead=prefer_lead)
+        return _make_decision(
+            pool, snap, chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
         )
     usable_any = [n for n in pool.models if snap.usable[n]]
     chosen = usable_any[0] if usable_any else snap.lead_name
@@ -755,3 +750,53 @@ def pool_slot_summary(pool: DispatchPool) -> tuple[int, int, int]:
             int(getattr(bg_sem, "active", 0) or 0),
         )
     return (active_bg, max_bg, total)
+
+
+def resolve_scheduler_target(
+    pool: DispatchPool,
+    model: object,
+) -> tuple[str, int, bool]:
+    """Return `(endpoint_key, capacity, kv_isolated)` for the endpoint scheduler."""
+    if model is None:
+        return "", 1, True
+    ep = unwrap_model_endpoint(model)
+    kv_isolated = dialect_kv_isolated(model, ep)
+    raw_model = unwrap_model(model)
+    if ep is None:
+        base_url = getattr(raw_model, "base_url", "")
+        key = scheduler_endpoint_key(base_url) if isinstance(base_url, str) and base_url else ""
+        raw_conc = getattr(raw_model, "concurrency_setting", None)
+        cap = max(1, int(raw_conc)) if isinstance(raw_conc, int) and raw_conc > 0 else 1
+        return key, cap, kv_isolated
+    key = ""
+    if ep.members:
+        member_url = getattr(ep.members[0], "base_url", "")
+        if isinstance(member_url, str) and member_url:
+            key = scheduler_endpoint_key(member_url)
+    if not key:
+        raw_url = getattr(raw_model, "base_url", "")
+        if isinstance(raw_url, str) and raw_url:
+            key = scheduler_endpoint_key(raw_url)
+    if not key:
+        key = f"endpoint:{id(ep)}"
+    if ep.has_known_slots:
+        cap = max(1, int(ep.semaphore.limit))
+    elif ep.reported_slots:
+        cap = max(1, int(ep.reported_slots))
+    else:
+        conc = getattr(raw_model, "concurrency_setting", None)
+        if isinstance(conc, int) and conc > 0:
+            cap = conc
+        else:
+            node_cap = next(
+                (
+                    cfg.max_concurrency
+                    for name, cfg in pool.configs.items()
+                    if (pool.models.get(name) is model or unwrap_model_endpoint(pool.models.get(name)) is ep)
+                    and cfg.max_concurrency is not None
+                    and cfg.max_concurrency > 0
+                ),
+                None,
+            )
+            cap = max(1, int(node_cap)) if node_cap is not None else 1
+    return key, cap, kv_isolated

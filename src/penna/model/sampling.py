@@ -14,12 +14,31 @@ SAMPLING_KEYS = STANDARD_FIELDS + SERVER_FIELDS + ("extra_body", "effort")
 RESERVED_BODY_KEYS: frozenset[str] = frozenset({
     "model",
     "messages",
+    "input",
+    "contents",
     "system",
     "instructions",
     "systemInstruction",
     "stream",
     "tools",
 })
+
+
+def _merge_extra_body(
+    base: Mapping[str, object] | None,
+    override: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Recursively merge nested extra_body dicts without mutating either input."""
+    if not base and not override:
+        return None
+    merged: dict[str, object] = dict(base or {})
+    for k, v in (override or {}).items():
+        existing = merged.get(k)
+        if isinstance(existing, Mapping) and isinstance(v, Mapping):
+            merged[k] = _merge_extra_body(existing, v)
+        else:
+            merged[k] = v
+    return merged or None
 
 
 def _is_finite_json(value: object) -> bool:
@@ -70,7 +89,7 @@ class Sampling:
     effort: str | None = None
 
     def over(self, base: "Sampling") -> "Sampling":
-        merged_extra = {**(base.extra_body or {}), **(self.extra_body or {})} or None
+        merged_extra = _merge_extra_body(base.extra_body, self.extra_body)
         return Sampling(
             temperature=base.temperature if self.temperature is None else self.temperature,
             top_p=base.top_p if self.top_p is None else self.top_p,
@@ -181,21 +200,27 @@ def parse_sampling(where: str, raw: Mapping[str, object], errors: list[str]) -> 
     return replace(Sampling.from_mapping(valid), temperature=None)
 
 
+def _parse_int(raw: object) -> int | None:
+    """Parse a finite non-boolean integer value, returning None on invalid input."""
+    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        return None
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def parse_limit(where: str, raw: object, errors: list[str]) -> int | None:
     """Parse a positive integer concurrency limit, rejecting booleans and non-finite values."""
     if raw in (None, ""):
         return None
-    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+    val = _parse_int(raw)
+    if val is None:
         errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
         return None
-    if not isinstance(raw, (int, float, str, bytes, bytearray)):
-        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-        return None
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
-        return None
+    return max(1, val)
 
 
 def parse_timeout(where: str, raw: object, errors: list[str]) -> float | None:
@@ -222,15 +247,8 @@ def parse_context_tokens(where: str, raw: object, errors: list[str]) -> int:
     """Parse a node context window size (`0` = unset, otherwise integer >= 1024)."""
     if raw in (None, ""):
         return 0
-    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
-        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
-        return 0
-    if not isinstance(raw, (int, float, str, bytes, bytearray)):
-        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
-        return 0
-    try:
-        val = int(raw)
-    except (TypeError, ValueError, OverflowError):
+    val = _parse_int(raw)
+    if val is None:
         errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
         return 0
     if val == 0:

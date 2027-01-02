@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -280,9 +280,9 @@ class FanoutGroup:
                     on_acquired()
                 yield ind_lease
         finally:
-            ind_lease.release()
             self._active_count = max(0, self._active_count - 1)
             self._update_prefix(prefix_hash)
+            ind_lease.release()
             self._wake()
 
     def close(self) -> None:
@@ -311,6 +311,7 @@ class EndpointScheduler:
         self._event_sink = event_sink
         self._listeners: list[SchedulerEventSink] = []
         self._generation = 0
+        self._endpoint_generations: dict[str, int] = {}
         self._queues: dict[tuple[int, str], EndpointQueue] = {}
 
     @property
@@ -319,7 +320,11 @@ class EndpointScheduler:
 
     @property
     def generation(self) -> int:
-        return self._generation
+        return max(self._generation, max(self._endpoint_generations.values(), default=0))
+
+    def generation_for(self, endpoint_key: str) -> int:
+        """Return the active scheduling generation for `endpoint_key`."""
+        return max(self._generation, self._endpoint_generations.get(endpoint_key, 0))
 
     @property
     def aging_threshold_s(self) -> float:
@@ -352,51 +357,64 @@ class EndpointScheduler:
             except (RuntimeError, ValueError, TypeError, OSError, LookupError, AttributeError):
                 logger.debug("scheduler event listener failed", exc_info=True)
 
-    def _get_queue(self, generation: int, key: str, capacity: int) -> EndpointQueue:
+    def _get_queue(
+        self,
+        generation: int,
+        key: str,
+        capacity: int,
+        *,
+        preserve_existing_capacity: bool = False,
+    ) -> EndpointQueue:
         qkey = (generation, key)
         q = self._queues.get(qkey)
         if q is None:
             q = EndpointQueue(self, generation, key, capacity)
             self._queues[qkey] = q
-        else:
+        elif not preserve_existing_capacity:
             q.set_capacity(capacity)
         return q
 
     def _cleanup_queue_if_stale(self, q: EndpointQueue) -> None:
-        if q.generation < self._generation and not q.active_leases and not q.waiters:
+        if q.generation < self.generation_for(q.key) and not q.active_leases and not q.waiters:
             q._cancel_idle_timer()
             self._queues.pop((q.generation, q.key), None)
 
-    def advance_generation(self) -> int:
-        """Advance scheduler generation on pool hot-reload; existing leases drain on old queues."""
-        self._generation += 1
+    def advance_generation(self, endpoint_keys: Iterable[str] | None = None) -> int:
+        """Advance scheduler generation globally or for specific `endpoint_keys`; existing leases drain on old queues."""
+        next_gen = self.generation + 1
+        if endpoint_keys is None:
+            self._generation = next_gen
+        else:
+            for key in endpoint_keys:
+                if key:
+                    self._endpoint_generations[key] = next_gen
         for (gen, key), q in list(self._queues.items()):
-            if gen < self._generation and not q.active_leases and not q.waiters:
+            if gen < self.generation_for(key) and not q.active_leases and not q.waiters:
                 q._cancel_idle_timer()
                 self._queues.pop((gen, key), None)
-        return self._generation
+        return next_gen
 
     def active_count(self, endpoint_key: str) -> int:
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         return 0 if q is None else q.active_total
 
     def queue_depth(self, endpoint_key: str) -> int:
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         if q is None:
             return 0
         q._drop_done_waiters()
         return len(q.waiters)
 
     def last_prefix_hash(self, endpoint_key: str) -> str:
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         return "" if q is None else q.last_prefix_hash
 
     def last_activity_at(self, endpoint_key: str) -> float:
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         return 0.0 if q is None else q.last_activity_at
 
     def active_foreground_count(self, endpoint_key: str) -> int:
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         return 0 if q is None else q.active_foreground_count
 
     def is_busy(
@@ -407,12 +425,12 @@ class EndpointScheduler:
         capacity: int = 1,
         kv_isolated: bool = False,
     ) -> bool:
+        del capacity  # Read-only query; never mutate live queue capacity.
         if kv_isolated or not endpoint_key:
             return False
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         if q is None:
             return False
-        q.set_capacity(capacity)
         return not q.can_acquire_immediately(priority, now=self._clock())
 
     def can_run_idle(
@@ -426,7 +444,7 @@ class EndpointScheduler:
         """Return True when a P3 IDLE job may start immediately on `endpoint_key`."""
         if kv_isolated or not endpoint_key:
             return True
-        q = self._queues.get((self._generation, endpoint_key))
+        q = self._queues.get((self.generation_for(endpoint_key), endpoint_key))
         if q is None:
             return True
         eff_idle = self.idle_threshold_s if idle_threshold_s is None else max(0.0, float(idle_threshold_s))
@@ -459,7 +477,7 @@ class EndpointScheduler:
                 task_id=task_id,
             )
         eff_idle = self.idle_threshold_s if idle_threshold_s is None else max(0.0, float(idle_threshold_s))
-        q = self._get_queue(self._generation, endpoint_key, capacity)
+        q = self._get_queue(self.generation_for(endpoint_key), endpoint_key, capacity)
         now = self._clock()
         if not q.can_acquire_immediately(
             Priority.P3,
@@ -567,7 +585,7 @@ class EndpointScheduler:
                 return
 
         eff_idle = self.idle_threshold_s if idle_threshold_s is None else max(0.0, float(idle_threshold_s))
-        q = self._get_queue(self._generation, endpoint_key, eff_cap)
+        q = self._get_queue(self.generation_for(endpoint_key), endpoint_key, eff_cap)
         now = self._clock()
         lease = TaskLease(
             self,

@@ -28,6 +28,7 @@ from urllib.parse import quote
 import httpx
 
 from penna.model.client import (
+    ModelContentError,
     ModelHTTPError,
     safe_token_count,
     sse_chunks,
@@ -234,6 +235,22 @@ class GeminiModel(ProviderModel):
             return ()
         return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
 
+    @classmethod
+    def capabilities_for(cls, model_name: str) -> tuple[frozenset[str], tuple[str, ...]]:
+        """Return `(supported_decoding_params, effort_levels)` for a Gemini model name."""
+        params = {"max_tokens", "seed", "presence_penalty"}
+        if not _ignores_sampling(model_name):
+            params.update(("temperature", "top_p", "top_k"))
+        if _supports_thinking(model_name):
+            levels = (
+                GEMINI3_EFFORT_LEVELS
+                if _uses_thinking_level(model_name)
+                else tuple(GEMINI25_EFFORT_BUDGETS)
+            )
+            params.add("effort")
+            return frozenset(params), levels
+        return frozenset(params), ()
+
     def apply_output_schema(self, body: dict[str, object], output_schema: OutputSchema) -> None:
         gen_cfg = body.setdefault("generationConfig", {})
         if isinstance(gen_cfg, dict):
@@ -255,7 +272,7 @@ class GeminiModel(ProviderModel):
         system, rest = system_text(messages)
         contents = self._contents(rest)
         if not contents:
-            raise ModelHTTPError(0, "沒有可以送給 Gemini 的內容：訊息清單是空的，或只有空白訊息。")
+            raise ModelContentError(0, "沒有可以送給 Gemini 的內容：訊息清單是空的，或只有空白訊息。")
         body: dict[str, object] = {"contents": contents}
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
@@ -362,7 +379,7 @@ class GeminiModel(ProviderModel):
         calls = 0                       # 工具呼叫的序號，跨 chunk 累計
         finish = ""
         failure = ""
-        async for chunk in sse_chunks(resp, (self.api_key,)):
+        async for chunk in sse_chunks(resp, (self.api_key,), idle_timeout_s=self._idle_timeout_s()):
             meta = chunk.get("usageMetadata")
             if isinstance(meta, dict):
                 usage = meta
@@ -411,7 +428,7 @@ class GeminiModel(ProviderModel):
                 cached_tokens=usage.get("cachedContentTokenCount"),
             )
         if failure:
-            raise ModelHTTPError(0, failure)
+            raise ModelContentError(0, failure)
         if not finish:
             raise ModelHTTPError(0, "Gemini 的串流在收到 finishReason 之前就中斷了，回應不完整（連線被切斷）。")
         if finish in _TRUNCATED:
