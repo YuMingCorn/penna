@@ -193,6 +193,25 @@ async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) 
                     await aclose()
 
 
+async def _iter_stream_in_context(
+    stream: AsyncIterator[ev.Event], scoped_cb: RetryCallback | None, *, suppress_connect_budget: bool,
+) -> AsyncIterator[ev.Event]:
+    """Bind retry callback and connect budget strictly around `__anext__`/`aclose`, never across `yield`."""
+    ait, zero_budget = stream.__aiter__(), suppress_connect_budget
+    try:
+        while True:
+            with bind_retry_callback(scoped_cb), bind_connect_retry_budget(0.0) if zero_budget else nullcontext():
+                try:
+                    event = await ait.__anext__()
+                except StopAsyncIteration:
+                    return
+            yield event
+    finally:
+        if callable(aclose := getattr(stream, "aclose", None)):
+            with bind_retry_callback(scoped_cb), bind_connect_retry_budget(0.0) if zero_budget else nullcontext():
+                await aclose()
+
+
 class RoleModel:
     """View wrapping a model instance with role-specific sampling overrides and slot priority."""
 
@@ -1158,9 +1177,9 @@ class ModelPool:
                 budget_ctx = bind_connect_retry_budget(0.0) if has_fallback else nullcontext()
                 with bind_retry_callback(scoped_cb), budget_ctx:
                     stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
-                    async for event in stream:
-                        emitted = True
-                        yield event
+                async for event in _iter_stream_in_context(stream, scoped_cb, suppress_connect_budget=has_fallback):
+                    emitted = True
+                    yield event
                 outcome_recorded = True
                 if br.success(ticket):
                     for n in say(f"節點 {node_name} 已恢復，繼續使用"):

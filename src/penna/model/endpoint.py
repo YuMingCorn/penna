@@ -349,11 +349,15 @@ class Endpoint:
         self.slots_cache.live_reservations.discard(reservation_id)
 
     def clear_slots_cache(self) -> None:
-        """Reset live /slots cache, negative cache, and cooldown (on explicit probe or node edit)."""
-        in_flight = self.slots_cache.in_flight
-        if in_flight is not None and not in_flight.done():
-            in_flight.cancel()
-        self.slots_cache = SlotsProbeCache()
+        """Reset live /slots cache, negative cache, and cooldown while preserving monotonic reservation IDs."""
+        old = self.slots_cache
+        if old.in_flight is not None and not old.in_flight.done():
+            old.in_flight.cancel()
+        self.slots_cache = SlotsProbeCache(
+            next_reservation_id=old.next_reservation_id,
+            snapshot_reservation_watermark=old.next_reservation_id,
+            live_reservations=set(old.live_reservations),
+        )
 
     def free_slots_for_bg(
         self,

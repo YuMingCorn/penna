@@ -630,11 +630,11 @@ class TaskLease:
                 except asyncio.CancelledError:
                     pass
             if released_for_human and not cancelled and not self._released:
-                await self._reacquire_as_p0(priority=eff_reacquire)
+                await self._reacquire(priority=eff_reacquire)
                 if on_reacquire is not None:
                     on_reacquire()
 
-    async def _reacquire_as_p0(self, *, priority: Priority = Priority.P0) -> None:
+    async def _reacquire(self, *, priority: Priority = Priority.P0) -> None:
         q = self._scheduler._get_queue(
             self._scheduler.generation_for(self.endpoint_key),
             self.endpoint_key,

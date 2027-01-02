@@ -133,13 +133,18 @@ class CircuitBreaker:
         if not self._accepts(ticket):
             return False
         was_open = self.opened_at is not None
+        is_admin = isinstance(ticket, _UnsetToken)
+        is_trial = isinstance(ticket, BreakerTicket) and ticket.is_trial
         self._trial_gen = None
-        self.generation += 1
         self.failures += 1
         if was_open:
             self.opened_at = self.clock()
+            self.generation += 1
             return False
         if self.failures >= int_constant("MODEL_BREAKER_FAILURES"):
             self.opened_at = self.clock()
+            self.generation += 1
             return True
+        if is_admin or is_trial:
+            self.generation += 1
         return False

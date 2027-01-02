@@ -1129,8 +1129,7 @@ class OpenAIModel:
     async def _acquire_stream(self, body: dict[str, object], path: str = "chat/completions", *,
                               fallback_instruction: str = "") -> AsyncIterator[httpx.Response]:
         """Hold endpoint semaphore strictly around active HTTP I/O + SSE reading, never across retry sleeps."""
-        t0 = time.monotonic()
-        completed = False
+        t0, completed = time.monotonic(), False
         resp = await self._open_stream(body, path, fallback_instruction=fallback_instruction, hold_semaphore=True)
         try:
             yield resp
@@ -1140,7 +1139,8 @@ class OpenAIModel:
                 await resp.aclose()
             except (httpx.HTTPError, OSError, RuntimeError):
                 pass
-            self.semaphore.release()
+            finally:
+                self.semaphore.release()
             if completed:
                 self.endpoint.record_latency(time.monotonic() - t0)
 

@@ -14,6 +14,7 @@ from penna.context.settings import Settings
 from penna.model.breaker import CircuitBreaker, is_failover_error
 from penna.model.capabilities import capabilities_for_node
 from penna.model.client import (
+    _CONNECT_RETRY_BUDGET_OVERRIDE,
     ModelContentError,
     ModelHTTPError,
     OpenAIModel,
@@ -108,6 +109,19 @@ def test_breaker_allow_open_records_recovery_for_forced_fallback() -> None:
     assert forced.admitted is True
     assert cb.success(forced) is True
     assert cb.state() == "closed"
+
+
+def test_breaker_concurrent_failure_storm_in_closed_state_opens_breaker() -> None:
+    now = 100.0
+    cb = CircuitBreaker(lambda: now)
+    threshold = int_constant("MODEL_BREAKER_FAILURES")
+    # Multiple concurrent requests all acquire tickets in closed generation 0.
+    tickets = [cb.begin() for _ in range(threshold + 3)]
+    results = [cb.failure(t) for t in tickets]
+    assert cb.state() == "open"
+    assert results[:threshold] == [False] * (threshold - 1) + [True]
+    # Trailing failures from the pre-open generation are ignored once breaker opens.
+    assert results[threshold:] == [False, False, False]
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +265,35 @@ def test_bind_connect_retry_budget_is_task_local_and_non_mutating() -> None:
     assert model._connect_retry_budget(err) > 0.0
 
 
+def test_acquire_stream_releases_semaphore_when_resp_aclose_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        body = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"}, request=request)
+
+    async def _run() -> None:
+        model = OpenAIModel(
+            base_url="http://127.0.0.1:9997/v1",
+            api_key="local",
+            model="m",
+            max_concurrency=1,
+            transport=httpx.MockTransport(_handler),
+        )
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                async with model._acquire_stream({"model": "m", "messages": [], "stream": True}) as resp:
+                    async def _cancel_close() -> None:
+                        raise asyncio.CancelledError
+
+                    monkeypatch.setattr(resp, "aclose", _cancel_close)
+            assert model.endpoint.semaphore.active == 0
+        finally:
+            await model.aclose()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 4. Endpoint.refresh_live_slots watermark ABA race & keyword-only timeout_s
 # ---------------------------------------------------------------------------
@@ -296,6 +339,29 @@ def test_endpoint_key_normalizes_loopback_and_default_ports_preserving_path() ->
     assert endpoint_key("http://localhost:80/v1/") == endpoint_key("http://127.0.0.1/v1")
     assert endpoint_key("https://api.example.com:443/custom/v1") == endpoint_key("https://api.example.com/custom/v1/")
     assert endpoint_key("http://127.0.0.1:8080/a") != endpoint_key("http://127.0.0.1:8080/b")
+
+
+def test_clear_slots_cache_preserves_monotonic_reservation_ids() -> None:
+    ep = Endpoint()
+    ep.semaphore.set_limit(2)
+    ep.subagent_semaphore.set_limit(2)
+    r1 = ep.reserve()
+    ep.clear_slots_cache()
+    r2 = ep.reserve()
+
+    # Simulate snapshot taken right before r2 (watermark before r2)
+    ep.slots_cache.server_free = 1
+    ep.slots_cache.fetched_at = 1_000_000_000.0
+    ep.slots_cache.snapshot_reservation_watermark = r1._reservation_id
+    assert r2._reservation_id > r1._reservation_id
+    assert ep.slots_cache.reserved_since_snapshot == 1
+    assert ep.free_slots_for_bg(shared_with_lead=False, now=1_000_000_000.0) == 0
+    # Releasing pre-clear r1 must NEVER collide with or discard post-clear r2.
+    r1.release()
+    assert ep.slots_cache.reserved_since_snapshot == 1
+    assert ep.free_slots_for_bg(shared_with_lead=False, now=1_000_000_000.0) == 0
+    r2.release()
+    assert ep.slots_cache.reserved_since_snapshot == 0
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +649,47 @@ def test_pool_reload_from_settings_reloads_role_sampling() -> None:
     assert any("角色取樣" in c for c in changes)
     lead_after = pool.for_role("lead")
     assert getattr(lead_after, "overrides", Sampling()).top_p == 0.75
+
+
+def test_pool_stream_chain_does_not_leak_connect_budget_contextvar_across_yield() -> None:
+    class _TwoEventModel:
+        name = "m"
+
+        async def stream(
+            self,
+            messages: list[dict[str, object]],
+            tools: list[dict[str, object]],
+        ) -> AsyncIterator[ev.Event]:
+            del messages, tools
+            assert _CONNECT_RETRY_BUDGET_OVERRIDE.get() == 0.0
+            yield ev.TextDelta(text="chunk1")
+            yield ev.TextDelta(text="chunk2")
+
+    pool = ModelPool(
+        {
+            "p": ModelNodeConfig(name="p", base_url="http://127.0.0.1:9915/v1", model="m1"),
+            "b": ModelNodeConfig(name="b", base_url="http://127.0.0.1:9916/v1", model="m2"),
+        },
+        RoleRouting(lead="p"),
+        fallback_order=["b"],
+        instances={"p": _TwoEventModel(), "b": _OkModel()},
+    )
+
+    async def _run() -> None:
+        observed_in_caller: list[float | None] = []
+        stream = pool.stream_role("lead", [{"role": "user", "content": "hi"}], [])
+        async for event in stream:
+            if isinstance(event, ev.TextDelta):
+                observed_in_caller.append(_CONNECT_RETRY_BUDGET_OVERRIDE.get())
+                break
+        # Even after early break before exhausting/closing the generator, ContextVar must not leak.
+        assert observed_in_caller == [None]
+        assert _CONNECT_RETRY_BUDGET_OVERRIDE.get() is None
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await aclose()
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

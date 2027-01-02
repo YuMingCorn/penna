@@ -17,7 +17,7 @@ from penna.config.specs import CONFIG_SPECS, SAMPLING_SPECS
 from penna.context.settings import save_local_node
 from penna.model.client import OpenAIModel
 from penna.model.dialect import EngineProbe
-from penna.model.endpoint import Endpoint, SlotReservation
+from penna.model.endpoint import Endpoint
 from penna.model.pool import (
     ModelNodeConfig,
     ModelPool,
@@ -404,7 +404,7 @@ def test_endpoint_refresh_invalidates_slots_cache_on_limit_change() -> None:
 
 def test_slot_reservation_rejects_hold_after_release() -> None:
     ep = Endpoint()
-    res = SlotReservation(ep, ep.slots_cache.generation)
+    res = ep.reserve()
     res.release()
 
     async def _reenter() -> None:

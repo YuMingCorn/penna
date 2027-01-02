@@ -12,8 +12,8 @@ from pathlib import Path
 from penna.context.session import Session
 from penna.context.settings import Settings
 from penna.model.client import OpenAIModel
-from penna.model.dispatch import pick_subagent_node
-from penna.model.endpoint import Endpoint, build_speed_map
+from penna.model.dispatch import build_dispatch_snapshot, pick_subagent_node
+from penna.model.endpoint import Endpoint
 from penna.model.node_config import ModelNodeConfig, RoleRouting
 from penna.model.pool import ModelPool
 from penna.model.scheduler import (
@@ -713,11 +713,7 @@ def test_e2e_topology_mn_1s_ewma_failover_and_mid_turn_reload(tmp_path: Path) ->
             assert isinstance(model_a, OpenAIModel) and isinstance(model_b, OpenAIModel)
             model_a.endpoint.record_latency(0.400, alpha=1.0)
             model_b.endpoint.record_latency(0.050, alpha=1.0)
-            speed_map = build_speed_map(
-                ["node_a", "node_b"],
-                pool.models,
-                lambda m: m.endpoint if isinstance(m, OpenAIModel) else None,
-            )
+            speed_map = build_dispatch_snapshot(pool, background=False).speed_map_for(["node_a", "node_b"])
             assert speed_map is not None
             assert speed_map["node_b"] < speed_map["node_a"]
             chosen = pick_subagent_node(
