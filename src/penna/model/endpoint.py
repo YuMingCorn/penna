@@ -12,6 +12,7 @@ from collections.abc import (
     Callable,
     Iterable,
     Iterator,
+    Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -19,6 +20,12 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
+
+from penna.model.prefix_affinity import (
+    OptimisticTouch,
+    PrefixAffinityIndex,
+    compute_prefix_hashes,
+)
 
 PRIORITY_LEAD = 0
 PRIORITY_FOREGROUND = 10
@@ -238,6 +245,52 @@ class EndpointMember(Protocol):
     def derived_concurrency(self) -> int: ...
 
 
+@dataclass(slots=True)
+class StreamAttemptTracker:
+    """Tracks one streaming attempt's TTFT, optimistic prefix touch, and usage reconciliation."""
+
+    _endpoint: Endpoint
+    _hashes: tuple[int, ...]
+    _predicted_ratio: float
+    _touch: OptimisticTouch | None
+    _req_start: float
+    _clock: Callable[[], float]
+    _output_seen: bool = False
+    _prompt_tokens: int = 0
+    _cached_tokens: int = 0
+    _finished: bool = False
+
+    def on_output_event(self) -> None:
+        """Record Peak EWMA TTFT once on the first model output event."""
+        if self._output_seen:
+            return
+        self._output_seen = True
+        self._endpoint.record_ttft(max(0.0, self._clock() - self._req_start))
+
+    def on_usage(self, prompt_tokens: int, cached_tokens: int) -> None:
+        """Capture final prompt and cached token counts reported by the provider."""
+        self._prompt_tokens = prompt_tokens
+        self._cached_tokens = cached_tokens
+
+    def finish(self, *, succeeded: bool) -> None:
+        """Idempotently reconcile reported usage or roll back an untouched optimistic prefix update."""
+        if self._finished:
+            return
+        self._finished = True
+        if not self._output_seen:
+            if self._touch is not None:
+                self._endpoint.prefix_index.rollback(self._touch)
+            return
+        if succeeded and self._prompt_tokens > 0 and self._hashes:
+            self._endpoint.prefix_index.reconcile_usage(
+                self._hashes,
+                predicted_ratio=self._predicted_ratio,
+                prompt_tokens=self._prompt_tokens,
+                cached_tokens=self._cached_tokens,
+                now=self._clock(),
+            )
+
+
 class Endpoint:
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
@@ -248,6 +301,8 @@ class Endpoint:
         self.members: list[EndpointMember] = []
         self._reserved: int = 0
         self._ewma_latency_ms: float | None = None
+        self._peak_ewma_ttft_ms: float | None = None
+        self.prefix_index: PrefixAffinityIndex = PrefixAffinityIndex()
         self.slots_cache: SlotsProbeCache = SlotsProbeCache()
 
     def record_latency(self, duration_s: float, *, alpha: float = 0.3) -> None:
@@ -274,6 +329,57 @@ class Endpoint:
         if probe_latency_ms is not None and math.isfinite(probe_latency_ms) and probe_latency_ms > 0.0:
             return float(probe_latency_ms)
         return None
+
+    def record_ttft(self, duration_s: float, *, alpha_up: float = 0.5, alpha_down: float = 0.2) -> None:
+        """Update asymmetric Peak EWMA TTFT (in ms), reacting faster to latency spikes than drops."""
+        if not math.isfinite(duration_s) or duration_s < 0.0:
+            return
+        if not math.isfinite(alpha_up) or not (0.0 < alpha_up <= 1.0):
+            return
+        if not math.isfinite(alpha_down) or not (0.0 < alpha_down <= 1.0):
+            return
+        sample_ms = max(0.1, duration_s * 1000.0)
+        if not math.isfinite(sample_ms):
+            return
+        prev = self._peak_ewma_ttft_ms
+        if prev is None or not math.isfinite(prev) or prev <= 0.0:
+            self._peak_ewma_ttft_ms = sample_ms
+        else:
+            alpha = alpha_up if sample_ms > prev else alpha_down
+            new_ewma = sample_ms if alpha == 1.0 else max(0.1, alpha * sample_ms + (1.0 - alpha) * prev)
+            if math.isfinite(new_ewma):
+                self._peak_ewma_ttft_ms = new_ewma
+
+    def estimated_ttft_ms(self, probe_latency_ms: float | None = None) -> float | None:
+        """Return Peak EWMA TTFT in ms, falling back to estimated request latency."""
+        if (
+            self._peak_ewma_ttft_ms is not None
+            and math.isfinite(self._peak_ewma_ttft_ms)
+            and self._peak_ewma_ttft_ms > 0.0
+        ):
+            return self._peak_ewma_ttft_ms
+        return self.estimated_latency_ms(probe_latency_ms)
+
+    def begin_stream_attempt(
+        self,
+        prefix_hashes: Sequence[int] | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> StreamAttemptTracker:
+        """Start optimistic prefix affinity and TTFT tracking for one streaming attempt."""
+        clk = time.monotonic if clock is None else clock
+        req_start = clk()
+        hashes = tuple(prefix_hashes) if prefix_hashes else ()
+        predicted_ratio = self.prefix_index.match_ratio(hashes) if hashes else 0.0
+        touch = self.prefix_index.touch_optimistic(hashes, now=req_start) if hashes else None
+        return StreamAttemptTracker(
+            _endpoint=self,
+            _hashes=hashes,
+            _predicted_ratio=predicted_ratio,
+            _touch=touch,
+            _req_start=req_start,
+            _clock=clk,
+        )
 
     @property
     def reserved(self) -> int:
@@ -506,28 +612,44 @@ def wire(models: Iterable[EndpointMember]) -> None:
         target.refresh()
 
 
-def model_latency_ms(model: object, endpoint: Endpoint | None = None) -> float | None:
-    """Return observed EWMA latency in ms for a model/endpoint, falling back to healthy probe latency."""
-    if model is None:
-        return None
-    base = getattr(model, "base", model)
-    ep = endpoint if endpoint is not None else getattr(base, "endpoint", None)
+def _healthy_probe_ms(base: object) -> float | None:
     probe = getattr(base, "last_probe", None)
     raw_probe = (
         getattr(probe, "latency_ms", None)
         if (probe is not None and getattr(probe, "healthy", False))
         else None
     )
-    probe_ms = (
-        float(raw_probe)
-        if isinstance(raw_probe, (int, float))
+    if (
+        isinstance(raw_probe, (int, float))
         and not isinstance(raw_probe, bool)
         and math.isfinite(raw_probe)
         and raw_probe > 0.0
-        else None
-    )
+    ):
+        return float(raw_probe)
+    return None
+
+
+def model_latency_ms(model: object, endpoint: Endpoint | None = None) -> float | None:
+    """Return observed EWMA latency in ms for a model/endpoint, falling back to healthy probe latency."""
+    if model is None:
+        return None
+    base = getattr(model, "base", model)
+    ep = endpoint if endpoint is not None else getattr(base, "endpoint", None)
+    probe_ms = _healthy_probe_ms(base)
     if isinstance(ep, Endpoint):
         return ep.estimated_latency_ms(probe_ms)
+    return probe_ms
+
+
+def model_ttft_ms(model: object, endpoint: Endpoint | None = None) -> float | None:
+    """Return Peak EWMA TTFT in ms for a model/endpoint, falling back to latency/probe estimates."""
+    if model is None:
+        return None
+    base = getattr(model, "base", model)
+    ep = endpoint if endpoint is not None else getattr(base, "endpoint", None)
+    probe_ms = _healthy_probe_ms(base)
+    if isinstance(ep, Endpoint):
+        return ep.estimated_ttft_ms(probe_ms)
     return probe_ms
 
 
@@ -536,3 +658,39 @@ def endpoint_in_flight(endpoint: Endpoint | None) -> int:
     if endpoint is None:
         return 0
     return max(endpoint.semaphore.active, endpoint.subagent_semaphore.active) + endpoint.reserved
+
+
+def begin_endpoint_stream(
+    endpoint: Endpoint | None,
+    prefix_hashes: Sequence[int] | None = None,
+    *,
+    clock: Callable[[], float] | None = None,
+) -> StreamAttemptTracker | None:
+    """Start optimistic prefix affinity and TTFT tracking when `endpoint` is present."""
+    if endpoint is None:
+        return None
+    return endpoint.begin_stream_attempt(prefix_hashes, clock=clock)
+
+
+__all__ = (
+    "PRIORITY_BACKGROUND",
+    "PRIORITY_FOREGROUND",
+    "PRIORITY_LEAD",
+    "PRIORITY_LOW",
+    "Endpoint",
+    "EndpointMember",
+    "LiveSlotsProbe",
+    "ResizableSemaphore",
+    "SlotReservation",
+    "SlotsProbeCache",
+    "StreamAttemptTracker",
+    "begin_endpoint_stream",
+    "bind_slot_priority",
+    "compute_prefix_hashes",
+    "current_slot_priority",
+    "endpoint_in_flight",
+    "endpoint_key",
+    "model_latency_ms",
+    "model_ttft_ms",
+    "wire",
+)

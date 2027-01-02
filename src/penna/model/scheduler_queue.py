@@ -20,8 +20,13 @@ from penna.model.scheduler_core import (
     can_acquire_immediately,
     can_acquire_slot,
     is_idle_eligible,
+    p2_fair_due,
     pick_next_waiter,
+    record_recent_prefix,
     soonest_idle_delay_s,
+)
+from penna.model.scheduler_core import (
+    is_p0_kv_hot as core_is_p0_kv_hot,
 )
 
 if TYPE_CHECKING:
@@ -113,24 +118,54 @@ class _Waiter:
     future: asyncio.Future[None]
     session_boundary: bool = False
     idle_threshold_s: float = 300.0
-    on_acquire: Callable[[EndpointQueue], None] | None = None
+    promoted: bool = False
+    on_acquire: Callable[[EndpointQueue, Priority], None] | None = None
 
 
 class EndpointQueue:
     """Per-(generation, endpoint_key) queue tracking active leases and waiters."""
 
-    def __init__(self, scheduler: EndpointScheduler, generation: int, key: str, capacity: int) -> None:
+    def __init__(
+        self,
+        scheduler: EndpointScheduler,
+        generation: int,
+        key: str,
+        capacity: int,
+        *,
+        kv_hot_window_s: float | None = None,
+        fair_every_n_hi: int | None = None,
+    ) -> None:
         self.scheduler = scheduler
         self.generation = generation
         self.key = key
         self.capacity = max(1, int(capacity))
+        self._kv_hot_window_s = kv_hot_window_s
+        self._fair_every_n_hi = fair_every_n_hi
         self.active_leases: list[TaskLease] = []
         self.waiters: list[_Waiter] = []
         self.seq = 0
-        self.last_prefix_hash = ""
+        self._recent_prefixes: tuple[str, ...] = ()
         self._last_activity_at: float | None = None
+        self._last_p0_finish_at: float | None = None
+        self._hi_streak = 0
         self._idle_timer: asyncio.TimerHandle | None = None
         self._fanout_wake_callbacks: list[Callable[[], None]] = []
+
+    @property
+    def last_prefix_hash(self) -> str:
+        return self._recent_prefixes[-1] if self._recent_prefixes else ""
+
+    @last_prefix_hash.setter
+    def last_prefix_hash(self, value: str) -> None:
+        self._recent_prefixes = record_recent_prefix(self._recent_prefixes, value) if value else ()
+
+    @property
+    def kv_hot_window_s(self) -> float:
+        return self.scheduler.kv_hot_window_s if self._kv_hot_window_s is None else max(0.0, float(self._kv_hot_window_s))
+
+    @property
+    def fair_every_n_hi(self) -> int:
+        return self.scheduler.fair_every_n_hi if self._fair_every_n_hi is None else max(0, int(self._fair_every_n_hi))
 
     @property
     def last_activity_at(self) -> float:
@@ -155,7 +190,24 @@ class EndpointQueue:
             active_non_lead=self.active_non_lead,
             active_foreground_count=self.active_foreground_count,
             last_activity_at=self._last_activity_at,
+            last_p0_finish_at=self._last_p0_finish_at,
+            kv_hot_window_s=self.kv_hot_window_s,
         )
+
+    def is_p0_kv_hot(self, now: float) -> bool:
+        return core_is_p0_kv_hot(
+            self._capacity_state(),
+            now=now,
+            has_active_p0_origin=any(lease._is_p0_origin for lease in self.active_leases),
+        )
+
+    def _p2_fair_due(self, now: float) -> bool:
+        state = self._capacity_state()
+        has_p2 = any(
+            w.priority == Priority.P2 and can_acquire_slot(Priority.P2, state, now=now)
+            for w in self.waiters
+        )
+        return p2_fair_due(self._hi_streak, self.fair_every_n_hi, has_p2=has_p2)
 
     def _drop_done_waiters(self) -> None:
         self.waiters = [w for w in self.waiters if not w.future.done()]
@@ -215,6 +267,7 @@ class EndpointQueue:
             now=now,
             session_boundary=session_boundary,
             idle_threshold_s=idle_threshold_s,
+            fair_p2=self._p2_fair_due(now),
         )
 
     def set_capacity(self, capacity: int) -> None:
@@ -229,6 +282,23 @@ class EndpointQueue:
             if lease.priority == Priority.P2:
                 lease.yield_requested = True
 
+    def promote_waiter(self, task_id: str, *, priority: Priority = Priority.P0) -> bool:
+        """Monotonically elevate queued waiter(s) matching `task_id` to prevent priority inversion."""
+        if not task_id:
+            return False
+        found = False
+        for waiter in self.waiters:
+            if not waiter.future.done() and waiter.task_id == task_id:
+                if priority < waiter.priority:
+                    waiter.priority = priority
+                    waiter.promoted = True
+                found = True
+        if found:
+            if priority in (Priority.P0, Priority.P1):
+                self.request_yield_on_p2()
+            self.wake()
+        return found
+
     def _pick_next_waiter(self, now: float) -> _Waiter | None:
         self._drop_done_waiters()
         chosen = pick_next_waiter(
@@ -237,6 +307,9 @@ class EndpointQueue:
             now=now,
             aging_threshold_s=self.scheduler.aging_threshold_s,
             last_prefix_hash=self.last_prefix_hash,
+            recent_prefixes=self._recent_prefixes if self.capacity > 1 else None,
+            fair_p2=self._p2_fair_due(now),
+            promoted_seqs=frozenset(w.seq for w in self.waiters if w.promoted),
         )
         if chosen is not None:
             self.waiters.remove(chosen)
@@ -269,7 +342,7 @@ class EndpointQueue:
             if chosen.future.done():
                 continue
             if chosen.on_acquire is not None:
-                chosen.on_acquire(self)
+                chosen.on_acquire(self, chosen.priority)
             chosen.future.set_result(None)
         if self._fanout_wake_callbacks:
             for cb in tuple(self._fanout_wake_callbacks):
@@ -280,17 +353,26 @@ class EndpointQueue:
     def attach_lease(self, lease: TaskLease) -> None:
         if lease not in self.active_leases:
             self.active_leases.append(lease)
+            if lease.priority in (Priority.P0, Priority.P1):
+                self._hi_streak += 1
+            elif lease.priority == Priority.P2:
+                self._hi_streak = 0
         if lease.prefix_hash:
             self.last_prefix_hash = lease.prefix_hash
 
-    def detach_lease(self, lease: TaskLease, *, update_activity: bool = True) -> None:
+    def detach_lease(self, lease: TaskLease, *, update_activity: bool = True, clear_p0_hot: bool = False) -> None:
         was_active = lease in self.active_leases
         if was_active:
             self.active_leases.remove(lease)
         if lease.prefix_hash:
             self.last_prefix_hash = lease.prefix_hash
+        now = self.scheduler.clock()
+        if clear_p0_hot and lease._is_p0_origin:
+            self._last_p0_finish_at = None
+        elif was_active and lease._is_p0_origin:
+            self._last_p0_finish_at = now
         if was_active and update_activity and lease.priority != Priority.P3:
-            self._last_activity_at = self.scheduler.clock()
+            self._last_activity_at = now
         self.wake()
 
     def enqueue(
@@ -302,7 +384,7 @@ class EndpointQueue:
         task_id: str,
         session_boundary: bool = False,
         idle_threshold_s: float = 300.0,
-        on_acquire: Callable[[EndpointQueue], None] | None = None,
+        on_acquire: Callable[[EndpointQueue, Priority], None] | None = None,
     ) -> _Waiter:
         self.seq += 1
         now = self.scheduler.clock()
@@ -322,7 +404,7 @@ class EndpointQueue:
         self.waiters.append(waiter)
         if priority in (Priority.P0, Priority.P1):
             self.request_yield_on_p2()
-        if priority == Priority.P3:
+        if priority in (Priority.P2, Priority.P3):
             self._schedule_idle_timer_if_needed(now)
         return waiter
 
@@ -360,6 +442,8 @@ class TaskLease:
         self.endpoint_key = endpoint_key
         self.capacity = max(1, int(capacity))
         self.priority = priority
+        self._is_p0_origin = priority == Priority.P0
+        self.promoted = False
         self.is_bypass = is_bypass
         self.borrowed_from = borrowed_from
         self._queue = queue
@@ -457,7 +541,10 @@ class TaskLease:
         if on_waiting is not None:
             on_waiting()
 
-        def _attach(target_q: EndpointQueue) -> None:
+        def _attach(target_q: EndpointQueue, eff_prio: Priority) -> None:
+            if eff_prio < self.priority:
+                self.priority = eff_prio
+                self.promoted = True
             self._attach_to_queue(target_q, mark_resumed=is_resumed)
 
         waiter = q.enqueue(
@@ -486,7 +573,12 @@ class TaskLease:
                         self._detach_from_queue(q)
         wait_ms = max(0.0, (self._scheduler.clock() - wait_start) * 1000.0)
         self._record_wait_ms(wait_ms)
-        self._emit("queue_acquired", priority=priority, queue_depth=_queue_depth_of(q), resumed=event_resumed)
+        self._emit(
+            "queue_acquired",
+            priority=self.priority if self.promoted else priority,
+            queue_depth=_queue_depth_of(q),
+            resumed=event_resumed,
+        )
 
     def release(self) -> None:
         """Idempotently release this lease (and return any borrowed handoff slot)."""
@@ -573,6 +665,7 @@ class TaskLease:
         *,
         grace_s: float | None = None,
         reacquire_priority: Priority | None = None,
+        clear_p0_hot: bool = True,
         on_release: Callable[[], None] | None = None,
         on_reacquire: Callable[[], None] | None = None,
     ) -> AsyncIterator[None]:
@@ -584,6 +677,7 @@ class TaskLease:
             async with self.borrowed_from.human_wait(
                 grace_s=grace_s,
                 reacquire_priority=reacquire_priority,
+                clear_p0_hot=clear_p0_hot,
                 on_release=on_release,
                 on_reacquire=on_reacquire,
             ):
@@ -606,7 +700,7 @@ class TaskLease:
             released_for_human = True
             self._holding_slot = False
             self._emit("queue_released", queue_depth=len(q.waiters))
-            q.detach_lease(self, update_activity=True)
+            q.detach_lease(self, update_activity=True, clear_p0_hot=clear_p0_hot)
             self._queue = None
             if on_release is not None:
                 on_release()

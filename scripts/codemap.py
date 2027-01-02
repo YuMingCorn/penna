@@ -360,6 +360,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/breaker.py",
             "model/node_config.py",
             "model/dispatch.py",
+            "model/dispatch_ranking.py",
+            "model/prefix_affinity.py",
             "model/tiers.py",
             "model/endpoint.py",
             "model/scheduler.py",

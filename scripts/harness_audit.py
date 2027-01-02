@@ -2615,6 +2615,131 @@ def check_h11_kv_and_single_slot_invariants(root: Path) -> CheckResult:
                     )
                 )
 
+    pool_path = root / "src" / "penna" / "model" / "pool.py"
+    if not pool_path.is_file():
+        findings.append(AuditFinding("H11", "error", "src/penna/model/pool.py", "Missing pool.py."))
+    else:
+        pool_src = pool_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            pool_tree = ast.parse(pool_src, filename=str(pool_path))
+        except SyntaxError as exc:
+            pool_tree = None
+            findings.append(
+                AuditFinding("H11", "error", f"src/penna/model/pool.py:{exc.lineno or 1}", f"SyntaxError: {exc.msg}")
+            )
+        if pool_tree is not None:
+            pool_fns: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+            for node in pool_tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    pool_fns[node.name] = node
+                elif isinstance(node, ast.ClassDef) and node.name == "ModelPool":
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            pool_fns[f"ModelPool.{item.name}"] = item
+
+            sleep_fn = pool_fns.get("ModelPool._sleep_releasing_lease")
+            if sleep_fn is None:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "src/penna/model/pool.py",
+                        "Missing ModelPool._sleep_releasing_lease.",
+                    )
+                )
+            else:
+                for call in ast.walk(sleep_fn):
+                    if (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "human_wait"
+                    ):
+                        has_clear_false = any(
+                            kw.arg == "clear_p0_hot"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is False
+                            for kw in call.keywords
+                        )
+                        if not has_clear_false:
+                            findings.append(
+                                AuditFinding(
+                                    "H11",
+                                    "error",
+                                    f"src/penna/model/pool.py:{call.lineno}",
+                                    "ModelPool._sleep_releasing_lease must pass clear_p0_hot=False to human_wait() so retry backoff never clears P0 KV hot window.",
+                                )
+                            )
+
+            iter_fn = pool_fns.get("_iter_stream_in_context")
+            if iter_fn is None:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "src/penna/model/pool.py",
+                        "Missing _iter_stream_in_context.",
+                    )
+                )
+            else:
+                aiter_in_try = False
+                for sub in ast.walk(iter_fn):
+                    if isinstance(sub, ast.Try):
+                        for stmt in sub.body:
+                            if any(
+                                isinstance(c, ast.Call)
+                                and isinstance(c.func, ast.Attribute)
+                                and c.func.attr == "__aiter__"
+                                for c in ast.walk(stmt)
+                            ):
+                                aiter_in_try = True
+                                break
+                    if aiter_in_try:
+                        break
+                if not aiter_in_try:
+                    findings.append(
+                        AuditFinding(
+                            "H11",
+                            "error",
+                            f"src/penna/model/pool.py:{iter_fn.lineno}",
+                            "_iter_stream_in_context must call __aiter__() inside a try block so finally cleans up tracker and stream on sync errors.",
+                        )
+                    )
+
+            chain_fn = pool_fns.get("ModelPool._stream_chain")
+            if chain_fn is None:
+                findings.append(
+                    AuditFinding(
+                        "H11",
+                        "error",
+                        "src/penna/model/pool.py",
+                        "Missing ModelPool._stream_chain.",
+                    )
+                )
+            else:
+                has_aclosing = False
+                for sub in ast.walk(chain_fn):
+                    if isinstance(sub, ast.AsyncWith):
+                        for witem in sub.items:
+                            ctx = witem.context_expr
+                            if (
+                                isinstance(ctx, ast.Call)
+                                and isinstance(ctx.func, ast.Name)
+                                and ctx.func.id == "aclosing"
+                            ):
+                                has_aclosing = True
+                                break
+                    if has_aclosing:
+                        break
+                if not has_aclosing:
+                    findings.append(
+                        AuditFinding(
+                            "H11",
+                            "error",
+                            f"src/penna/model/pool.py:{chain_fn.lineno}",
+                            "ModelPool._stream_chain must wrap attempt stream iteration in async with aclosing(...) to prevent GC-delayed tracker rollback.",
+                        )
+                    )
+
     dt = time.perf_counter() - t0
     ok = not any(f.severity == "error" for f in findings)
     return CheckResult(

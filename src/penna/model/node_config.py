@@ -145,6 +145,11 @@ class RoleRouting:
         return out
 
 
+def is_local_node(cfg: ModelNodeConfig) -> bool:
+    """Return True when a node targets the local provider on a loopback or private host."""
+    return cfg.provider == LOCAL_PROVIDER and is_local_or_private_host(cfg.base_url)
+
+
 def provider_default(provider: str, name: str) -> str:
     """Read `default_base_url` or `default_model` from a registered provider class."""
     cls = PROVIDERS[provider]
@@ -648,3 +653,57 @@ def format_node_reload_change(
             f"{old_cfg.max_concurrency or '自動'} → {new_cfg.max_concurrency or '自動'}）"
         )
     return f"更新模型節點 {name}"
+
+
+def build_settings_nodes(
+    settings: Settings,
+    cfg: Config,
+    *,
+    default_node: ModelNodeConfig | None,
+    errors: list[str],
+    notes: list[str],
+) -> dict[str, ModelNodeConfig]:
+    """Parse initial `ModelNodeConfig` entries and optional `default` node from settings and config."""
+    pool_nodes: dict[str, ModelNodeConfig] = {}
+    has_default_entry = "default" in settings.nodes
+    for nname, ncfg in settings.nodes.items():
+        if nname == "default":
+            continue
+        where = f"models.nodes.{nname}"
+        raw_url = entry_url(ncfg)
+        provider = parse_provider(where, ncfg.get("provider"), errors)
+        if not raw_url and provider == LOCAL_PROVIDER:
+            continue
+        pool_nodes[nname] = node_from_entry(
+            nname,
+            ncfg,
+            cfg.temperature,
+            errors,
+            base_url=node_base_url(provider, raw_url),
+            model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
+            api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
+            api_key_env=str(ncfg.get("api_key_env") or "").strip(),
+            engine=parse_engine_setting(where, ncfg, errors),
+            provider=provider,
+        )
+    url_explicit, cloud_explicit = endpoint_cli_or_env(cfg)
+    if has_default_entry or url_explicit or cloud_explicit:
+        cand = default_node if default_node is not None else default_node_config(settings, cfg, errors, notes)
+        if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
+            pool_nodes["default"] = cand
+    return pool_nodes
+
+
+def single_node_config(model: object, *, name: str = "default", context_tokens: int = 0) -> ModelNodeConfig:
+    """Build a `ModelNodeConfig` reflecting a single pre-constructed model client instance."""
+    return ModelNodeConfig(
+        name=name,
+        base_url=str(getattr(model, "base_url", "")),
+        model=str(getattr(model, "name", "")),
+        api_key=str(getattr(model, "api_key", "local")),
+        engine=str(getattr(model, "engine", AUTO)),
+        timeout_s=getattr(model, "timeout_s", None),
+        max_concurrency=getattr(model, "concurrency_setting", None),
+        context_tokens=context_tokens,
+        provider=str(getattr(model, "provider", "") or LOCAL_PROVIDER),
+    )
